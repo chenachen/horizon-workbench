@@ -1,23 +1,14 @@
 import { forwardRef, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { buildDiffRows, collapseDiffRows, type DiffLine } from './diffModel';
+import { layoutDiffRows, collapseDiffRows, type DiffLine } from './diffModel';
 
 const OVERSCAN = 12;
 const PADDING = 8;
 const MAX_SCROLL_HEIGHT = 8_000_000;
 
 export type FullFileDiffHandle = { revealChange(index: number): void; resetExpanded(): void };
-type Props = { fileKey: string; lines: DiffLine[]; split: boolean; hideUnchanged: boolean };
+type Props = { fileKey: string; lines: DiffLine[]; split: boolean; hideUnchanged: boolean; maxColumns: { old: number; new: number }; onNearEnd?: () => void };
 
-function textColumns(text: string) {
-  let columns = 0;
-  for (const character of text) {
-    if (character === '\t') columns += 4 - columns % 4;
-    else columns += character.codePointAt(0)! > 255 ? 2 : 1;
-  }
-  return columns;
-}
-
-export const FullFileDiff = forwardRef<FullFileDiffHandle, Props>(function FullFileDiff({ fileKey, lines, split, hideUnchanged }, ref) {
+export const FullFileDiff = forwardRef<FullFileDiffHandle, Props>(function FullFileDiff({ fileKey, lines, split, hideUnchanged, maxColumns, onNearEnd }, ref) {
   const host = useRef<HTMLDivElement>(null);
   const measure = useRef<HTMLSpanElement>(null);
   const oldPane = useRef<HTMLDivElement>(null), newPane = useRef<HTMLDivElement>(null);
@@ -27,16 +18,13 @@ export const FullFileDiff = forwardRef<FullFileDiffHandle, Props>(function FullF
   const scrollPosition = useRef(0);
   const [expanded, setExpanded] = useState<{ key: string; regions: Set<number> }>({ key: '', regions: new Set() });
   const regionKey = `${fileKey}:${split}`;
-  const allRows = useMemo(() => buildDiffRows(lines, split), [lines, split]);
+  const lastLayout = useRef<ReturnType<typeof layoutDiffRows> | undefined>(undefined);
+  const layout = useMemo(() => layoutDiffRows(lines, split, lastLayout.current), [lines, split]);
+  useLayoutEffect(() => { lastLayout.current = layout; }, [layout]);
+  const allRows = layout.rows;
   const rows = useMemo(() => hideUnchanged
     ? collapseDiffRows(allRows, expanded.key === regionKey ? expanded.regions : new Set())
     : allRows, [allRows, hideUnchanged, expanded, regionKey]);
-  const maxColumns = useMemo(() => lines.reduce((widths, line) => {
-    const columns = textColumns(line.text);
-    if (line.kind !== 'added') widths.old = Math.max(widths.old, columns);
-    if (line.kind !== 'removed') widths.new = Math.max(widths.new, columns);
-    return widths;
-  }, { old: 0, new: 0 }), [lines]);
   const logicalHeight = rows.length * geometry.rowHeight + PADDING * 2;
   const physicalHeight = Math.min(logicalHeight, MAX_SCROLL_HEIGHT);
   const maxPhysicalScroll = Math.max(0, physicalHeight - geometry.height);
@@ -57,6 +45,7 @@ export const FullFileDiff = forwardRef<FullFileDiffHandle, Props>(function FullF
       const target = source === oldPane.current ? newPane.current : oldPane.current;
       if (target && target.scrollTop !== source.scrollTop) target.scrollTop = source.scrollTop;
     }
+    if (source.scrollTop > scrollPosition.current && source.scrollHeight - source.clientHeight - source.scrollTop <= geometry.rowHeight * OVERSCAN) onNearEnd?.();
     scrollPosition.current = source.scrollTop;
     setScrollTop(source.scrollTop);
   };

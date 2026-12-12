@@ -29,7 +29,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 button svg { flex: 0 0 auto; stroke-width: 1.7; }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='color']), select, textarea { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); min-height: 36px; padding: 8px 10px; min-width: 0; }
-input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 input[type='checkbox'], input[type='radio'], input[type='range'] { accent-color: var(--accent); }
 textarea { resize: vertical; line-height: 1.6; }
 a { color: var(--accent); text-decoration: none; }
@@ -64,7 +64,7 @@ h3 { font-size: 14px; font-weight: 550; }
 .icon-button.selected { color: var(--accent); background: var(--selection); }
 .horizon-app { --auxiliary-track-width: calc(var(--auxiliary-width) + 12px); isolation: isolate; width: 100%; height: 100%; display: grid; grid-template-columns: var(--navigation-width) var(--sidebar-width) minmax(0, 1fr) 0; grid-template-rows: var(--topbar-height) minmax(0, 1fr) 0 var(--status-height); grid-template-areas: 'topbar topbar topbar topbar' 'navigation sidebar editor auxiliary' 'navigation sidebar bottom auxiliary' 'status status status status'; overflow: hidden; }
 .horizon-app.ai-open { grid-template-columns: var(--navigation-width) var(--sidebar-width) minmax(320px,1fr) var(--auxiliary-track-width); }
-.horizon-app.terminal-open { grid-template-rows: var(--topbar-height) minmax(180px,1fr) min(var(--bottom-height), 45vh) var(--status-height); }
+.horizon-app.terminal-open { grid-template-rows: var(--topbar-height) minmax(0,1fr) min(var(--bottom-height), 45vh) var(--status-height); }
 .horizon-app.sidebar-closed { grid-template-columns: var(--navigation-width) 0 minmax(0,1fr) 0; }
 .horizon-app.sidebar-closed.ai-open { grid-template-columns: var(--navigation-width) 0 minmax(320px,1fr) var(--auxiliary-track-width); }
 .horizon-app.sidebar-closed .primary-sidebar { visibility: hidden; pointer-events: none; }
@@ -97,11 +97,13 @@ h3 { font-size: 14px; font-weight: 550; }
 .nav-add span { display: none; }
 .nav-spacer { flex: 1; }
 .primary-sidebar { grid-area: sidebar; min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; padding: 6px 12px 6px 10px; }
+.drawer-backdrop { position: fixed; inset: var(--topbar-height) 0 var(--status-height); z-index: 29; background: #1026401a; }
 .sidebar-heading { display: flex; gap: 6px; height: 48px; min-height: 42px; align-items: center; padding: 0 0 0 4px; }
 .sidebar-heading strong { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; }
 .sidebar-tabs { display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 20px; background: var(--h-high); margin: 8px 0 14px; min-height: 35px; }
 .sidebar-tabs > button { border: 0; border-radius: 17px; background: transparent; min-height: 28px; padding: 5px 9px; font-size: 12px; color: var(--muted); flex: 1; }
 .sidebar-tabs > button:last-child { flex: 0 0 32px; }
+.sidebar-tabs > button:not(:last-child) { min-width: 0; padding-inline: 3px; gap: 4px; }
 .sidebar-tabs > button[aria-selected='true'] { background: var(--surface); box-shadow: 0 1px 3px #102a4c10; color: var(--text); }
 .sidebar-content { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 .sidebar-content > * { min-height: 0; }
@@ -124,9 +126,11 @@ h3 { font-size: 14px; font-weight: 550; }
 .bottom-panel { grid-area: bottom; position: relative; min-width: 0; min-height: 0; margin-right: 12px; border-top: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; overflow: hidden; }
 .bottom-panel > :not(.panel-heading):not(.resize-handle) { flex: 1; min-height: 0; }
 .statusbar { grid-area: status; display: flex; gap: 12px; min-width: 0; align-items: center; font-size: 11px; padding: 0 18px 0 calc(var(--navigation-width) + 16px); color: var(--muted); }
-.status-button { border: none; background: transparent; min-height: 22px; padding: 2px 0; gap: 6px; border-radius: 3px; color: var(--muted); font-size: 10px; font-weight: 400; }
+.status-button { border: none; background: transparent; min-height: 24px; padding: 2px 0; gap: 6px; border-radius: 3px; color: var(--muted); font-size: 11px; font-weight: 400; }
+.statusbar > .status-button:first-child { min-width: 24px; }
+.statusbar > .status-button:first-child span { overflow: hidden; text-overflow: ellipsis; }
 .status-button:hover:not(:disabled) { background: transparent; color: var(--accent); }
-.status-platform { font-size: 10px; color: var(--muted); }
+.status-platform { font-size: 11px; color: var(--muted); white-space: nowrap; }
 .resize-handle { position: absolute; z-index: 8; outline-offset: -3px; touch-action: none; cursor: var(--resize-cursor); }
 .resize-horizontal { right: -3px; top: 0; bottom: 0; width: 6px; }
 .auxiliary-panel > .resize-horizontal { left: -3px; right: auto; }
@@ -324,7 +328,7 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
 :root[data-layout='unified'] .editor-region { border: 1px solid var(--border); border-bottom: 0; }
 :root[data-layout='unified'] .statusbar { padding-left: 18px; }
 :root[data-layout='unified'] .horizon-app.ai-open { grid-template-columns: calc(var(--sidebar-width) + 16px) minmax(320px,1fr) var(--auxiliary-track-width); }
-:root[data-layout='unified'] .horizon-app.terminal-open { grid-template-rows: var(--topbar-height) auto minmax(180px,1fr) min(var(--bottom-height),45vh) var(--status-height); }
+:root[data-layout='unified'] .horizon-app.terminal-open { grid-template-rows: var(--topbar-height) auto minmax(0,1fr) min(var(--bottom-height),45vh) var(--status-height); }
 :root[data-layout='unified'] .horizon-app.sidebar-closed { grid-template-columns: 0 minmax(0,1fr) 0; }
 :root[data-layout='unified'] .sidebar-closed .project-navigation { visibility: hidden; }
 :root[data-layout='unified'] .horizon-app.sidebar-closed.ai-open { grid-template-columns: 0 minmax(320px,1fr) var(--auxiliary-track-width); }
@@ -343,7 +347,7 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
 :root[data-layout='tabs'] .primary-sidebar { padding-left: 14px; }
 :root[data-layout='tabs'] .statusbar { padding-left: 18px; }
 :root[data-layout='tabs'] .horizon-app.ai-open { grid-template-columns: var(--sidebar-width) minmax(320px,1fr) var(--auxiliary-track-width); }
-:root[data-layout='tabs'] .horizon-app.terminal-open { grid-template-rows: var(--topbar-height) 45px minmax(180px,1fr) min(var(--bottom-height),45vh) var(--status-height); }
+:root[data-layout='tabs'] .horizon-app.terminal-open { grid-template-rows: var(--topbar-height) 45px minmax(0,1fr) min(var(--bottom-height),45vh) var(--status-height); }
 :root[data-layout='tabs'] .horizon-app.sidebar-closed { grid-template-columns: 0 minmax(0,1fr) 0; }
 :root[data-layout='tabs'] .horizon-app.sidebar-closed.ai-open { grid-template-columns: 0 minmax(320px,1fr) var(--auxiliary-track-width); }
 
@@ -378,7 +382,7 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
 :root[data-layout='drawer'] .editor-region { border-radius: 20px; margin-bottom: 8px; }
 :root[data-layout='drawer'] .statusbar { padding-left: 20px; }
 :root[data-layout='drawer'] .horizon-app.ai-open { grid-template-columns: calc(var(--sidebar-width) + 18px) minmax(320px,1fr) var(--auxiliary-track-width); }
-:root[data-layout='drawer'] .horizon-app.terminal-open { grid-template-rows: var(--topbar-height) auto minmax(180px,1fr) min(var(--bottom-height),45vh) var(--status-height); }
+:root[data-layout='drawer'] .horizon-app.terminal-open { grid-template-rows: var(--topbar-height) auto minmax(0,1fr) min(var(--bottom-height),45vh) var(--status-height); }
 :root[data-layout='drawer'] .horizon-app.sidebar-closed { grid-template-columns: 0 minmax(0,1fr) 0; }
 :root[data-layout='drawer'] .sidebar-closed .project-navigation { visibility: hidden; }
 
@@ -421,7 +425,7 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
 :root[data-layout='dock'] .statusbar { padding-left: 18px; }
 :root[data-layout='dock'] .editor-region { border-radius: 22px; margin-bottom: 3px; }
 :root[data-layout='dock'] .horizon-app.ai-open { grid-template-columns: var(--sidebar-width) minmax(320px,1fr) var(--auxiliary-track-width); }
-:root[data-layout='dock'] .horizon-app.terminal-open { grid-template-rows: var(--topbar-height) minmax(180px,1fr) min(var(--bottom-height),40vh) 48px var(--status-height); }
+:root[data-layout='dock'] .horizon-app.terminal-open { grid-template-rows: var(--topbar-height) minmax(0,1fr) min(var(--bottom-height),40vh) 48px var(--status-height); }
 :root[data-layout='dock'] .horizon-app.sidebar-closed { grid-template-columns: 0 minmax(0,1fr) 0; }
 :root[data-layout='dock'] .horizon-app.sidebar-closed.ai-open { grid-template-columns: 0 minmax(320px,1fr) var(--auxiliary-track-width); }
 
@@ -474,7 +478,7 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
   .quick-open-button span, .quick-open-button kbd { display: none; }
   .workspace-switch { max-width: 130px; }
   .horizon-app, .horizon-app.ai-open, .horizon-app.sidebar-closed.ai-open { grid-template-columns: var(--navigation-width) 0 minmax(0,1fr) 0 !important; }
-  .primary-sidebar { position: fixed; z-index: 31; left: var(--navigation-width); top: var(--topbar-height); bottom: var(--status-height); width: min(var(--sidebar-width), calc(100vw - var(--navigation-width) - 36px)); background: var(--background); border: 1px solid var(--border); border-radius: 0 15px 15px 0; box-shadow: 8px 10px 28px #10264020; }
+  .primary-sidebar { position: fixed; z-index: 31; left: var(--navigation-width); top: var(--topbar-height); bottom: var(--status-height); width: min(max(var(--sidebar-width), 240px), calc(100vw - var(--navigation-width) - 12px)); background: var(--background); border: 1px solid var(--border); border-radius: 0 15px 15px 0; box-shadow: 8px 10px 28px #10264020; }
   .primary-sidebar > .resize-handle { display: none; }
   .editor-region { margin-left: 4px; margin-right: 8px; }
   .bottom-panel { margin-right: 8px; }
@@ -482,9 +486,11 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
   :root[data-layout='unified'] .project-navigation, :root[data-layout='drawer'] .project-navigation { display: none; }
   :root[data-layout='unified'] .primary-sidebar, :root[data-layout='drawer'] .primary-sidebar, :root[data-layout='tabs'] .primary-sidebar, :root[data-layout='dock'] .primary-sidebar { left: 0; }
   :root[data-layout='tabs'] .primary-sidebar { top: calc(var(--topbar-height) + 45px); }
-  :root[data-layout='expanded'] .project-name { display: none; }
+  :root[data-layout='dock'] .primary-sidebar { bottom: calc(var(--status-height) + 48px); }
+  :root[data-layout='expanded'] .horizon-app { --navigation-width: 64px; }
+  :root[data-layout='expanded'] .project-name { font-size: 10px; }
   :root[data-layout='expanded'] .project-navigation { padding: 8px 3px; }
-  :root[data-layout='expanded'] .project-button { padding: 5px; justify-content: center; }
+  :root[data-layout='expanded'] .project-button { flex-direction: column; padding: 4px 0; gap: 2px; justify-content: center; }
   :root[data-layout='expanded'] .nav-add span { display: none; }
   .settings-modal > .modal-body, .plugins-modal > .modal-body { max-height: none; }
 }
@@ -527,7 +533,7 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
 :root[data-layout='unified'] .editor-region,:root[data-layout='compact'] .editor-region{margin-right:0;margin-top:0;border-radius:0;border:0;border-left:1px solid var(--border)}
 .editor-status-slot{min-width:0;display:flex;align-items:center}
 .editor-status-slot[hidden]{display:none}
-.editor-status-slot .editor-status{height:auto;min-height:0;border:0;padding:0 8px;gap:14px;background:transparent}
+.editor-status-slot .editor-status{height:auto;min-height:0;border:0;padding:0 8px;gap:14px;background:transparent;font-size:11px}
 .editor-status-slot #editor-keyboard-help{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 @media(max-width:960px){.editor-status-slot .editor-status>span{display:none}.editor-status-slot .editor-status{gap:5px;padding:0 3px}}
 
@@ -611,6 +617,83 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
   grid-template-areas: 'topbar topbar topbar topbar' 'navigation sidebar editor auxiliary' 'navigation sidebar bottom auxiliary' 'status status status status' !important;
 }
 :root .horizon-app.focus-mode > .project-navigation, :root .horizon-app.focus-mode > .primary-sidebar { visibility: hidden; }
+:root .horizon-app.focus-mode.sidebar-open > .primary-sidebar,
+:root .horizon-app.focus-mode.ai-open > .auxiliary-panel {
+  visibility: visible; position: fixed; z-index: 31; inset: var(--topbar-height) auto var(--status-height) 0;
+  width: min(max(var(--sidebar-width), 240px), calc(100vw - 12px)); margin: 0;
+  background: var(--background); border: 1px solid var(--border); box-shadow: 0 8px 28px #10264024;
+}
+:root .horizon-app.focus-mode.ai-open > .auxiliary-panel {
+  left: auto; right: 0; width: min(var(--auxiliary-width), calc(100vw - 12px)); background: var(--surface);
+}
+:root .focus-mode .primary-sidebar > .resize-handle,
+:root .focus-mode .auxiliary-panel > .resize-handle { display: none; }
 :root .horizon-app.focus-mode > .editor-region { margin-left: 12px; }
 :root .horizon-app.focus-mode > .statusbar { justify-content: flex-end; padding-inline: 12px; }
 :root .horizon-app.focus-mode > .statusbar > :not(.editor-status-slot) { display: none; }
+
+/* Keep the macOS window controls clear even when the webview is zoomed. */
+@media (max-width: 510px) {
+  .topbar { gap: 3px; padding-right: 5px; }
+  .topbar .brand, .topbar .terminal-entry > span { display: none; }
+  .topbar .workspace-switch { min-width: 46px; }
+  .topbar > button { flex: none; }
+  .topbar > .focus-exit { font-size: 0; gap: 0; padding: 4px; }
+  :root .horizon-app > .statusbar { gap: 5px; padding-inline: 6px; overflow-x: auto; scrollbar-width: none; }
+  .statusbar .status-button { min-width: 24px; white-space: nowrap; }
+  .statusbar .editor-status-slot { flex-shrink: 0; }
+}
+@media (max-width: 380px) {
+  .topbar { gap: 2px; padding-right: 4px; }
+  .topbar > button:is(.icon-button,.quick-open-button,.focus-exit) {
+    width: 24px; min-width: 24px; height: 24px; min-height: 24px; padding: 2px; justify-content: center;
+  }
+}
+
+@media (max-height: 330px) {
+  :root .horizon-app { --topbar-height: 40px; --status-height: 24px; }
+  :root .horizon-app > .primary-sidebar {
+    padding: 2px 6px; margin: 0; overflow-y: auto; scrollbar-width: thin;
+  }
+  :root .primary-sidebar .sidebar-heading, .primary-sidebar .sidebar-footer {
+    min-height: 24px; height: 24px; padding-block: 0;
+  }
+  .primary-sidebar :is(.sidebar-heading,.sidebar-footer) .icon-button,
+  :root .project-navigation > .icon-button {
+    width: 24px; min-width: 24px; height: 24px; min-height: 24px; padding: 2px;
+  }
+  :root .primary-sidebar .sidebar-tabs { margin: 2px 0; padding: 1px; min-height: 26px; }
+  :root .primary-sidebar .sidebar-tabs > button { min-height: 24px; padding-block: 2px; }
+  .primary-sidebar .sidebar-content { min-height: 80px; overflow-y: auto; }
+  .sidebar-content > .project-search { min-height: 320px; }
+  :root .horizon-app > .project-navigation { gap: 3px; padding: 3px; overflow: auto; scrollbar-width: none; }
+  .project-navigation .project-list { flex-shrink: 0; }
+  .project-navigation .project-more { min-height: 24px; min-width: 24px; }
+  .project-navigation .nav-divider { display: none; }
+}
+
+/* At high page zoom, keep the terminal and status bar inside the window.
+   Reserve one toolbar row and at least one editable line above the split. */
+@media (max-height: 400px) {
+  .horizon-app.terminal-open { --bottom-height: 36vh; --tab-height: 32px; }
+  :root:is([data-layout='tabs'],[data-layout='dock']) .horizon-app.terminal-open { --bottom-height: 29vh; }
+  .terminal-open .editor-region .editor-file-toolbar { height: 26px; }
+  .terminal-open .editor-focus { top: 0; }
+  .bottom-panel > .resize-handle { display: none; }
+  .bottom-panel > .panel-heading { min-height: 28px; height: 28px; gap: 4px; padding: 0 5px; }
+  .bottom-panel > .panel-heading > .icon-button { min-height: 24px; min-width: 24px; height: 24px; width: 24px; padding: 2px; }
+  .bottom-panel > .panel-heading > .panel-project { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bottom-panel > .empty-state { overflow: auto; justify-content: flex-start; gap: 4px; padding: 4px; }
+  .bottom-panel > .terminal-panel { overflow: auto; padding: 2px 5px; gap: 2px; }
+  .bottom-panel .terminal-toolbar { flex-wrap: nowrap; overflow-x: auto; flex-shrink: 0; gap: 3px; }
+  .bottom-panel .terminal-toolbar select { min-width: 48px; flex-shrink: 1; }
+  .bottom-panel .terminal-panel .process-meta { display: none; }
+  .bottom-panel .terminal-panel .process-xterm { min-height: 28px; padding: 0; }
+  .bottom-panel .terminal-panel .process-empty { padding: 4px; }
+}
+@media (max-height: 400px) and (max-width: 510px) {
+  .bottom-panel .terminal-toolbar .terminal-title { display: none; }
+}
+@media (max-height: 300px) {
+  :root:is([data-layout='tabs'],[data-layout='dock']) .terminal-open .editor-region .editor-file-toolbar { display: none; }
+}

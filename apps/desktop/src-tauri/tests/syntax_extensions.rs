@@ -248,3 +248,90 @@ fn existing_registry_gains_new_shipped_languages_and_keeps_uninstalled_records()
     assert_eq!(updated["records"][&ids[0]]["installed"], true);
     assert_eq!(updated["records"][&ids[1]]["installed"], false);
 }
+
+fn mark_old(path: &std::path::Path) -> std::time::SystemTime {
+    // A fixed old timestamp also detects overwrites on coarse-resolution filesystems.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+#[test]
+fn restart_preserves_unchanged_builtin_files_and_registry() {
+    let data = tempfile::tempdir().unwrap();
+    let state = HostState::new(data.path().into()).unwrap();
+    extensions::initialize(&state).unwrap();
+    let registry_path = state.data_dir().join("extensions/registry.json");
+    let registry: Value = serde_json::from_slice(&fs::read(&registry_path).unwrap()).unwrap();
+    let mut files = vec![registry_path];
+    for (id, record) in registry["records"].as_object().unwrap() {
+        if !id.starts_with("horizon.language.") { continue; }
+        let package = PathBuf::from(record["packageDir"].as_str().unwrap());
+        files.push(package.join("manifest.json"));
+        files.push(package.join("NOTICE"));
+        files.push(package.join("LICENSE"));
+        files.extend(fs::read_dir(package.join("syntaxes")).unwrap().map(|entry| entry.unwrap().path()));
+    }
+    let before: Vec<_> = files.iter().map(|file| mark_old(file)).collect();
+    extensions::initialize(&state).unwrap();
+    for (file, old) in files.iter().zip(before) {
+        assert_eq!(fs::metadata(file).unwrap().modified().unwrap(), old, "{}", file.display());
+    }
+}
+
+#[test]
+fn restart_repairs_missing_and_changed_builtin_language_resources_at_same_version() {
+    let fixture = Fixture::new();
+    let registry = fixture.registry();
+    let id = "horizon.language.javascript";
+    let root = PathBuf::from(registry["records"][id]["packageDir"].as_str().unwrap());
+    let grammar = root.join("syntaxes/javascript.tmLanguage.json");
+    let missing = root.join("syntaxes/jsx.tmLanguage.json");
+    let unaffected = root.join("NOTICE");
+    let unchanged_time = mark_old(&unaffected);
+    let original = fs::read(&grammar).unwrap();
+    let mut different = original.clone();
+    different[0] ^= 1;
+    fs::write(&grammar, different).unwrap();
+    let missing_contents = fs::read(&missing).unwrap();
+    fs::remove_file(&missing).unwrap();
+    fixture.edit(|registry| registry["records"][id]["packageDigest"] = json!("previous-digest"));
+    extensions::initialize(&fixture.state).unwrap();
+    assert_eq!(fs::read(grammar).unwrap(), original);
+    assert_eq!(fs::read(missing).unwrap(), missing_contents);
+    assert_eq!(fs::metadata(unaffected).unwrap().modified().unwrap(), unchanged_time);
+    let after = fixture.registry();
+    assert_ne!(after["records"][id]["packageDigest"], "previous-digest");
+    assert_eq!(after["records"][id]["revision"], registry["records"][id]["revision"]);
+    extensions::read_grammar(&fixture.state, id, "source.js", None).unwrap();
+}
+
+#[test]
+fn restart_respects_external_and_removed_language_packages() {
+    let fixture = Fixture::new();
+    let registry = fixture.registry();
+    let cases = [
+        ("horizon.language.css", "installed", json!(false)),
+        ("horizon.language.html", "source", json!("local-update.horizon-extension")),
+        ("horizon.language.python", "development", json!(true)),
+        ("horizon.language.sql", "builtin", json!(false)),
+        ("horizon.language.rust", "packageDir", json!("another-package-directory")),
+        ("horizon.language.json", "version", json!("0.2.0")),
+    ];
+    for (id, _, _) in &cases {
+        let root = PathBuf::from(registry["records"][*id]["packageDir"].as_str().unwrap());
+        fs::remove_file(root.join("manifest.json")).unwrap();
+    }
+    fixture.edit(|registry| {
+        for (id, field, value) in &cases {
+            let record = &mut registry["records"][*id];
+            if *field == "version" { record["manifest"]["version"] = value.clone(); }
+            else { record[*field] = value.clone(); }
+        }
+    });
+    extensions::initialize(&fixture.state).unwrap();
+    for (id, _, _) in &cases {
+        let root = PathBuf::from(registry["records"][*id]["packageDir"].as_str().unwrap());
+        assert!(!root.join("manifest.json").exists(), "{id}");
+    }
+}

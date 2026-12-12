@@ -120,3 +120,102 @@ describe('native activation refresh ordering', () => {
     expect(service.pluginRuntime.getDiagnostics().pluginInstances).toBe(0);
   });
 });
+
+describe('plugin change routing', () => {
+  const drain = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  function events() {
+    const listeners = new Set<(event: { projectId?: string; extensionId?: string }) => void>();
+    bridge.onEvent.mockImplementation(async (_topic, callback) => {
+      listeners.add(callback);
+      return () => listeners.delete(callback);
+    });
+    return { listeners, emit: (projectId?: string) => listeners.forEach(fn => fn({ projectId, extensionId: 'horizon.editor' })) };
+  }
+  const calls = () => bridge.call.mock.calls.map(([, params]) => params.projectId ?? '@app').sort();
+  it('refreshes the affected project and any visible aggregate once, shedding inactive projects', async () => {
+    const { listeners, emit } = events();
+    const stopped = { ...active('unused'), runState: 'stopped', activationId: undefined };
+    bridge.call.mockResolvedValue({ items: [stopped] });
+    const stopCatalog = service.subscribePluginChanges((event, read) => { if (!event.projectId) void read(); });
+    let dispose = await service.initializePlugins();
+    for (let i = 1; i <= 10; i++) {
+      dispose();
+      dispose = await service.initializePlugins('project' + i);
+      if (i > 1) expect(service.pluginRuntime.getSnapshot('project' + (i - 1))).toHaveLength(0);
+    }
+    expect(listeners.size).toBe(1);
+    bridge.call.mockClear();
+    emit('project10'); await drain();
+    expect(calls()).toEqual(['project10']);
+    const closeGlobal = await service.initializePlugins(undefined, true);
+    bridge.call.mockClear();
+    emit('project10'); await drain();
+    expect(calls()).toEqual(['@app', 'project10']);
+    bridge.call.mockClear();
+    emit(); await drain();
+    expect(calls()).toEqual(['@app', 'project10']);
+    closeGlobal(); dispose(); stopCatalog(); await drain();
+    expect(listeners.size).toBe(0);
+  });
+  it('keeps the visible project list revision fresh without refreshing app-level feature gates', async () => {
+    const { emit } = events();
+    bridge.call.mockResolvedValue({ items: [] });
+    const closeShell = await service.initializePlugins(undefined, false);
+    const closeCenter = await service.initializePlugins('A', true);
+    bridge.call.mockClear();
+    emit('B'); await drain();
+    expect(calls()).toEqual(['A']);
+    closeShell(); closeCenter();
+  });
+  it('reconciles a background lease on global revoke even with no view left, then releases its scope', async () => {
+    const { listeners, emit } = events();
+    let state = active('lease-a');
+    const released = vi.fn();
+    service.registerPluginLifecycle('horizon.editor', { activate: context => { context.own(released); } });
+    bridge.call.mockImplementation(async () => ({ items: [state] }));
+    const close = await service.initializePlugins('A');
+    close();
+    expect(listeners.size).toBe(1);
+    bridge.call.mockClear();
+    emit('B'); await drain(); expect(calls()).toEqual([]);
+    state = { ...state, effectiveEnabled: false, runState: 'stopped', activationId: undefined };
+    emit(); await drain();
+    expect(calls()).toEqual(['A']);
+    expect(released).toHaveBeenCalledTimes(1);
+    expect(service.pluginRuntime.getSnapshot('A')).toHaveLength(0);
+    expect(listeners.size).toBe(0);
+  });
+  it('retains a project while native stop is pending without a mounted or active UI instance', async () => {
+    const { listeners, emit } = events();
+    let state = { ...active('native-lease'), runState: 'pausing' as ExtensionState['runState'] };
+    bridge.call.mockImplementation(async () => ({ items: [state] }));
+    const close = await service.initializePlugins('A');
+    close();
+    expect(service.pluginRuntime.getDiagnostics().pluginInstances).toBe(0);
+    expect(listeners.size).toBe(1);
+    state = { ...state, runState: 'stopped', activationId: undefined };
+    emit('A'); await drain();
+    expect(service.pluginRuntime.getSnapshot('A')).toHaveLength(0);
+    expect(listeners.size).toBe(0);
+  });
+  it('routes changes while native activation is pending after a project switch', async () => {
+    const { emit } = events();
+    let state: ExtensionState = { ...active('unused'), runState: 'stopped', activationId: undefined };
+    const activation = deferred<ExtensionState>();
+    bridge.call.mockImplementation(async () => ({ items: [state] }));
+    bridge.start.mockResolvedValue({ result: activation.promise });
+    const close = await service.initializePlugins('A');
+    const pending = service.activatePlugin('horizon.editor', 'A');
+    await drain();
+    expect(bridge.start).toHaveBeenCalledTimes(1);
+    close(); bridge.call.mockClear();
+    emit('A'); await drain();
+    expect(calls()).toEqual(['A']);
+    state = active('lease-a');
+    activation.resolve(state); await pending;
+    expect(service.pluginRuntime.getSnapshot('A')[0].activationId).toBe('lease-a');
+    state = { ...state, effectivePaused: true, runState: 'paused', activationId: undefined };
+    emit('A'); await drain();
+    expect(service.pluginRuntime.getDiagnostics().pluginInstances).toBe(0);
+  });
+});

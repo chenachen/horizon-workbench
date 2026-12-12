@@ -164,7 +164,7 @@ pub(super) async fn apply(state: Arc<HostState>, app: AppHandle, call: &Call) ->
     registry["profiles"][key(project)] = json!({"profile":plan["profile"],"selectedIds":plan["selectedIds"]});
     write_registry(&state, &registry)?;
     consume_plan(&plan);
-    for id in plan["policyIds"].as_array().unwrap().iter().filter_map(Value::as_str) { changed(&app, id); }
+    for id in plan["policyIds"].as_array().unwrap().iter().filter_map(Value::as_str) { changed(&app, id, project); }
     state.notify("horizon.settings.v1", project.unwrap_or("global"), 0, "upsert");
     Ok(json!({"applied":true,"profile":current(&registry, project)?,"enabledIds":plan["enableIds"],"stoppedIds":ids,"processesStarted":0}))
 }

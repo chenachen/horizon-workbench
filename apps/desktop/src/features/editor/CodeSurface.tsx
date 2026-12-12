@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Compartment, EditorState, Text, Transaction, type Extension } from '@codemirror/state';
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightSpecialChars } from '@codemirror/view';
@@ -9,7 +9,7 @@ import { searchKeymap, highlightSelectionMatches, openSearchPanel, gotoLine } fr
 import type { EditorBuffer, EditorPreferences } from '../../../../../packages/editor/src/types';
 import { clampSelection } from '../../../../../packages/editor/src/selection';
 import { editorLanguageReady, editorHighlightReady, editorViewCreated, editorViewDestroyed, finishEditorOpen, hasPendingEditorOpen } from '../../../../../packages/editor/src/metrics';
-import { call } from '../../bridge';
+import { call, nativeAvailable } from '../../bridge';
 import { editorStore, registerEditorDisposer, useEditor } from './store';
 import { syntaxService } from './syntax';
 import { textmateHighlightReady } from './textmate';
@@ -48,6 +48,7 @@ type CachedState = {
   syntaxRequest: number;
   simplified: boolean;
   preferences: Compartment;
+  editing: Compartment;
   used: number;
 };
 const cachedStates = new Map<string, CachedState>();
@@ -111,13 +112,12 @@ async function chooseDefinition(state: DefinitionState, target: DefinitionTarget
 editorStore.subscribeRekeys((previousKey, buffer, preserveHistory) => {
   const cached = cachedStates.get(previousKey); cachedStates.delete(previousKey);
   if (preserveHistory && cached) cachedStates.set(buffer.key, cached);
-  const timer = autoSaveTimers.get(previousKey); if (timer) clearTimeout(timer);
-  autoSaveTimers.delete(previousKey); autoSaveArmed.delete(previousKey);
+  cancelAutoSave(previousKey);
   if (activeKey === previousKey) activeKey = preserveHistory ? buffer.key : undefined;
 });
 registerEditorDisposer(target => {
   for (const key of cachedStates.keys()) if (!target || key.startsWith(`${target}\u0000`)) cachedStates.delete(key);
-  for (const [key, timer] of autoSaveTimers) if (!target || key.startsWith(`${target}\u0000`)) { clearTimeout(timer); autoSaveTimers.delete(key); autoSaveArmed.delete(key); }
+  for (const key of autoSaveArmed) if (!target || key.startsWith(`${target}\u0000`)) cancelAutoSave(key);
   for (const id of preferencesByProject.keys()) if (!target || id === target) preferencesByProject.delete(id);
   if (!target || activeViewProjectId === target) disposeActiveView?.();
   syntaxService.release(target);
@@ -188,19 +188,47 @@ syntaxService.subscribe(() => {
     if (buffer?.mode === 'editor' && !buffer.evicted) refreshLanguage(buffer, cached);
   }
 });
+function cancelAutoSave(key: string) {
+  clearTimeout(autoSaveTimers.get(key));
+  autoSaveTimers.delete(key);
+  autoSaveArmed.delete(key);
+}
 function scheduleAutoSave(buffer: EditorBuffer) {
   const prefs = preferencesByProject.get(buffer.projectId) ?? defaultPreferences;
-  const timer = autoSaveTimers.get(buffer.key); if (timer) clearTimeout(timer); autoSaveTimers.delete(buffer.key);
-  if (prefs.autoSave === 'off' || buffer.conflict || buffer.meta?.readOnly || buffer.proposalPending) { autoSaveArmed.delete(buffer.key); return; }
+  cancelAutoSave(buffer.key);
+  if (!buffer.dirty || !prefs.autoSave || prefs.autoSave === 'off' || buffer.closing || buffer.conflict || buffer.meta?.readOnly || buffer.proposalPending) return;
   autoSaveArmed.add(buffer.key);
-  if (prefs.autoSave === 'afterDelay') autoSaveTimers.set(buffer.key, setTimeout(() => {
-    autoSaveTimers.delete(buffer.key);
-    if (buffer.dirty && !buffer.composing && !buffer.conflict && !buffer.proposalPending && editorStore.getBuffer(buffer.projectId, buffer.fileId) === buffer) void editorStore.save(buffer.fileId, buffer.projectId);
-  }, Math.max(500, prefs.autoSaveDelay ?? 1000)));
+  if (prefs.autoSave !== 'afterDelay') return;
+  const { key, projectId, fileId, version } = buffer;
+  const timer = setTimeout(async () => {
+    try {
+      // Only the visible project has a live settings hook. A global change may
+      // have disabled a background project's timer since it was armed.
+      if (projectId !== activeViewProjectId && nativeAvailable()) {
+        const { effective } = await call<{ effective: Record<string, unknown> }>('settings_get', { projectId });
+        if (effective['editor.autoSave'] !== 'afterDelay' || effective['editor.autoSaveDelay'] !== prefs.autoSaveDelay) return;
+      }
+      if (autoSaveTimers.get(key) !== timer || preferencesByProject.get(projectId)?.autoSave !== 'afterDelay') return;
+      if (editorStore.getBuffer(projectId, fileId) === buffer && buffer.version === version &&
+          buffer.dirty && !buffer.composing && !buffer.conflict && !buffer.closing && !buffer.proposalPending) void editorStore.save(fileId, projectId);
+    } catch (error) {
+      if (autoSaveTimers.get(key) === timer) editorStore.reportError(error);
+    } finally {
+      if (autoSaveTimers.get(key) === timer) {
+        autoSaveTimers.delete(key);
+        if (!buffer.composing) autoSaveArmed.delete(key);
+      }
+    }
+  }, Math.max(500, prefs.autoSaveDelay ?? 1000));
+  autoSaveTimers.set(key, timer);
+}
+function editability(buffer: EditorBuffer) {
+  const readOnly = !!buffer.meta?.readOnly || !!buffer.closing;
+  return [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
 }
 function makeState(buffer: EditorBuffer): CachedState {
-  const language = new Compartment(), semantic = new Compartment(), preferences = new Compartment(), documentInfo = new Compartment();
-  const extensions: Extension[] = [theme, highlightSpecialChars(), history(), drawSelection(), dropCursor(), EditorState.allowMultipleSelections.of(true), indentOnInput(), bracketMatching(), closeBrackets(), rectangularSelection(), crosshairCursor(), highlightActiveLine(), highlightActiveLineGutter(), highlightSelectionMatches(), language.of([]), semantic.of(buffer.simplified ? [] : semanticExtension(buffer)), preferences.of(preferenceExtensions(preferencesByProject.get(buffer.projectId) ?? defaultPreferences)), EditorState.readOnly.of(!!buffer.meta?.readOnly), EditorView.editable.of(!buffer.meta?.readOnly), documentInfo.of(documentAttributes(buffer)), keymap.of([{ key: 'F12', run: view => { if (view.composing) return false; void requestDefinition(view); return true; } }, { key: 'Escape', run: () => { dismissDefinition(false); return false; } }, { key: 'Mod-s', run: view => { if (!view.composing) void editorStore.save(buffer.fileId, buffer.projectId); return true; } }, ...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, indentWithTab]), EditorView.updateListener.of(update => {
+  const language = new Compartment(), semantic = new Compartment(), preferences = new Compartment(), documentInfo = new Compartment(), editing = new Compartment();
+  const extensions: Extension[] = [theme, highlightSpecialChars(), history(), drawSelection(), dropCursor(), EditorState.allowMultipleSelections.of(true), indentOnInput(), bracketMatching(), closeBrackets(), rectangularSelection(), crosshairCursor(), highlightActiveLine(), highlightActiveLineGutter(), highlightSelectionMatches(), language.of([]), semantic.of(buffer.simplified ? [] : semanticExtension(buffer)), preferences.of(preferenceExtensions(preferencesByProject.get(buffer.projectId) ?? defaultPreferences)), editing.of(editability(buffer)), documentInfo.of(documentAttributes(buffer)), keymap.of([{ key: 'F12', run: view => { if (view.composing) return false; void requestDefinition(view); return true; } }, { key: 'Escape', run: () => { dismissDefinition(false); return false; } }, { key: 'Mod-s', run: view => { if (!view.composing) void editorStore.save(buffer.fileId, buffer.projectId); return true; } }, ...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, indentWithTab]), EditorView.updateListener.of(update => {
     const selection = { anchor: update.state.selection.main.anchor, head: update.state.selection.main.head };
     if (update.docChanged) { dismissDefinition(false); const text = update.state.doc; editorStore.edited(buffer.projectId, buffer.fileId, () => text.toString(), selection, text, update.changes); scheduleAutoSave(buffer); }
     if (update.selectionSet || update.docChanged) { editorStore.position(buffer.projectId, buffer.fileId, selection); if (activeKey === buffer.key) { const line = update.state.doc.lineAt(selection.head); updatePosition?.(line.number, selection.head - line.from + 1); } }
@@ -226,7 +254,7 @@ function makeState(buffer: EditorBuffer): CachedState {
   const id = buffer.simplified ? 'plain' : syntaxService.languageId(buffer.projectId, buffer.path);
   const doc = Text.of(text.split(/\r\n?|\n/));
   buffer.selection = clampSelection(buffer.selection, doc.length);
-  const entry: CachedState = { state: EditorState.create({ doc, selection: buffer.selection, extensions }), contentVersion: buffer.contentVersion, path: buffer.path, documentInfo, language, semantic, semanticKey: buffer.key, languageId: id, languageReady: buffer.simplified, syntaxRevision: -1, syntaxRequest: 0, simplified: buffer.simplified, preferences, used: Date.now() };
+  const entry: CachedState = { state: EditorState.create({ doc, selection: buffer.selection, extensions }), contentVersion: buffer.contentVersion, path: buffer.path, documentInfo, language, semantic, semanticKey: buffer.key, languageId: id, languageReady: buffer.simplified, syntaxRevision: -1, syntaxRequest: 0, simplified: buffer.simplified, preferences, editing, used: Date.now() };
   buffer.contentIdentity = entry.state.doc;
   buffer.contentEquals = (left, right) => left instanceof Text && right instanceof Text && left.eq(right);
   if (!buffer.dirty) buffer.savedContentIdentity = entry.state.doc;
@@ -238,7 +266,7 @@ function makeState(buffer: EditorBuffer): CachedState {
 export const editorCommands = { find: () => activeKey && activeView && openSearchPanel(activeView), gotoLine: () => activeKey && activeView && gotoLine(activeView), definition: () => requestDefinition(), undo: () => activeKey && activeView && undo(activeView), redo: () => activeKey && activeView && redo(activeView), focus: () => activeKey && activeView?.focus() };
 export async function applyReviewedEdit(input: { projectId: string; fileId: string; expectedEditorRevision: number; text: string; proposalId?: string }): Promise<boolean> {
   const buffer = editorStore.getBuffer(input.projectId, input.fileId);
-  if (!buffer || buffer.evicted || buffer.mode !== 'editor' || buffer.meta?.readOnly || buffer.composing || buffer.proposalPending || buffer.version !== input.expectedEditorRevision) return false;
+  if (!buffer || buffer.evicted || buffer.mode !== 'editor' || buffer.meta?.readOnly || buffer.closing || buffer.composing || buffer.proposalPending || buffer.version !== input.expectedEditorRevision) return false;
   const cached = cachedStates.get(buffer.key) ?? makeState(buffer);
   buffer.proposalPending = true;
   const spec = { changes: { from: 0, to: cached.state.doc.length, insert: input.text }, annotations: [Transaction.userEvent.of('input.agent'), isolateHistory.of('full')] };
@@ -268,12 +296,25 @@ export default function CodeSurface({ projectId, preferences = defaultPreference
     if (activeView === instance) { activeView = undefined; activeKey = undefined; activeViewProjectId = undefined; updatePosition = undefined; updateDefinition = undefined; disposeActiveView = undefined; }
   }, []);
   useEffect(() => releaseView, [releaseView]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const previous = preferencesByProject.get(projectId);
+    if (previous && (previous.autoSave !== preferences.autoSave || previous.autoSaveDelay !== preferences.autoSaveDelay)) {
+      for (const key of autoSaveArmed) if (key.startsWith(`${projectId}\u0000`)) cancelAutoSave(key);
+    }
     preferencesByProject.set(projectId, preferences);
-    for (const [key, cached] of cachedStates) if (key.startsWith(`${projectId}\u0000`)) { const effects = cached.preferences.reconfigure(preferenceExtensions(preferences)); if (activeKey === key && view.current) view.current.dispatch({ effects }); else cached.state = cached.state.update({ effects }).state; }
   }, [projectId, preferences.autoSave, preferences.autoSaveDelay, preferences.wordWrap, preferences.tabSize, preferences.insertSpaces, preferences.lineNumbers, preferences.fontFamily]);
+  useLayoutEffect(() => {
+    if (!buffer || current.current !== buffer || !view.current) return;
+    const cached = cachedStates.get(buffer.key);
+    if (cached && view.current.state.readOnly !== (!!buffer.meta?.readOnly || !!buffer.closing)) {
+      view.current.dispatch({ effects: cached.editing.reconfigure(editability(buffer)) });
+    }
+  }, [buffer, buffer?.closing, buffer?.meta?.readOnly]);
   useEffect(() => {
-    for (const [key] of cachedStates) if (!snapshot.buffers.has(key) || snapshot.buffers.get(key)?.evicted) { cachedStates.delete(key); const timer = autoSaveTimers.get(key); if (timer) clearTimeout(timer); autoSaveTimers.delete(key); autoSaveArmed.delete(key); }
+    for (const [key, cached] of cachedStates) if (key.startsWith(`${projectId}\u0000`)) { const effects = cached.preferences.reconfigure(preferenceExtensions(preferences)); if (activeKey === key && view.current) view.current.dispatch({ effects }); else cached.state = cached.state.update({ effects }).state; }
+  }, [projectId, preferences.wordWrap, preferences.tabSize, preferences.insertSpaces, preferences.lineNumbers, preferences.fontFamily]);
+  useEffect(() => {
+    for (const [key] of cachedStates) if (!snapshot.buffers.has(key) || snapshot.buffers.get(key)?.evicted) { cachedStates.delete(key); cancelAutoSave(key); }
     let instance = view.current;
     // A plugin can release its view while this React shell remains mounted (sleep/wake).
     if (!instance && host.current && buffer?.mode === 'editor' && !buffer.evicted) {
@@ -292,6 +333,9 @@ export default function CodeSurface({ projectId, preferences = defaultPreference
     current.current = buffer; activeKey = buffer.key;
     let cached = cachedStates.get(buffer.key);
     if (!cached || cached.contentVersion !== buffer.contentVersion) cached = makeState(buffer);
+    if (cached.state.readOnly !== (!!buffer.meta?.readOnly || !!buffer.closing)) {
+      cached.state = cached.state.update({ effects: cached.editing.reconfigure(editability(buffer)) }).state;
+    }
     cached.used = Date.now(); instance.setState(cached.state); refreshLanguage(buffer, cached);
     if (cached.scroll) instance.dispatch({ effects: cached.scroll });
     else {

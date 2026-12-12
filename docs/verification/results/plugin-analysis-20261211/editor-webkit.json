@@ -1,0 +1,107 @@
+{
+  "browser": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+  "node": "v24.5.0",
+  "platform": "darwin",
+  "osRelease": "25.3.0",
+  "arch": "arm64",
+  "component": "macOS WKWebView, nonpersistent storage, offscreen; message task between samples",
+  "fixture": "One line of sum+=items[i].value; repeated. Synchronous one-character replacement at offset 0; 2 warmups then 9 samples. CodeMirror JS structure enabled in both cases.",
+  "samples": [
+    {
+      "chars": 1000,
+      "textmate": false,
+      "ms": [
+        1,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        0,
+        1.0000000000000142
+      ],
+      "medianMs": 1
+    },
+    {
+      "chars": 1000,
+      "textmate": true,
+      "ms": [
+        5,
+        5,
+        4,
+        3.0000000000000284,
+        3.9999999999999716,
+        4,
+        4,
+        4,
+        4
+      ],
+      "medianMs": 4
+    },
+    {
+      "chars": 10000,
+      "textmate": true,
+      "ms": [
+        31,
+        31,
+        30,
+        31,
+        30,
+        30,
+        29,
+        30,
+        30
+      ],
+      "medianMs": 30
+    },
+    {
+      "chars": 10000,
+      "textmate": false,
+      "ms": [
+        1,
+        1,
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0
+      ],
+      "medianMs": 0
+    },
+    {
+      "chars": 50000,
+      "textmate": false,
+      "ms": [
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0
+      ],
+      "medianMs": 0
+    },
+    {
+      "chars": 50000,
+      "textmate": true,
+      "ms": [
+        144,
+        143,
+        142,
+        142,
+        141,
+        141,
+        140.00000000000023,
+        140,
+        143
+      ],
+      "medianMs": 142
+    }
+  ]
+}

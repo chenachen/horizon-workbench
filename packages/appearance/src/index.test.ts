@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { applyAppearance, contrastRatio, normalizeColor, type AppearanceSnapshot } from './index';
+import { builtinThemeSurfaces } from './palettes';
 import { builtinLayouts, builtinThemes } from '../../plugins/src/builtins';
 
 describe('appearance', () => {
@@ -9,6 +10,15 @@ describe('appearance', () => {
     expect(normalizeColor('rgb(256, 0, 0)')).toBeNull();
     expect(normalizeColor('url(file:///private/image)')).toBeNull();
     expect(contrastRatio('#000000', '#ffffff')).toBe(21);
+  });
+  it.each(builtinThemes)('$id keeps secondary text legible across workbench surfaces', theme => {
+    for (const mode of ['light', 'dark'] as const) {
+      const { muted, background, surface } = theme[mode];
+      const { low, high } = builtinThemeSurfaces[theme.id][mode];
+      for (const [layer, color] of Object.entries({ background, surface, low, high })) {
+        expect(contrastRatio(muted, color), `${mode} muted on ${layer}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   });
   it('applies themes independently of layout and preserves preferred geometry', () => {
     const variables = new Map<string, string>();

@@ -18,7 +18,7 @@ const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', 
       import { getEditorDiagnostics } from './packages/editor/src/metrics.ts';
       import './apps/desktop/src/features/editor/editor.css';
       const root = createRoot(document.getElementById('root'));
-      const drafts = new Map(), files = new Map(), handles = new Map();
+      const drafts = new Map(), files = new Map(), handles = new Map(), saves = [];
       let sequence = 0, relocationSource;
       const disk = { token: 'base', contentHash: 'base', byteLength: '20', modifiedAt: '2026-10-31' };
       editorStore.transport = { call: async (method, params = {}, projectId) => {
@@ -36,13 +36,20 @@ const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', 
           return { previousFileId: relocationSource.fileId, choice: params.choice, file, opened: { mode: 'editor', meta: { ...relocationSource.meta, file, editorRevision: relocationSource.version, state: 'dirty', baseDiskRevision: { ...disk, token: 'new-target' } }, text: relocationSource.getText(), simplified: false } };
         }
         if (method === 'document_checkpoint') { const file = handles.get(params.documentId); drafts.set(params.documentId, { ...params, ...file, file, checkpointId: params.documentId }); return { checkpointId: params.documentId, editorRevision: params.editorRevision }; }
+        if (method === 'document_save') {
+          saves.push(params.text);
+          return { diskRevision: disk, savedEditorRevision: params.editorRevision };
+        }
+        if (method === 'document_close') return new Promise((resolve, reject) => {
+          window.editorHarness.rejectClose = () => reject(new Error('close failed'));
+        });
         if (method === 'recovery_read') return drafts.get(params.checkpointId);
         if (method === 'recovery_resolve') { drafts.delete(params.checkpointId); return {}; }
         return {};
       } };
-      window.editorHarness = { store: editorStore, dispose: disposeEditorViews, diagnostics: getEditorDiagnostics, commands: editorCommands,
+      window.editorHarness = { store: editorStore, dispose: disposeEditorViews, diagnostics: getEditorDiagnostics, commands: editorCommands, saves,
         seed: (projectId, fileId, text) => files.set(projectId + ':' + fileId, text),
-        render: projectId => root.render(React.createElement(CodeSurface, { projectId })), unmount: () => root.unmount() };
+        render: (projectId, preferences) => root.render(React.createElement(CodeSurface, { projectId, preferences })), unmount: () => root.unmount() };
 ` } });
 const assets = new Map(bundled.outputFiles.map(file => [path.basename(file.path), file.contents]));
 const server = createServer((request, response) => {
@@ -143,6 +150,53 @@ try {
   });
   evidence.phases.push({ name: 'relocation preserves real CodeMirror undo and does not reuse the old saved baseline', relocation, undone: { didUndo: undone.didUndo, dirty: undone.dirty, views: undone.views } });
   assert.equal(undone.didUndo, true); assert.equal(undone.text, beforeRelocate.text); assert.equal(undone.dirty, true); assert.equal(undone.views, beforeRelocate.views);
+  await page.evaluate(async () => {
+    const h = window.editorHarness;
+    h.store.setProject('guards', 30); await h.store.openFile('guard');
+    h.render('guards', { autoSave: 'afterDelay', autoSaveDelay: 500 });
+  });
+  await observe('close and auto-save guards', 'content for guards');
+  await page.evaluate(() => window.editorHarness.store.requestClose());
+  await page.waitForFunction(() => window.editorHarness.rejectClose && document.querySelector('.cm-content')?.contentEditable === 'false');
+  await page.evaluate(() => window.editorHarness.rejectClose());
+  await page.waitForFunction(() => document.querySelector('.cm-content')?.contentEditable === 'true');
+  await page.locator('.cm-content').focus();
+  await page.keyboard.press('End'); await page.keyboard.type(' protected');
+  await page.evaluate(() => window.editorHarness.render('guards', { autoSave: 'off', autoSaveDelay: 500 }));
+  await page.waitForTimeout(650);
+  assert.deepEqual(await page.evaluate(() => window.editorHarness.saves), []);
+  assert.equal(await page.evaluate(() => window.editorHarness.store.getActive().dirty), true);
+  await page.evaluate(() => window.editorHarness.render('guards', { autoSave: 'afterDelay', autoSaveDelay: 500 }));
+  await observe('failed close unlocks editing and disabling auto-save cancels the pending write', 'protected');
+  await page.waitForTimeout(550);
+  assert.deepEqual(await page.evaluate(() => window.editorHarness.saves), []);
+  await page.keyboard.type(' new');
+  await page.waitForFunction(() => window.editorHarness.saves.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.editorHarness.saves), ['content for guards protected new']);
+  evidence.phases.push({ name: 're-enabled auto-save waits for the next edit and saves exactly once' });
+  await page.keyboard.type(' background');
+  await page.evaluate(async () => {
+    const h = window.editorHarness;
+    h.store.setProject('other', 31);
+    await h.store.openFile('current');
+    h.render('other');
+    h.checkedSettings = [];
+    window.isTauri = true;
+    window.__TAURI_INTERNALS__ = { invoke: async (_, { call }) => {
+      if (call.method !== 'settings_get') throw new Error('unexpected native call: ' + call.method);
+      h.checkedSettings.push(call.params.projectId);
+      return { ok: true, data: { effective: { 'editor.autoSave': 'off', 'editor.autoSaveDelay': 500 } } };
+    } };
+  });
+  await page.waitForFunction(() => window.editorHarness.checkedSettings.length > 0);
+  await observe('global auto-save disabled while the original project was in the background', 'content for other');
+  const background = await page.evaluate(() => {
+    const h = window.editorHarness;
+    delete window.isTauri;
+    delete window.__TAURI_INTERNALS__;
+    return { checks: h.checkedSettings, saved: h.saves.length, dirty: h.store.getActive('guards').dirty };
+  });
+  assert.deepEqual(background, { checks: ['guards'], saved: 1, dirty: true });
   await page.evaluate(() => window.editorHarness.unmount());
   const ended = await observe('React unmount releases view and portal', undefined, 0);
   assert.equal(ended.status, '');

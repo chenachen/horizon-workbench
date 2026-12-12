@@ -1,5 +1,5 @@
 use crate::{HostError,HostState};
-use notify::{Watcher,RecursiveMode,EventKind};
+use notify::{Watcher,RecursiveMode,EventKind,event::ModifyKind};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -13,11 +13,17 @@ pub fn ensure(state:&Arc<HostState>,project:&str)->Result<(),HostError>{
         // Observe an app-owned save/rename only after its disk and document
         // revisions have both committed; otherwise its own event looks external.
         let _file_guard=state.file_lock.lock().unwrap();
-        if matches!(event.kind,EventKind::Create(_)|EventKind::Remove(_)|EventKind::Modify(notify::event::ModifyKind::Name(_))|EventKind::Any){state.path_search_cache.lock().unwrap().remove(&owner);}
+        let structural = !matches!(event.kind,EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_)));
+        let rescan = event.need_rescan() || event.paths.is_empty();
+        if structural || rescan {state.path_search_cache.lock().unwrap().remove(&owner);}
+        if rescan {state.notify_project("horizon.files.v1",&owner,0,"invalidate",Some(&owner));}
         let documents=state.open_documents(Some(&owner));
         for path in &event.paths{
             if path.components().any(|p|p.as_os_str()==".git"){continue;}
-            if let Ok(file)=state.file_ref(&owner,path){state.notify_project("horizon.files.v1",file["fileId"].as_str().unwrap(),0,"invalidate",Some(&owner));}
+            if let Ok(file)=state.file_ref(&owner,path){
+                let parent = if structural { path.parent() } else { None };
+                state.notify_file(&owner,file["fileId"].as_str().unwrap(),0,parent);
+            }
         }
         for meta in documents{
             let file_id=meta["file"]["fileId"].as_str().unwrap_or("");

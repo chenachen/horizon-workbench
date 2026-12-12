@@ -81,6 +81,47 @@ fn staged_and_disk_are_separate_and_commit_uses_only_index() {
     assert_eq!(fs::read_to_string(r.join("file.txt")).unwrap(), "C\n");
 }
 #[test]
+fn optional_branches_share_the_status_token_and_observe_ref_only_changes() {
+    let d = repo();
+    let r = d.path();
+    git(r, &["commit", "--allow-empty", "-m", "initial"]);
+    fs::write(r.join("untracked"), "old").unwrap();
+    let plain = status(r);
+    assert!(plain.get("branches").is_none());
+    let query = || call(r, "git_status", json!({"includeBranches":true})).unwrap();
+    let first = query();
+    assert_eq!(first["repoToken"], first["branches"]["repoToken"]);
+    assert_eq!(first["branches"]["items"].as_array().unwrap().len(), 1);
+    git(r, &["branch", "review"]);
+    let next = query();
+    assert_eq!(next["repoToken"], first["repoToken"]);
+    assert_eq!(next["branches"], call(r, "git_branches", json!({})).unwrap());
+    assert!(next["branches"]["items"].as_array().unwrap().iter().any(|b| b["name"] == "review"));
+    fs::write(r.join("untracked"), "new").unwrap();
+    let error = call(r, "git_mutate", json!({"expectedRepoToken":next["repoToken"],"operation":"stage","paths":["untracked"]})).unwrap_err();
+    assert_eq!(error.code, "STALE_VERSION");
+}
+
+#[test]
+fn history_with_dirty_worktree_keeps_commit_cursor_and_rejects_a_nested_root() {
+    let d = repo();
+    let r = d.path();
+    git(r, &["commit", "--allow-empty", "-m", "first"]);
+    git(r, &["commit", "--allow-empty", "-m", "second"]);
+    let first = call(r, "git_history", json!({"limit":1})).unwrap();
+    let cursor = first["nextCursor"].as_str().unwrap();
+    fs::write(r.join("untracked"), "worktree change").unwrap();
+    let next = call(r, "git_history", json!({"limit":1,"cursor":cursor})).unwrap();
+    assert_eq!(next["items"][0]["subject"], "first");
+    assert_eq!(next["shallow"], false);
+    assert!(next["nextCursor"].is_null());
+    let nested = r.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let err = call(&nested, "git_history", json!({})).unwrap_err();
+    assert_eq!(err.code, "NOT_FOUND");
+}
+
+#[test]
 fn unborn_unstage_preserves_disk_even_if_disk_changed() {
     let d = repo();
     let r = d.path();

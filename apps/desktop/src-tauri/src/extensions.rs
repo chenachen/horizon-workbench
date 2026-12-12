@@ -172,11 +172,15 @@ fn initial_record(manifest: Value, builtin: bool) -> Value {
         || id.ends_with(".mist");
     json!({"manifest":manifest,"revision":1,"installed":true,"enabledGlobal":enabled,"pausedGlobal":false,"projects":{},"activations":{},"errors":{},"grants":manifest["capabilities"],"builtin":builtin,"config":{},"projectConfig":{},"logs":[]})
 }
-fn read_registry(state: &HostState) -> Result<Value, HostError> {
-    let path = registry_path(state);
-    if path.exists() {
-        return serde_json::from_slice(&fs::read(path).map_err(io)?).map_err(io);
+fn stored_registry(state: &HostState) -> Result<Option<Value>, HostError> {
+    match fs::read(registry_path(state)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(io),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io(error)),
     }
+}
+fn read_registry(state: &HostState) -> Result<Value, HostError> {
+    if let Some(registry) = stored_registry(state)? { return Ok(registry); }
     let mut records = serde_json::Map::new();
     for manifest in builtin_manifests() {
         let package_dir = write_builtin_package(state, &manifest)?;
@@ -189,32 +193,38 @@ fn read_registry(state: &HostState) -> Result<Value, HostError> {
     Ok(registry)
 }
 fn write_builtin_package(state: &HostState, manifest: &Value) -> Result<PathBuf, HostError> {
+    let package_id = str_param(manifest, "id")?;
     let path = state
         .data_dir()
         .join("extensions/packages")
-        .join(str_param(manifest, "id")?)
+        .join(package_id)
         .join(str_param(manifest, "version")?);
-    fs::create_dir_all(&path).map_err(io)?;
-    fs::write(
-        path.join("manifest.json"),
-        serde_json::to_vec_pretty(manifest).map_err(io)?,
-    )
-    .map_err(io)?;
+    sync_builtin_file(&path.join("manifest.json"), &serde_json::to_vec_pretty(manifest).map_err(io)?)?;
     for (id, relative, bytes) in BUILTIN_LANGUAGE_FILES {
-        if *id != str_param(manifest, "id")? || *relative == "manifest.json" {
-            continue;
+        if *id == package_id && *relative != "manifest.json" {
+            sync_builtin_file(&path.join(relative), bytes)?;
         }
-        let target = path.join(relative);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(io)?;
-        }
-        fs::write(target, bytes).map_err(io)?;
     }
     Ok(path)
 }
+fn sync_builtin_file(path: &Path, expected: &[u8]) -> Result<(), HostError> {
+    match fs::File::open(path) {
+        Ok(file) => {
+            // A damaged file can be much larger than the embedded resource.
+            let mut current = Vec::with_capacity(expected.len() + 1);
+            file.take(expected.len() as u64 + 1).read_to_end(&mut current).map_err(io)?;
+            if current == expected { return Ok(()); }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io(error)),
+    }
+    fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
+    fs::write(path, expected).map_err(io)
+}
 pub fn initialize(state: &HostState) -> Result<(), HostError> {
     let _guard = lock().lock().unwrap();
-    let mut registry = read_registry(state)?;
+    let mut registry = stored_registry(state)?.unwrap_or_else(|| json!({"schemaVersion":1,"records":{}}));
+    let mut changed = false;
     for embedded in builtin_manifests() {
         let id = str_param(&embedded, "id")?;
         let version = str_param(&embedded, "version")?;
@@ -223,6 +233,7 @@ pub fn initialize(state: &HostState) -> Result<(), HostError> {
             let mut record = initial_record(embedded.clone(), true);
             record["packageDir"] = json!(write_builtin_package(state, &embedded)?);
             registry["records"][id] = record;
+            changed = true;
             continue;
         }
         let record = registry["records"].get_mut(id).unwrap();
@@ -242,13 +253,8 @@ pub fn initialize(state: &HostState) -> Result<(), HostError> {
         let servers_changed = record["manifest"]["contributes"]["languageServers"] != embedded["contributes"]["languageServers"];
         let server_settings_changed = id.starts_with("horizon.semantic.")
             && record["manifest"]["contributes"]["settings"] != embedded["contributes"]["settings"];
-        if id.starts_with("horizon.language.") {
-            write_builtin_package(state, &record["manifest"])?;
-            if record["packageDigest"].is_string() {
-                record["packageDigest"] = json!(package_digest(&package_files(&expected_dir)?));
-            }
-        }
-        if !name_changed && !layouts_changed && !description_changed && !themes_changed && !languages_changed && !grammars_changed && !servers_changed && !server_settings_changed { continue; }
+        let metadata_changed = name_changed || layouts_changed || description_changed || themes_changed || languages_changed || grammars_changed || servers_changed || server_settings_changed;
+        if !metadata_changed && !id.starts_with("horizon.language.") { continue; }
         // Update presentation metadata only for the unchanged bundled package.
         // Policy, grants, settings and external package declarations stay intact.
         if name_changed { record["manifest"]["name"] = embedded["name"].clone(); }
@@ -265,19 +271,30 @@ pub fn initialize(state: &HostState) -> Result<(), HostError> {
             }
         }
         write_builtin_package(state, &record["manifest"])?;
-        if record["packageDigest"].is_string() { record["packageDigest"] = json!(package_digest(&package_files(&expected_dir)?)); }
-        append_log(record, "随应用更新同步内置扩展说明与资源声明");
-        bump(record);
+        if let Some(old_digest) = record["packageDigest"].as_str() {
+            let digest = package_digest(&package_files(&expected_dir)?);
+            if digest != old_digest {
+                record["packageDigest"] = json!(digest);
+                changed = true;
+            }
+        }
+        if metadata_changed {
+            append_log(record, "随应用更新同步内置扩展说明与资源声明");
+            bump(record);
+            changed = true;
+        }
     }
     for (id, r) in registry["records"].as_object_mut().unwrap() {
-        migrate_external_failure_logs(r, id);
-        r["activations"] = json!({});
-        r["stopping"] = json!({});
-        r["runLeases"] = json!({});
-        r["launchOrigins"] = json!({});
-        r["directActivations"] = json!({});
+        changed |= migrate_external_failure_logs(r, id);
+        for field in ["activations", "stopping", "runLeases", "launchOrigins", "directActivations"] {
+            if !r[field].as_object().is_some_and(|map| map.is_empty()) {
+                r[field] = json!({});
+                changed = true;
+            }
+        }
     }
-    write_registry(state, &registry)
+    if changed { write_registry(state, &registry)?; }
+    Ok(())
 }
 pub async fn sleep_project(state: &HostState, project: &str) -> Result<(), HostError> {
     crate::language_servers::stop_resources(Some(project)).await?;
@@ -414,17 +431,32 @@ pub fn contribution_owner(state: &HostState, kind: &str, id: &str) -> Result<Str
     if !["layouts", "themes", "views", "commands", "languages", "grammars", "languageServers"].contains(&kind) {
         return Err(err("INVALID_ARGUMENT", "未知贡献类型"));
     }
-    let registry = read_registry(state)?;
-    for (owner, record) in registry["records"].as_object().into_iter().flatten() {
-        if record["installed"] == true
-            && record["manifest"]["contributes"][kind]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item[if kind == "grammars" { "scopeName" } else { "id" }] == id))
-        {
-            return Ok(owner.clone());
-        }
+    RegistrySnapshot::read(state)?.contribution(kind, id).map(|(owner, _)| owner.to_owned())
+}
+
+/// One registry revision shared by queries in a single host request.
+pub(crate) struct RegistrySnapshot(Value);
+impl RegistrySnapshot {
+    pub(crate) fn read(state: &HostState) -> Result<Self, HostError> {
+        read_registry(state).map(Self)
     }
-    Err(err("NOT_FOUND", format!("未找到已安装贡献 {id}")))
+
+    pub(crate) fn gate(&self, id: &str, project: Option<&str>) -> Result<(), HostError> {
+        check_gate(&self.0, id, project, &mut BTreeSet::new())
+    }
+
+    pub(crate) fn contribution(&self, kind: &str, id: &str) -> Result<(&str, &Value), HostError> {
+        let key = if kind == "grammars" { "scopeName" } else { "id" };
+        for (owner, record) in self.0["records"].as_object().into_iter().flatten() {
+            if record["installed"] == true {
+                if let Some(item) = record["manifest"]["contributes"][kind].as_array()
+                    .and_then(|items| items.iter().find(|item| item[key] == id)) {
+                    return Ok((owner.as_str(), item));
+                }
+            }
+        }
+        Err(err("NOT_FOUND", format!("未找到已安装贡献 {id}")))
+    }
 }
 fn check_gate(
     registry: &Value,
@@ -489,12 +521,7 @@ pub fn extension_gate(
     extension_id: &str,
     project_id: Option<&str>,
 ) -> Result<(), HostError> {
-    check_gate(
-        &read_registry(state)?,
-        extension_id,
-        project_id,
-        &mut BTreeSet::new(),
-    )
+    RegistrySnapshot::read(state)?.gate(extension_id, project_id)
 }
 pub fn activation_id(
     state: &HostState,
@@ -1229,8 +1256,11 @@ impl Drop for PlanGuard {
         }
     }
 }
-fn changed<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
-    let _ = app.emit("horizon:extension:v1", json!({"extensionId":id}));
+fn changed<R: tauri::Runtime>(app: &AppHandle<R>, id: &str, project: Option<&str>) {
+    let _ = app.emit("horizon:extension:v1", json!({"extensionId":id,"projectId":project}));
+}
+fn catalog_changed<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
+    let _ = app.emit("horizon:extension:v1", json!({"extensionId":id,"catalogChanged":true}));
 }
 fn append_log(r: &mut Value, action: &str) {
     if !r["logs"].is_array() {
@@ -1257,8 +1287,8 @@ fn known_host_lifecycle_message(message: &str) -> bool {
         "应用能力预设 minimal" | "应用能力预设 review" | "应用能力预设 development" | "应用能力预设 custom" |
         "Git 进程尚未退出，请重试停止" | EXTERNAL_FAILURE_MESSAGE | LEGACY_FAILURE_MESSAGE)
 }
-fn migrate_external_failure_logs(record: &mut Value, id: &str) {
-    if record["manifest"]["runtime"]["kind"] != "quickjs" || record["runtimeLogPrivacyVersion"] == 1 { return; }
+fn migrate_external_failure_logs(record: &mut Value, id: &str) -> bool {
+    if record["manifest"]["runtime"]["kind"] != "quickjs" || record["runtimeLogPrivacyVersion"] == 1 { return false; }
     if let Some(errors) = record["errors"].as_object_mut() {
         for (scope, failure) in errors {
             if failure["code"] == "EXTENSION_FAILED" {
@@ -1277,6 +1307,7 @@ fn migrate_external_failure_logs(record: &mut Value, id: &str) {
         }
     }
     record["runtimeLogPrivacyVersion"] = json!(1);
+    true
 }
 fn append_external_failure_log(record: &mut Value, summary: &Value) {
     if !record["logs"].is_array() { record["logs"] = json!([]); }
@@ -1311,7 +1342,7 @@ fn transition(
     }
     r["stopping"][key(project)] = json!(stopping);
     write_registry(state, &registry)?;
-    changed(app, id);
+    changed(app, id, project);
     Ok(())
 }
 fn dependency_check(registry: &Value, m: &Value) -> Result<(), HostError> {
@@ -1487,7 +1518,7 @@ fn begin_stop_targets<R: tauri::Runtime>(state: &HostState, app: &AppHandle<R>, 
         }
     }
     write_registry(state, &registry)?;
-    for id in ids { changed(app, id); }
+    for id in ids { changed(app, id, project); }
     Ok(())
 }
 fn cleanup_failed<R: tauri::Runtime>(state: &HostState, app: &AppHandle<R>, ids: &[String], project: Option<&str>, error: &HostError) -> Result<(), HostError> {
@@ -1495,7 +1526,7 @@ fn cleanup_failed<R: tauri::Runtime>(state: &HostState, app: &AppHandle<R>, ids:
     let mut registry = read_registry(state)?;
     for id in ids { let record = record_mut(&mut registry, id)?; set_cleanup_error(record, project, Some(&error.message)); bump(record); }
     write_registry(state, &registry)?;
-    for id in ids { changed(app, id); }
+    for id in ids { changed(app, id, project); }
     Ok(())
 }
 async fn stop_targets<R: tauri::Runtime>(state: &HostState, app: &AppHandle<R>, ids: &[String], project: Option<&str>) -> Result<(), HostError> {
@@ -1780,11 +1811,11 @@ pub async fn dispatch(
                     registry["records"][id] = old;
                     write_registry(&state, &registry)?;
                 }
-                changed(&app, id);
+                catalog_changed(&app, id);
                 return result;
             }
             consume_plan(&plan);
-            changed(&app, id);
+            catalog_changed(&app, id);
             let _ = state.emit_task(
                 &call.request_id,
                 json!({"type":"progress","phase":"完成安装登记"}),
@@ -1816,7 +1847,7 @@ pub async fn dispatch(
             bump(&mut r);
             registry["records"][id] = r;
             write_registry(&state, &registry)?;
-            changed(&app, id);
+            catalog_changed(&app, id);
             state_value(&registry, id, project)
         }
         "extension_enable" | "extension_project_override" | "extension_resume" => {
@@ -1886,7 +1917,7 @@ pub async fn dispatch(
                 .remove(key(target_project));
             bump_policy(r);
             write_registry(&state, &registry)?;
-            changed(&app, id);
+            changed(&app, id, target_project);
             let s = state_value(&registry, id, project)?;
             if call.method == "extension_resume" {
                 Ok(s)
@@ -1956,7 +1987,7 @@ pub async fn dispatch(
                 r["errors"].as_object_mut().unwrap().remove(key(project));
                 append_log(r, "实例按需激活");
                 write_registry(&state, &registry)?;
-                changed(&app, id);
+                changed(&app, id, project);
             }
             let r = record_mut(&mut registry, id)?;
             if !r["directActivations"].is_object() {
@@ -2003,8 +2034,8 @@ pub async fn dispatch(
             finish_document_stop(&state, &app, &ids, &plan, decisions)?;
             let _guard = lock().lock().unwrap();
             let mut registry = read_registry(&state)?;
-            for extension in ids {
-                let r = record_mut(&mut registry, &extension)?;
+            for extension in &ids {
+                let r = record_mut(&mut registry, extension)?;
                 if let Some(project) = target_project {
                     r["activations"].as_object_mut().unwrap().remove(project);
                     if r["projects"].get(project).is_none() {
@@ -2063,11 +2094,13 @@ pub async fn dispatch(
                 } else {
                     bump_policy(r);
                 }
-                changed(&app, &extension);
             }
             write_registry(&state, &registry)?;
             consume_plan(&plan);
-            changed(&app, id);
+            for extension in &ids {
+                if extension == id && plan["action"] == "uninstall" { catalog_changed(&app, id); }
+                else { changed(&app, extension, target_project); }
+            }
             Ok(
                 json!({"state":state_value(&registry,id,project)?,"resourcesReleased":true,"uiReclaim":"retainedModule"}),
             )
@@ -2163,7 +2196,7 @@ pub async fn dispatch(
             append_log(r, "已回退到上一个校验版本");
             bump(r);
             write_registry(&state, &registry)?;
-            changed(&app, id);
+            catalog_changed(&app, id);
             state_value(&registry, id, project)
         }
         "extension_sdk_call" => sdk_call(state.clone(), app.clone(), &call).await,
@@ -2232,7 +2265,7 @@ pub async fn dispatch(
                 (p["scope"] == "project").then(|| project.unwrap().to_owned())
             };
             crate::language_servers::stop_extension(id, target_project.as_deref()).await?;
-            changed(&app, id);
+            changed(&app, id, target_project.as_deref());
             Ok(json!({"saved":true}))
         }
         "extension_logs" => {
@@ -2437,14 +2470,14 @@ pub fn runtime_failed(
                             append_log(record, &error.message);
                             bump(record);
                             let _ = write_registry_path(&path, &registry);
-                            changed(&app, &id);
+                            changed(&app, &id, project.as_deref());
                         }
                     }
                 }
             }
         });
     }
-    changed(app, id);
+    changed(app, id, project);
     Ok(())
 }
 
@@ -2496,7 +2529,7 @@ mod cleanup_failure_tests {
 
         worker.fail_next_terminate();
         begin_stop_targets(&state, handle, &ids, Some(project)).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), json!({"extensionId":id}));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), json!({"extensionId":id,"projectId":project}));
         let pausing = state_value(&read_registry(&state).unwrap(), &id, Some(project)).unwrap();
         assert_eq!(pausing["runState"], "pausing");
         assert_eq!(pausing["activationId"], activation);
@@ -2505,7 +2538,7 @@ mod cleanup_failure_tests {
 
         let failure = stop_targets(&state, handle, &ids, Some(project)).await.unwrap_err();
         assert_eq!(failure.code, "CLEANUP_FAILED");
-        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), json!({"extensionId":id}));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), json!({"extensionId":id,"projectId":project}));
         let failed_registry = read_registry(&state).unwrap();
         let failed = state_value(&failed_registry, &id, Some(project)).unwrap();
         assert_eq!(failed["runState"], "cleanupFailed");

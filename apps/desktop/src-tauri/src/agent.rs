@@ -11,6 +11,8 @@ use uuid::Uuid;
 use tokio::net::UnixListener;
 #[path = "agent_platform.rs"]
 mod platform;
+#[path = "agent_review.rs"]
+mod review;
 
 const VERSION: &str = "1.4.0";
 const POLICY: &str = include_str!("../../../../packages/pi-policy/horizon-policy.ts");
@@ -55,7 +57,7 @@ struct Session { #[serde(default)] created_at:u64, session_id: String, project_i
 struct Baseline { #[serde(default)] buffer_selected: bool, relative: String, original_hash: Option<String>, baseline_hash: Option<String>, disk_revision: Value, editor_revision: Option<u64>, document_id: Option<String>, file_id: String }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Review { #[serde(default)] completed: bool, review_id: String, project_id: String, session_id: String, copy: PathBuf, baseline_dir: PathBuf, baseline: BTreeMap<String, Baseline>, discarded: bool, applied: HashSet<String> }
+struct Review { #[serde(default)] completed: bool, review_id: String, project_id: String, session_id: String, copy: PathBuf, baseline_dir: PathBuf, baseline: BTreeMap<String, Baseline>, discarded: bool, applied: HashSet<String>, #[serde(skip)] read_index: HashMap<String, review::Entry> }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Preferences { revision:u64, default_connection:Option<String>, project_connections:HashMap<String,String> }
@@ -228,7 +230,7 @@ async fn prepare_copy(state: &HostState, s: &Session, snapshot: &Snapshot, selec
     let result=(|| -> Result<()> { for b in baseline.values() { let original=confined(&root,&b.relative)?; if disk_hash(&original)? != b.original_hash { return Err(err("FILE_CHANGED","准备任务副本时源文件改变，请重试")); } let target=confined(&copy,&b.relative)?; if b.baseline_hash.is_some() { copy_file(&baseline_dir.join(&b.relative),&target)?; if original.exists() { fs::set_permissions(&target,fs::metadata(original)?.permissions())?; } } else if target.exists() { fs::remove_file(target)?; } }
         for b in baseline.values(){let original=confined(&root,&b.relative)?;if disk_hash(&original)?!=b.original_hash || (original.exists()&&crate::files::disk_revision(&original)?!=b.disk_revision){return Err(err("FILE_CHANGED","复制期间源项目发生变化，请重试"));}if b.buffer_selected{let doc=state.document_meta(b.document_id.as_deref().unwrap())?;if doc["editorRevision"].as_u64()!=b.editor_revision{return Err(err("STALE_VERSION","复制期间编辑内容发生变化，请重新冻结"));}}}Ok(()) })();
     if let Err(e)=result { let _=git(&root,&["worktree","remove","--force",copy.to_str().unwrap()]).await; return Err(e); }
-    let r=Review{completed:false,review_id:rid.clone(),project_id:s.project_id.clone(),session_id:s.session_id.clone(),copy,baseline_dir,baseline,discarded:false,applied:HashSet::new()};
+    let r=Review{completed:false,review_id:rid.clone(),project_id:s.project_id.clone(),session_id:s.session_id.clone(),copy,baseline_dir,baseline,discarded:false,applied:HashSet::new(),read_index:HashMap::new()};
     { let mut m=memory().lock().unwrap(); m.store.reviews.insert(rid.clone(),r.clone()); if let Some(s)=m.store.sessions.get_mut(&s.session_id) { s.review_id=Some(rid); } } persist(state)?; Ok(r)
 }
 fn delta_window_available(state:&HostState,request:&str)->bool {
@@ -468,7 +470,8 @@ async fn run_pi(state: Arc<HostState>, call: &Call, mut s: Session, c: Connectio
     for _ in 0..20{if memory().lock().unwrap().runs.get(&s.session_id).is_none_or(|r|r.execution_pids.is_empty()){break;}tokio::time::sleep(Duration::from_millis(50)).await;}broker.shutdown().await;drop(broker);diagnostic.abort();{let mut m=memory().lock().unwrap();m.runs.remove(&s.session_id);if let Some(session)=m.store.sessions.get_mut(&s.session_id){session.state="dormant".into();session.instance_id=None;session.resume_available=true;}}if !is_test{persist(&state)?;}else{let _=fs::remove_dir_all(&work_dir);}result
 }
 
-fn get_review(call: &Call) -> Result<Review> { let rid=field(&call.params,"reviewId")?;let r=memory().lock().unwrap().store.reviews.get(rid).cloned().ok_or_else(||err("NOT_FOUND","任务审查不存在"))?;if call.scope["projectId"].as_str()!=Some(&r.project_id){return Err(err("STALE_SCOPE","任务审查不属于当前项目"));}if r.discarded{return Err(err("NOT_FOUND","任务副本已放弃"));}Ok(r) }
+fn checked_review<'a>(store: &'a Store, call: &Call) -> Result<&'a Review> { let rid=field(&call.params,"reviewId")?;let r=store.reviews.get(rid).ok_or_else(||err("NOT_FOUND","任务审查不存在"))?;if call.scope["projectId"].as_str()!=Some(&r.project_id){return Err(err("STALE_SCOPE","任务审查不属于当前项目"));}if r.discarded{return Err(err("NOT_FOUND","任务副本已放弃"));}Ok(r) }
+fn get_review(call: &Call) -> Result<Review> { checked_review(&memory().lock().unwrap().store,call).cloned() }
 async fn review_files(state: &HostState, r: &Review) -> Result<Vec<Value>> {
     let root=state.project_root(&r.project_id)?;let mut paths=r.baseline.keys().cloned().collect::<HashSet<_>>();
     for p in git(&r.copy,&["ls-files","--cached","--others","--exclude-standard","-z"]).await?.split(|b|*b==0).filter(|s|!s.is_empty()){if let Ok(s)=std::str::from_utf8(p){paths.insert(s.into());}}
@@ -507,20 +510,23 @@ async fn apply_review(state: &HostState, call: &Call, r: &Review) -> Result<Valu
     let files=review_files(state,r).await?;let targets=call.params["targets"].as_array().ok_or_else(||err("INVALID_ARGUMENT","缺少应用目标"))?;let root=state.project_root(&r.project_id)?;let open=state.open_documents(Some(&r.project_id));let mut results=Vec::new();
     for target in targets {let fid=field(target,"fileId")?;let outcome=(||->Result<Value>{
         let _file_guard=state.file_lock.lock().unwrap();
-        let item=files.iter().find(|f|f["file"]["fileId"]==fid).ok_or_else(||err("NOT_FOUND","审查文件不存在"))?;if item["canApply"]!=true{return Err(err("FILE_CHANGED","原文件已变化或该修改已应用"));}let rel=field(item,"relativePath")?;let original=confined(&root,rel)?;let b=r.baseline.get(rel);
+        let item=files.iter().find(|f|f["file"]["fileId"]==fid).ok_or_else(review::stale_copy)?;if item["canApply"]!=true{return Err(err("FILE_CHANGED","原文件已变化或该修改已应用"));}let rel=field(item,"relativePath")?;let original=confined(&root,rel)?;let b=r.baseline.get(rel);
+        let expected_after = review::expected_after(target, item)?;
         if target["expectedDiskRevision"]!=item["expectedDiskRevision"] {return Err(err("STALE_VERSION","应用请求未绑定审查基线"));}
         if disk_hash(&original)?!=b.and_then(|b|b.original_hash.clone()){return Err(err("FILE_CHANGED","原项目文件已经改变"));}
         if original.exists() && !item["expectedDiskRevision"].is_null() && crate::files::disk_revision(&original)?!=item["expectedDiskRevision"]{return Err(err("FILE_CHANGED","文件身份或时间已变化，请刷新审查"));}
         let after=confined(&r.copy,rel)?;if let Some(doc)=open.iter().find(|d|d["file"]["fileId"]==fid||d["fileId"]==fid){
-            if !after.exists(){return Err(err("DOCUMENT_OPEN","关闭该文档并确认删除后重试"));}
+            let digest = expected_after.ok_or_else(||err("DOCUMENT_OPEN","关闭该文档并确认删除后重试"))?;
             let expected=b.and_then(|b|b.editor_revision).or_else(||target["expectedEditorRevision"].as_u64()).unwrap_or(doc["editorRevision"].as_u64().unwrap_or(0));
             if doc["editorRevision"].as_u64()!=Some(expected){return Err(err("STALE_VERSION","文档编辑版本已变化"));}
             if doc["state"]!="clean" && !b.is_some_and(|b|b.buffer_selected){return Err(err("STALE_VERSION","文档含未包含在任务基线中的编辑，请手动合并"));}
-            let text=fs::read_to_string(after)?;let document_id=field(doc,"documentId")?;let proposed=state.document_propose(document_id,expected,&text)?;
-            memory().lock().unwrap().applications.insert(field(&proposed,"proposalId")?.into(),EditorApplication{review_id:r.review_id.clone(),relative:rel.into(),document_id:document_id.into(),content_hash:hash(&text),expected_revision:expected});
+            let text=fs::read_to_string(after)?;
+            if hash(&text) != digest { return Err(review::stale_copy()); }
+            let document_id=field(doc,"documentId")?;let proposed=state.document_propose(document_id,expected,&text)?;
+            memory().lock().unwrap().applications.insert(field(&proposed,"proposalId")?.into(),EditorApplication{review_id:r.review_id.clone(),relative:rel.into(),document_id:document_id.into(),content_hash:digest.to_owned(),expected_revision:expected});
             return Ok(json!({"fileId":fid,"state":"proposed","applicationId":proposed["proposalId"],"detail":proposed}));
         }
-        if after.exists(){if let Some(p)=original.parent(){fs::create_dir_all(p)?;}let tmp=original.with_file_name(format!(".horizon-{}",id()));copy_file(&after,&tmp)?;if disk_hash(&original)?!=b.and_then(|b|b.original_hash.clone()){let _=fs::remove_file(tmp);return Err(err("FILE_CHANGED","写入前原文件已变化"));}fs::rename(tmp,&original)?;}else if original.exists(){fs::remove_file(&original)?;}
+        review::write_disk(&original, &after, b.and_then(|b|b.original_hash.as_deref()), expected_after)?;
         if let Some(stored)=memory().lock().unwrap().store.reviews.get_mut(&r.review_id){stored.applied.insert(rel.into());}Ok(json!({"fileId":fid,"state":"applied"}))})();
         results.push(outcome.unwrap_or_else(|e|json!({"fileId":fid,"state":"failed","error":e})));
     }finish_review_if_applied(state,&r.review_id).await?;persist(state)?;Ok(json!({"results":results}))
@@ -615,8 +621,8 @@ pub async fn dispatch(state: Arc<HostState>, _app: AppHandle, call: Call, _chann
         "agent_interaction_answer"=>{let s=session(&call)?;let iid=field(&call.params,"interactionId")?;let mut m=memory().lock().unwrap();let p=m.permissions.get(iid).ok_or_else(||err("PERMISSION_EXPIRED","授权已处理、过期或取消"))?;if p.session_id!=s.session_id||p.digest!=field(&call.params,"operationDigest")?{return Err(err("STALE_SCOPE","授权内容或会话不匹配"));}if p.expires<now(){m.permissions.remove(iid);return Err(err("PERMISSION_EXPIRED","授权已过期"));}let p=m.permissions.remove(iid).unwrap();let approved=call.params["decision"]=="allowOnce";let _=p.answer.send(approved);Ok(json!({"accepted":true}))},
         "agent_message_read"=>{let s=session(&call)?;message_page(&state,&s,field(&call.params,"messageId")?,call.params["cursor"].as_str())},
         "agent_transcript_read"=>{let s=session(&call)?;let limit=call.params["limit"].as_u64().unwrap_or(50).clamp(1,100) as usize;transcript_page(&state,&s,call.params["cursor"].as_str(),limit)},
-        "review_get"=>{let r=get_review(&call)?;let files=review_files(&state,&r).await?;Ok(json!({"reviewId":r.review_id,"origin":"taskCopy","files":files,"baseline":"当前磁盘及显式选择的未保存快照","taskCopyPath":r.copy}))},
-        "review_file_read"=>{let r=get_review(&call)?;let files=review_files(&state,&r).await?;let fid=field(&call.params,"fileId")?;let item=files.iter().find(|v|v["file"]["fileId"]==fid).ok_or_else(||err("NOT_FOUND","审查文件不存在"))?;let rel=field(item,"relativePath")?;let base=match field(&call.params,"side")?{"baseline"=>&r.baseline_dir,"after"=>&r.copy,_=>return Err(err("INVALID_ARGUMENT","无效审查侧"))};let bytes=fs::read(confined(base,rel)?)?;let digest=hash(&bytes);if bytes.contains(&0){return Ok(json!({"binary":true,"contentHash":digest,"nextCursor":null}));}let text=String::from_utf8(bytes).map_err(|_|err("BINARY_FILE","文件不是 UTF-8"))?;let offset=call.params["cursor"].as_str().and_then(|v|v.parse::<usize>().ok()).unwrap_or(0);let limit=call.params["limitBytes"].as_u64().unwrap_or(256*1024).min(1024*1024) as usize;if !text.is_char_boundary(offset){return Err(err("INVALID_ARGUMENT","无效分页游标"));}let mut end=(offset+limit).min(text.len());while !text.is_char_boundary(end){end-=1;}Ok(json!({"text":&text[offset..end],"binary":false,"contentHash":digest,"nextCursor":if end<text.len(){Some(end.to_string())}else{None}}))},
+        "review_get"=>review::get(&state,&call).await,
+        "review_file_read"=>review::read(&call),
         "review_apply"=>{let r=get_review(&call)?;apply_review(&state,&call,&r).await},
         "review_editor_result"=>{
             let r=get_review(&call)?;let aid=field(&call.params,"applicationId")?;
@@ -631,7 +637,7 @@ pub async fn dispatch(state: Arc<HostState>, _app: AppHandle, call: Call, _chann
             }
             m.applications.remove(aid);}finish_review_if_applied(&state,&r.review_id).await?;persist(&state)?;Ok(json!({"recorded":true}))
         },
-        "review_discard"=>{let r=get_review(&call)?;if memory().lock().unwrap().runs.contains_key(&r.session_id){return Err(err("AGENT_BUSY","请先停止任务"));}if call.params["deleteTaskCopy"]==true{let root=state.project_root(&r.project_id)?;git(&root,&["worktree","remove","--force",r.copy.to_str().unwrap()]).await?;}if let Some(r)=memory().lock().unwrap().store.reviews.get_mut(&r.review_id){r.discarded=true;}persist(&state)?;Ok(json!({"discarded":true}))},
+        "review_discard"=>{let r=get_review(&call)?;if memory().lock().unwrap().runs.contains_key(&r.session_id){return Err(err("AGENT_BUSY","请先停止任务"));}if call.params["deleteTaskCopy"]==true{let root=state.project_root(&r.project_id)?;git(&root,&["worktree","remove","--force",r.copy.to_str().unwrap()]).await?;}if let Some(r)=memory().lock().unwrap().store.reviews.get_mut(&r.review_id){r.discarded=true;r.read_index.clear();}persist(&state)?;Ok(json!({"discarded":true}))},
         _=>Err(err("METHOD_NOT_FOUND",format!("未知 Agent 方法 {}",call.method)))
     }
 }
@@ -796,7 +802,7 @@ mod tests {
         let sid=id();let session_dir=data(&state).unwrap().join("sessions").join(&sid);private_dir(&session_dir).unwrap();let s=Session{created_at:now_ms(),session_id:sid.clone(),project_id:project_id.clone(),connection_id:c.connection_id.clone(),profile:"task".into(),state:"dormant".into(),instance_id:None,instance_epoch:0,resume_available:false,pi_file:session_dir.join("session.jsonl").to_string_lossy().into_owned(),review_id:None,messages:vec![]};memory().lock().unwrap().store.sessions.insert(sid.clone(),s.clone());
         let denied=execute(state.clone(),s.clone(),c.clone(),"HORIZON_TEST_WRITE denial",false).await.unwrap();assert_eq!(denied["state"],"succeeded");let review_id=field(&denied,"reviewId").unwrap();let r=memory().lock().unwrap().store.reviews[review_id].clone();assert_eq!(fs::read_to_string(r.copy.join("example.txt")).unwrap(),"user unstaged change\n");assert!(review_files(&state,&r).await.unwrap().is_empty());assert!(!smudge_marker.exists(),"task preparation must not execute repository smudge filters");
         let s=memory().lock().unwrap().store.sessions[&sid].clone();let accepted=execute(state.clone(),s,c.clone(),"HORIZON_TEST_WRITE allow",true).await.unwrap();assert_eq!(accepted["state"],"succeeded");assert_eq!(fs::read_to_string(root.join("example.txt")).unwrap(),"user unstaged change\n");assert_eq!(fs::read(root.join(".git/index")).unwrap(),index_before);
-        let files=review_files(&state,&r).await.unwrap();assert_eq!(files.len(),1);let applying=call_for(&project_id,"review_apply",json!({"reviewId":review_id,"targets":[{"fileId":files[0]["file"]["fileId"],"expectedDiskRevision":files[0]["expectedDiskRevision"]}]}));let applied=apply_review(&state,&applying,&r).await.unwrap();assert_eq!(applied["results"][0]["state"],"applied");assert_eq!(fs::read_to_string(root.join("example.txt")).unwrap(),"changed by real Pi through Horizon broker\n");assert_eq!(fs::read(root.join(".git/index")).unwrap(),index_before);
+        let files=review_files(&state,&r).await.unwrap();assert_eq!(files.len(),1);let applying=call_for(&project_id,"review_apply",json!({"reviewId":review_id,"targets":[{"fileId":files[0]["file"]["fileId"],"expectedAfterHash":files[0]["afterHash"],"expectedDiskRevision":files[0]["expectedDiskRevision"]}]}));let applied=apply_review(&state,&applying,&r).await.unwrap();assert_eq!(applied["results"][0]["state"],"applied");assert_eq!(fs::read_to_string(root.join("example.txt")).unwrap(),"changed by real Pi through Horizon broker\n");assert_eq!(fs::read(root.join(".git/index")).unwrap(),index_before);
         let s=memory().lock().unwrap().store.sessions[&sid].clone();let command=execute(state.clone(),s,c.clone(),"HORIZON_TEST_EXEC environment",true).await.unwrap();let text=field(&command,"text").unwrap();assert!(text.contains("PATH="));assert!(!text.contains("HORIZON_MODEL_KEY"));assert!(!text.contains(credential));assert!(!text.contains("HORIZON_BROKER_TOKEN"));
         let s=memory().lock().unwrap().store.sessions[&sid].clone();let unknown=execute(state.clone(),s,c.clone(),"HORIZON_TEST_UNKNOWN_TOOL",true).await.unwrap();assert_eq!(unknown["state"],"succeeded");assert!(!root.join("should-never-exist").exists());assert!(!r.copy.join("should-never-exist").exists());
         // A selected UTF-16 excerpt must not replace the full buffer task baseline.
@@ -816,7 +822,7 @@ mod tests {
         let mut buffer_snapshot=snapshot(&sid_buffer);buffer_snapshot.items=vec![json!({"source":"buffer","file":fid,"relativePath":"example.txt","editorRevision":1,"documentId":document_id,"range":{"fromUtf16":0,"toUtf16":8}})];buffer_snapshot.texts=vec!["unsaved ".into()];buffer_snapshot.buffer_bases.insert("example.txt".into(),buffer_text.into());
         let br=prepare_copy(&state,&s_buffer,&buffer_snapshot,&[]).await.unwrap();assert_eq!(fs::read_to_string(br.copy.join("example.txt")).unwrap(),buffer_text);assert_eq!(state.document_meta(document_id).unwrap()["editorRevision"],1);
         fs::write(br.copy.join("example.txt"),"task result for dirty buffer\n").unwrap();let bf=review_files(&state,&br).await.unwrap();
-        let ba=call_for(&project_id,"review_apply",json!({"reviewId":br.review_id,"targets":[{"fileId":bf[0]["file"]["fileId"],"expectedDiskRevision":bf[0]["expectedDiskRevision"],"expectedEditorRevision":1}]}));
+        let ba=call_for(&project_id,"review_apply",json!({"reviewId":br.review_id,"targets":[{"fileId":bf[0]["file"]["fileId"],"expectedAfterHash":bf[0]["afterHash"],"expectedDiskRevision":bf[0]["expectedDiskRevision"],"expectedEditorRevision":1}]}));
         let proposed=apply_review(&state,&ba,&br).await.unwrap();assert_eq!(proposed["results"][0]["state"],"proposed");assert_eq!(fs::read_to_string(root.join("example.txt")).unwrap(),"changed by real Pi through Horizon broker\n");assert_eq!(state.document_meta(document_id).unwrap()["state"],"dirty");
         state.documents.lock().unwrap().get_mut(document_id).unwrap().meta["editorRevision"]=json!(2);let stale=apply_review(&state,&ba,&br).await.unwrap();assert_eq!(stale["results"][0]["error"]["code"],"STALE_VERSION");
         state.documents.lock().unwrap().remove(document_id);

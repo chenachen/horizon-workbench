@@ -1,0 +1,138 @@
+{
+  "scene": "One tracked, committed text file, one 64 MiB untracked file. Warm cache; each scenario warmed once per binary. Nine paired samples with alternating run order. Total sidecar subprocess wall time, no desktop host/WebView. Untimed git Trace2 command count per scene.",
+  "platform": "macOS-26.3.1-arm64-arm-64bit-Mach-O",
+  "git": "git version 2.50.1 (Apple Git-155)",
+  "binary_sha256": [
+    "afb836f2ab520bcf0267db955141c2a280d827c0d2ea6b2e7aebad28a3998ded",
+    "78579aea76e6d60f134421dcef1ecab8316f3352ba368234187009a9b4e39c24"
+  ],
+  "cases": {
+    "branches": {
+      "before": {
+        "samples_ms": [
+          785.163,
+          617.944,
+          657.011,
+          575.954,
+          591.992,
+          554.39,
+          570.12,
+          650.959,
+          688.794
+        ],
+        "median_ms": 617.944,
+        "git_commands": [
+          "rev-parse",
+          "status",
+          "rev-parse",
+          "rev-parse",
+          "rev-parse",
+          "rev-parse",
+          "status",
+          "rev-parse",
+          "rev-parse",
+          "rev-parse",
+          "for-each-ref",
+          "remote"
+        ],
+        "requests": [
+          [
+            "git_status",
+            {}
+          ],
+          [
+            "git_branches",
+            {}
+          ]
+        ]
+      },
+      "after": {
+        "samples_ms": [
+          334.542,
+          326.353,
+          315.384,
+          314.563,
+          304.676,
+          301.169,
+          292.793,
+          306.452,
+          304.149
+        ],
+        "median_ms": 306.452,
+        "git_commands": [
+          "rev-parse",
+          "status",
+          "rev-parse",
+          "rev-parse",
+          "rev-parse",
+          "for-each-ref",
+          "remote"
+        ],
+        "requests": [
+          [
+            "git_status",
+            {
+              "includeBranches": true
+            }
+          ]
+        ]
+      }
+    },
+    "history": {
+      "before": {
+        "samples_ms": [
+          305.535,
+          301.066,
+          297.904,
+          285.645,
+          284.904,
+          285.807,
+          286.99,
+          288.002,
+          283.968
+        ],
+        "median_ms": 286.99,
+        "git_commands": [
+          "rev-parse",
+          "status",
+          "rev-parse",
+          "rev-parse",
+          "rev-parse",
+          "log"
+        ],
+        "requests": [
+          [
+            "git_history",
+            {}
+          ]
+        ]
+      },
+      "after": {
+        "samples_ms": [
+          74.546,
+          73.087,
+          76.888,
+          71.694,
+          61.547,
+          60.06,
+          65.342,
+          71.974,
+          63.438
+        ],
+        "median_ms": 71.694,
+        "git_commands": [
+          "rev-parse",
+          "rev-parse",
+          "rev-parse",
+          "log"
+        ],
+        "requests": [
+          [
+            "git_history",
+            {}
+          ]
+        ]
+      }
+    }
+  }
+}

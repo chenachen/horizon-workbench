@@ -277,6 +277,7 @@ export function TerminalPanel({
         <span className="terminal-header-spacer" />
         <select
           aria-label="终端会话"
+          title={active?.cwd}
           value={active?.processInstanceId ?? ""}
           onChange={(e) => {
             selectedTerminals.set(projectId, e.target.value);

@@ -107,6 +107,19 @@ describe('TextMate document highlighting', () => {
     expect(color(4)).toBe('#aa00aa');
   });
 
+  it('yields before tokenizing a long line and preserves the preceding grammar state', async () => {
+    const { state, cache, tokenize } = await fixture('/*\n' + 'x'.repeat(2049) + '*/\nconst y = 1;');
+    expect(cache.tokenizeThrough(3, Infinity, 2048)).toBe(false);
+    expect(cache.readyThrough).toBe(1);
+    expect(tokenize).toHaveBeenCalledTimes(1);
+    expect(cache.tokensFor(3)).toBeUndefined();
+
+    const edit = state.update({ changes: { from: state.doc.line(2).from, to: state.doc.line(2).to, insert: '*/' } });
+    cache.update(edit.state.doc, edit.changes);
+    expect(cache.tokenizeThrough(3, Infinity, 2048)).toBe(true);
+    expect(cache.readyThrough).toBe(3);
+  });
+
   it('reuses the unchanged suffix when an edit preserves the grammar state', async () => {
     const { state, cache, tokenize, color } = await fixture(Array.from({ length: 500 }, (_, index) => `const a${index} = 1;`).join('\n'));
     cache.tokenizeThrough(state.doc.lines);

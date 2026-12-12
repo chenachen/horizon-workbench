@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildDiffRows, collapseDiffRows, parseDiff, type DiffRow, type FoldRow } from './diffModel';
+import { buildDiffRows, collapseDiffRows, layoutDiffRows, DiffParser, parseDiff, type DiffRow, type FoldRow } from './diffModel';
 
 const fullFilePatch = (count: number, changed: number[]) => {
   const changedLines = new Set(changed);
@@ -58,6 +58,38 @@ describe('parseDiff', () => {
   });
 });
 
+describe('incremental diff pages', () => {
+  const patch = 'diff --git a/test b/test\n@@ -13,3 +13,3 @@\r\n 同一行\r\n-'.concat('跨页'.repeat(800), '\r\n+changed\r\n 尾行');
+  it('preserves hunk state, CRLF, multibyte source text and an unterminated last line', () => {
+    const expected = parseDiff(patch);
+    for (const size of [1, 7, 87, 703]) {
+      const parser = new DiffParser();
+      for (let index = 0; index < patch.length; index += size) parser.append(patch.slice(index, index + size), index + size >= patch.length);
+      expect(parser.model).toEqual(expected);
+    }
+    expect(expected).toMatchObject({ changes: 1, added: 1, removed: 1, oldLines: 15, newLines: 15 });
+  });
+  it('carries both panes’ maximum widths across a partial tabbed line', () => {
+    const first = new DiffParser();
+    first.append('@@ -1 +1 @@\n-abc\t中\n+\t', false);
+    expect(first.visible().maxColumns).toEqual({ old: 6, new: 4 });
+    const second = new DiffParser(first);
+    second.append('文字', true);
+    expect(second.maxColumns).toEqual({ old: 6, new: 8 });
+    expect(first.maxColumns.new).toBe(0);
+  });
+  it('keeps the previously displayed page immutable when a continuation is discarded', () => {
+    const first = new DiffParser();
+    first.append('@@ -1 +1 @@\n-before\n+par', false);
+    expect(first.visible().model.lines.map(line => line.text)).toEqual(['before', 'par']);
+    const next = new DiffParser(first);
+    next.append('tial', true);
+    expect(first.model.lines.map(line => line.text)).toEqual(['before']);
+    expect(next.model.lines.map(line => line.text)).toEqual(['before', 'partial']);
+    expect(next.model.changes).toBe(1);
+  });
+});
+
 describe('buildDiffRows', () => {
   it('keeps every inline line and source index', () => {
     const parsed = parseDiff('@@ -1,2 +1,2 @@\n same\n-old\n+new\n');
@@ -76,6 +108,16 @@ describe('buildDiffRows', () => {
     expect(rows[1]).toMatchObject({ kind: 'modified', sourceIndex: 1, oldText: 'old-a', newText: 'new-a', oldLine: 2, newLine: 2, changeIndex: 0 });
     expect(rows[2]).toMatchObject({ kind: 'modified', sourceIndex: 2, oldText: 'old-b', newText: 'new-b' });
     expect(rows[3]).toMatchObject({ kind: 'added', sourceIndex: 5, oldText: undefined, newText: 'new-c', newLine: 4 });
+  });
+
+  it('extends the split layout when the next page supplies the other side of a change', () => {
+    const parsed = parseDiff('@@ -1,4 +1,5 @@\n context\n-old-a\n-old-b\n+new-a\n+new-b\n+new-c\n last\n');
+    const prefix = layoutDiffRows(parsed.lines.slice(0, 4), true);
+    const full = layoutDiffRows(parsed.lines, true, prefix);
+    expect(full.rows).toEqual(buildDiffRows(parsed.lines, true));
+    expect(full.rows[0]).toBe(prefix.rows[0]);
+    expect(prefix.rows[2].kind).toBe('removed');
+    expect(full.rows[2]).toMatchObject({ kind: 'modified', oldText: 'old-b', newText: 'new-b' });
   });
 
   it('preserves pure additions and deletions', () => {

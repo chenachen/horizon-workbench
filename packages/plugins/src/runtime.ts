@@ -28,6 +28,13 @@ export class PluginRuntime {
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
   onActivationError = (listener: (state: ExtensionState, projectId: string | undefined, error: unknown) => void) => { this.errorListeners.add(listener); return () => { this.errorListeners.delete(listener); }; };
   getSnapshot = (projectId?: string) => this.states.get(projectId ?? '@app') ?? EMPTY;
+  needsLifecycleUpdates(projectId?: string) {
+    for (const instance of this.ownedInstances) if (instance.projectId === projectId) return true;
+    // A native lease can already exist while its language server is still
+    // starting, or while cleanup is in progress without a frontend instance.
+    return this.getSnapshot(projectId).some(state => state.activationId || state.runState === 'pausing');
+  }
+  forgetSnapshot(projectId: string) { this.states.delete(projectId); }
   getSlotSnapshot = (slot: UiSlotId) => this.slotSnapshots.get(slot) ?? EMPTY_SLOTS;
   getDiagnostics() {
     // Cordis 4.0.0-rc.12 exposes the actual callback collections in its types.

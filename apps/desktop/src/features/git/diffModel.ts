@@ -24,98 +24,129 @@ export type FoldRow = {
   hiddenLines: number;
 };
 
-export function parseDiff(patch: string): {
+function textColumns(text: string) {
+  let columns = 0;
+  for (const character of text) {
+    if (character === '\t') columns += 4 - columns % 4;
+    else columns += character.codePointAt(0)! > 255 ? 2 : 1;
+  }
+  return columns;
+}
+
+type DiffModel = {
   lines: DiffLine[];
   changes: number;
   added: number;
   removed: number;
   oldLines: number;
   newLines: number;
-} {
-  const lines: DiffLine[] = [];
-  let oldLine = 0, newLine = 0, oldRemaining = 0, newRemaining = 0;
-  let changes = 0, added = 0, removed = 0, oldLines = 0, newLines = 0;
-  let changeIndex: number | undefined;
+};
 
-  for (const raw of patch.split('\n')) {
-    const text = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text);
-    if (header) {
-      oldLine = Number(header[1]);
-      oldRemaining = header[2] === undefined ? 1 : Number(header[2]);
-      newLine = Number(header[3]);
-      newRemaining = header[4] === undefined ? 1 : Number(header[4]);
-      changeIndex = undefined;
-      continue;
-    }
-    if ((!oldRemaining && !newRemaining) || !text || text.startsWith('\\')) continue;
+// A continuation starts from the preceding hunk state. Only complete patch lines
+// advance that state; a page may end in the middle of a header or a source line.
+export class DiffParser {
+  readonly model: DiffModel;
+  readonly maxColumns: { old: number; new: number };
+  private position: { old: number; next: number; oldRemaining: number; newRemaining: number; change?: number };
+  private fragment: string;
 
-    if (text[0] === ' ') {
-      lines.push({ kind: 'context', text: text.slice(1), oldLine, newLine });
-      oldLines = Math.max(oldLines, oldLine++);
-      newLines = Math.max(newLines, newLine++);
-      oldRemaining--;
-      newRemaining--;
-      changeIndex = undefined;
-    } else if (text[0] === '-' || text[0] === '+') {
-      if (changeIndex === undefined) changeIndex = changes++;
-      if (text[0] === '-') {
-        lines.push({ kind: 'removed', text: text.slice(1), oldLine, changeIndex });
-        oldLines = Math.max(oldLines, oldLine++);
-        oldRemaining--;
-        removed++;
+  constructor(previous?: DiffParser) {
+    this.model = previous ? { ...previous.model, lines: previous.model.lines.slice() } :
+      { lines: [], changes: 0, added: 0, removed: 0, oldLines: 0, newLines: 0 };
+    this.maxColumns = previous ? { ...previous.maxColumns } : { old: 0, new: 0 };
+    this.position = previous ? { ...previous.position } : { old: 0, next: 0, oldRemaining: 0, newRemaining: 0 };
+    this.fragment = previous?.fragment ?? '';
+  }
+
+  visible(): DiffParser {
+    // A long source line can occupy the entire page. Its prefix is readable now,
+    // while the persisted parser waits for the rest before counting the line.
+    if (!this.fragment || ![' ', '+', '-'].includes(this.fragment[0]) || (!this.position.oldRemaining && !this.position.newRemaining)) return this;
+    const preview = new DiffParser(this);
+    preview.append('', true);
+    return preview;
+  }
+
+  append(patch: string, complete: boolean) {
+    const end = complete ? patch.length : patch.lastIndexOf('\n') + 1;
+    if (!end && !complete) { this.fragment += patch; return; }
+    const text = this.fragment + patch.slice(0, end);
+    this.fragment = patch.slice(end);
+    const pos = this.position, model = this.model;
+    for (const raw of text.split('\n')) {
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (header) {
+        pos.old = Number(header[1]);
+        pos.oldRemaining = header[2] === undefined ? 1 : Number(header[2]);
+        pos.next = Number(header[3]);
+        pos.newRemaining = header[4] === undefined ? 1 : Number(header[4]);
+        pos.change = undefined;
+        continue;
+      }
+      if (!pos.oldRemaining && !pos.newRemaining) continue;
+      const kind = line[0];
+      if (kind !== ' ' && kind !== '-' && kind !== '+') continue;
+      const content = line.slice(1), width = textColumns(content);
+      if (kind !== '+') this.maxColumns.old = Math.max(this.maxColumns.old, width);
+      if (kind !== '-') this.maxColumns.new = Math.max(this.maxColumns.new, width);
+      if (kind === ' ') {
+        model.lines.push({ kind: 'context', text: content, oldLine: pos.old, newLine: pos.next });
+        model.oldLines = Math.max(model.oldLines, pos.old++);
+        model.newLines = Math.max(model.newLines, pos.next++);
+        pos.oldRemaining--; pos.newRemaining--;
+        pos.change = undefined;
       } else {
-        lines.push({ kind: 'added', text: text.slice(1), newLine, changeIndex });
-        newLines = Math.max(newLines, newLine++);
-        newRemaining--;
-        added++;
+        if (pos.change === undefined) pos.change = model.changes++;
+        if (kind === '-') {
+          model.lines.push({ kind: 'removed', text: content, oldLine: pos.old, changeIndex: pos.change });
+          model.oldLines = Math.max(model.oldLines, pos.old++);
+          pos.oldRemaining--; model.removed++;
+        } else {
+          model.lines.push({ kind: 'added', text: content, newLine: pos.next, changeIndex: pos.change });
+          model.newLines = Math.max(model.newLines, pos.next++);
+          pos.newRemaining--; model.added++;
+        }
       }
     }
   }
-  return { lines, changes, added, removed, oldLines, newLines };
+}
+export function parseDiff(patch: string): DiffModel {
+  const parser = new DiffParser();
+  parser.append(patch, true);
+  return parser.model;
 }
 
-export function buildDiffRows(lines: DiffLine[], split: boolean): DiffRow[] {
-  const rows: DiffRow[] = [];
-  for (let index = 0; index < lines.length;) {
-    const line = lines[index];
-    if (!split || line.kind === 'context') {
-      rows.push({
-        kind: line.kind,
-        sourceIndex: index,
-        oldLine: line.oldLine,
-        newLine: line.newLine,
-        oldText: line.kind === 'added' ? undefined : line.text,
-        newText: line.kind === 'removed' ? undefined : line.text,
-        changeIndex: line.changeIndex,
-      });
-      index++;
-      continue;
-    }
+type DiffRowLayout = {
+  split: boolean;
+  count: number;
+  lastLine?: DiffLine;
+  rows: DiffRow[];
+  group?: { id: number; start: number; removed: number; added: number };
+};
 
-    const removed: { line: DiffLine; index: number }[] = [];
-    const added: { line: DiffLine; index: number }[] = [];
-    while (index < lines.length && lines[index].kind !== 'context' && lines[index].changeIndex === line.changeIndex) {
-      const item = { line: lines[index], index };
-      if (item.line.kind === 'removed') removed.push(item);
-      else added.push(item);
-      index++;
-    }
-    for (let row = 0; row < Math.max(removed.length, added.length); row++) {
-      const old = removed[row], next = added[row];
-      rows.push({
-        kind: old && next ? 'modified' : old ? 'removed' : 'added',
-        sourceIndex: Math.min(old?.index ?? Infinity, next?.index ?? Infinity),
-        oldLine: old?.line.oldLine,
-        newLine: next?.line.newLine,
-        oldText: old?.line.text,
-        newText: next?.line.text,
-        changeIndex: line.changeIndex,
-      });
-    }
+// An appended page can complete the opposite side of a replacement from the
+// preceding page. Pair only the new source lines and keep earlier rows intact.
+export function layoutDiffRows(lines: DiffLine[], split: boolean, previous?: DiffRowLayout): DiffRowLayout {
+  const extend = previous && previous.split === split && previous.count > 0 && lines[previous.count - 1] === previous.lastLine;
+  const rows = extend ? previous.rows.slice() : [];
+  let group = extend && previous.group ? { ...previous.group } : undefined;
+  for (let i = extend ? previous.count : 0; i < lines.length; i++) {
+    const line = lines[i], left = line.kind !== 'added', right = line.kind !== 'removed';
+    const row: DiffRow = { kind: line.kind, sourceIndex: i, oldLine: line.oldLine, newLine: line.newLine,
+      oldText: left ? line.text : undefined, newText: right ? line.text : undefined, changeIndex: line.changeIndex };
+    if (!split || line.changeIndex === undefined) { rows.push(row); group = undefined; continue; }
+    if (group?.id !== line.changeIndex) group = { id: line.changeIndex, start: rows.length, removed: 0, added: 0 };
+    const slot = group.start + (left ? group.removed++ : group.added++);
+    const paired = rows[slot];
+    if (paired) {
+      rows[slot] = { ...paired, kind: 'modified', ...(left ? { oldLine: line.oldLine, oldText: line.text } : { newLine: line.newLine, newText: line.text }) };
+    } else rows.push(row);
   }
-  return rows;
+  return { split, count: lines.length, lastLine: lines.at(-1), rows, group };
 }
+
+export function buildDiffRows(lines: DiffLine[], split: boolean) { return layoutDiffRows(lines, split).rows; }
 
 export function collapseDiffRows(rows: DiffRow[], expanded: Set<number>, context = 3): (DiffRow | FoldRow)[] {
   if (!rows.some(row => row.kind !== 'context')) return rows;

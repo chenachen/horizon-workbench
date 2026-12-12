@@ -22,6 +22,7 @@ The domain model lives in `src/store.ts`; the desktop adapter and React views li
 - CodeMirror persistent text is the active document source. Metadata snapshots do not copy full text on each keystroke. Undo to the saved text uses `Text.eq` and returns to clean state.
 - Clean text is bounded to 20 documents and 64 MiB, whichever comes first. Dirty text is never evicted before a durable checkpoint. Native document IDs are not reused after a host stop.
 - Recovery checkpoints follow 2 seconds idle / at most 10 seconds continuous input, plus explicit project/stop/exit flushes.
+- TextMate highlights short lines in the view. A line longer than 2,048 UTF-16 units starts a worker for the visible document. The worker replays the preceding grammar state, coalesces pending edits, and releases its resources when the view or grammar changes. File edit permissions stay under the native large-file policy.
 - Large-file chunks replace the displayed chunk; they cannot enter the save path. UI distinguishes bytes from UTF-16 positions.
 - Tree DOM and search result DOM are virtualized. Directory cache is limited to 10,000 entries. Search requests use the 10,000-match service boundary; only five projects retain result bodies.
 - Markdown disables raw HTML and remote resource loading. External links require an explicit click. Markdown and JSON previews are limited to 1 MiB; JSON children render on expansion and in 200-item pages.
@@ -30,6 +31,8 @@ The domain model lives in `src/store.ts`; the desktop adapter and React views li
 ## Verification
 
 Run `npx vitest run packages/editor/src/store.test.ts` and `npm run desktop:check` from the repository root. The 15 domain tests cover concurrent save/input, duplicate saves, project isolation, disk conflicts, chunk safety, checkpoint failure/latency, recovery, cache eviction, reload races, IME guards, host document rebinding, dormant sessions, batch close and real CodeMirror undo-to-clean behavior.
+
+Run `node packages/editor/tests/long-line-highlighting.mjs` for the Chromium typing benchmark and worker lifecycle checks. On macOS add `--webkit` to run the same cases in WKWebView. The timing covers synchronous editing. The test then waits for highlighting to finish before taking the next sample.
 
 Native GUI acceptance is tracked separately under `docs/verification/`; unit tests do not establish IME, accessibility, visual fidelity or desktop performance acceptance.
 

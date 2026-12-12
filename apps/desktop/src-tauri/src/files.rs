@@ -18,10 +18,74 @@ pub fn disk_revision(path:&Path)->Result<Value,HostError>{
     #[cfg(not(unix))] let identity=format!("{:?}",modified);
     Ok(json!({"token":digest(format!("{identity}:{}:{content_hash}",metadata.len())),"contentHash":content_hash,"byteLength":metadata.len().to_string(),"modifiedAt":chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339()}))
 }
+fn trash_digest(file_id: &str, path: &Path, revision: &Value) -> String {
+    // An in-app rename preserves the file ID and can leave its revision unchanged.
+    digest(json!([file_id, crate::state::native_encode(path), revision["token"]]).to_string())
+}
 fn check_revision(path:&Path,expected:&Value)->Result<Value,HostError>{
     let actual=disk_revision(path).map_err(|e|if e.code=="NOT_FOUND"{HostError::new("FILE_CHANGED","文件已被移除")}else{e})?;
     if actual["token"]!=expected["token"] || expected["token"].as_str().is_none(){return Err(HostError::new("FILE_CHANGED","磁盘内容已变化，请比较或重新加载").details(json!({"currentToken":actual["token"]})));}Ok(actual)
 }
+// A read-only cursor must never double as a conditional write token. Track the
+// opened file's identity and change time even when size and mtime are preserved.
+fn chunk_revision(file: &fs::File) -> Result<Value, HostError> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() < EDIT_LIMIT { return Err(chunk_changed()); }
+    let modified = meta.modified()?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{}:{}", meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(windows)]
+    let identity = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+        };
+        let handle = file.as_raw_handle();
+        // Both calls write plain Win32 structs into correctly sized buffers.
+        let mut id: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut id) } == 0 ||
+            unsafe { GetFileInformationByHandleEx(handle, FileBasicInfo,
+                std::ptr::addr_of_mut!(basic).cast(), std::mem::size_of::<FILE_BASIC_INFO>() as u32) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        format!("{}:{}:{}:{}:{}", id.dwVolumeSerialNumber, id.nFileIndexHigh,
+            id.nFileIndexLow, basic.CreationTime, basic.ChangeTime)
+    };
+    let modified = chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339();
+    let stamp = digest(format!("{identity}:{}:{modified}", meta.len()));
+    Ok(json!({"token":format!("chunk:{stamp}"),"byteLength":meta.len().to_string(),"modifiedAt":modified}))
+}
+
+fn chunk_changed() -> HostError {
+    HostError::new("FILE_CHANGED", "文件已变化，请重新打开")
+}
+
+fn open_chunk_file(path: &Path) -> Result<fs::File, HostError> {
+    fs::File::open(path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { chunk_changed() } else { e.into() })
+}
+
+fn finish_chunk(path: &Path, file: &fs::File, expected: &Value) -> Result<(), HostError> {
+    // Check the handle for in-place edits and the path for an atomic replacement.
+    if chunk_revision(file)? != *expected || chunk_revision(&open_chunk_file(path)?)? != *expected {
+        return Err(chunk_changed());
+    }
+    Ok(())
+}
+
+fn chunk_sample(path: &Path, limit: usize) -> Result<(Value, Vec<u8>), HostError> {
+    let file = open_chunk_file(path)?;
+    let revision = chunk_revision(&file)?;
+    let mut sample = Vec::with_capacity(limit);
+    (&file).take(limit as u64).read_to_end(&mut sample)?;
+    finish_chunk(path, &file, &revision)?;
+    Ok((revision, sample))
+}
+
 pub fn validate_name(name:&str)->Result<(),HostError>{
     if name.is_empty() || name=="." || name==".." || name.contains('/') || name.contains('\0') || name.chars().any(|c|c.is_control()) {return Err(HostError::new("INVALID_ARGUMENT","文件名不能为空或包含路径分隔符"));}
     #[cfg(windows)] {
@@ -98,6 +162,57 @@ fn checkpoint_path(state:&HostState,checkpoint_id:&str)->Result<PathBuf,HostErro
     if uuid::Uuid::parse_str(checkpoint_id).is_err(){return Err(HostError::new("INVALID_ARGUMENT","无效恢复稿标识"));}
     Ok(state.data_dir().join("recovery").join(format!("{checkpoint_id}.json")))
 }
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoverySummary<'a> {
+    checkpoint_id: String,
+    document_id: String,
+    project_id: String,
+    file: Value,
+    editor_revision: u64,
+    updated_at: String,
+    byte_count: String,
+    // Verify the payload but never retain it in the response, even transiently.
+    #[serde(borrow, skip_serializing)]
+    text: std::borrow::Cow<'a, str>,
+}
+
+fn recovery_summary(entry: fs::DirEntry, project: Option<&str>) -> Result<Option<Value>, HostError> {
+    let path = entry.path();
+    if path.extension().and_then(|s| s.to_str()) != Some("json") { return Ok(None); }
+    if !entry.file_type()?.is_file() { return Err(HostError::new("IO_ERROR", "恢复稿不是普通文件")); }
+    let bytes = fs::read(&path)?;
+    let item: RecoverySummary<'_> = serde_json::from_slice(&bytes)?;
+    if project.is_some_and(|id| id != item.project_id) { return Ok(None); }
+    if path.file_stem().and_then(|s| s.to_str()) != Some(&item.checkpoint_id)
+        || uuid::Uuid::parse_str(&item.checkpoint_id).is_err()
+        || item.document_id != item.checkpoint_id
+        || item.file["projectId"] != item.project_id
+        || !item.file["fileId"].is_string() || !item.file["displayPath"].is_string()
+        || chrono::DateTime::parse_from_rfc3339(&item.updated_at).is_err()
+        || item.byte_count.parse::<usize>().ok() != Some(item.text.len())
+    {
+        return Err(HostError::new("IO_ERROR", "恢复稿元数据不完整"));
+    }
+    Ok(Some(serde_json::to_value(item)?))
+}
+
+fn list_recovery(state: &HostState, project: Option<&str>) -> Result<Value, HostError> {
+    let mut items = Vec::new();
+    let mut skipped = 0usize;
+    for entry in fs::read_dir(state.data_dir().join("recovery"))? {
+        match entry.map_err(HostError::from).and_then(|entry| recovery_summary(entry, project)) {
+            Ok(Some(item)) => items.push(item),
+            // Saving or undoing can remove a checkpoint while we enumerate it.
+            Ok(None) => {}
+            Err(error) if error.code == "NOT_FOUND" => {}
+            Err(_) => skipped += 1,
+        }
+    }
+    Ok(json!({"items":items,"skippedCount":skipped}))
+}
+
 fn save_backup(state:&HostState,document_id:&str,path:&Path,revision:&Value)->Result<(),HostError>{
     let directory=state.data_dir().join("save-backups");fs::create_dir_all(&directory)?;let bytes=fs::read(path)?;
     if digest(&bytes)!=revision["contentHash"]{return Err(HostError::new("FILE_CHANGED","准备保存时磁盘再次变化"));}
@@ -127,13 +242,14 @@ pub fn open_document(state:&HostState,project:&str,file_id:&str,mode:&str)->Resu
     if !["auto","simplified"].contains(&mode){return Err(HostError::new("INVALID_ARGUMENT","未知打开模式"));}
     let path=state.resolve_file(project,file_id)?;let metadata=fs::metadata(&path)?;
     if !metadata.is_file(){return Err(HostError::new("INVALID_ARGUMENT","请选择普通文件"));}
-    let file=state.authorized_file_ref(project,&path)?;let rev=disk_revision(&path)?;
+    let file=state.authorized_file_ref(project,&path)?;
     if metadata.len()>=EDIT_LIMIT{
-        let mut sample=vec![0;8192];let n=fs::File::open(&path)?.read(&mut sample)?;sample.truncate(n);
+        let (rev,sample)=chunk_sample(&path,8192)?;
         if !sample.starts_with(&[0xff,0xfe])&&!sample.starts_with(&[0xfe,0xff])&&sample.contains(&0){return Ok(json!({"mode":"unsupported","file":file,"reason":"binary"}));}
         let cursor=state.register_cursor(json!({"kind":"chunk","projectId":project,"fileId":file_id,"offset":0,"revision":rev}));
         return Ok(json!({"mode":"chunked","file":file,"revision":rev,"cursor":cursor}));
     }
+    let rev=disk_revision(&path)?;
     let bytes=fs::read(&path)?;
     let (text,encoding)=match decode(&bytes){Ok(v)=>v,Err(e)=>return Ok(json!({"mode":"unsupported","file":file,"reason":if e.message=="binary"{"binary"}else{"encoding"}}))};
     let line_ending=eol(&text);
@@ -176,11 +292,13 @@ fn inspect_relocation_candidate(path:&Path)->Result<RelocationCandidate,HostErro
     // symlink or redirected ancestor is a new target, not the approved file.
     if path.canonicalize()?!=path||fs::symlink_metadata(path)?.is_symlink(){return Err(HostError::new("FILE_CHANGED","所选文件路径已变化，请重新定位"));}
     let metadata=fs::metadata(path)?;if !metadata.is_file(){return Err(HostError::new("INVALID_ARGUMENT","请选择普通文件"));}
-    let revision=disk_revision(path)?;
+    let (revision,sample)=if metadata.len()>=EDIT_LIMIT {
+        let (revision,sample)=chunk_sample(path,RELOCATION_PREVIEW_LIMIT)?;
+        (revision,Some(sample))
+    }else{(disk_revision(path)?,None)};
     let mut candidate=RelocationCandidate{revision,mode:"editor",text:None,encoding:None,eol:None,
         read_only:metadata.permissions().readonly(),simplified:false,reason:None,text_complete:true};
-    if metadata.len()>=EDIT_LIMIT{
-        let mut sample=Vec::new();fs::File::open(path)?.take(RELOCATION_PREVIEW_LIMIT as u64).read_to_end(&mut sample)?;
+    if let Some(mut sample)=sample{
         candidate.mode="chunked";candidate.read_only=true;candidate.simplified=true;candidate.text_complete=false;
         if !sample.starts_with(&[0xff,0xfe])&&!sample.starts_with(&[0xfe,0xff])&&sample.iter().take(8192).any(|byte|*byte==0){candidate.mode="unsupported";candidate.reason=Some("binary");}
         else{
@@ -201,8 +319,9 @@ fn inspect_relocation_candidate(path:&Path)->Result<RelocationCandidate,HostErro
             }
             Err(error)=>{candidate.mode="unsupported";candidate.read_only=true;candidate.reason=Some(if error.message=="binary"{"binary"}else{"encoding"});candidate.text_complete=false;}
         }
+        check_revision(path,&candidate.revision)?;
     }
-    check_revision(path,&candidate.revision)?;Ok(candidate)
+    Ok(candidate)
 }
 fn relocation_source(state:&HostState,call:&Call)->Result<(Value,Option<Value>),HostError>{
     allowed(&call.params,&["fileId","documentId","expectedEditorRevision"])?;
@@ -355,13 +474,22 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             let next=if offset+entries.len()<paths.len(){Some(state.register_cursor(json!({"kind":"directory","fingerprint":fingerprint,"projectId":project,"directory":crate::state::native_encode(&directory),"offset":offset+entries.len()})))}else{None};
             state.persist()?;Ok(json!({"directoryRevision":revision,"entries":entries,"nextCursor":next,"truncated":false}))
         }
-        "file_stat"=>{allowed(params,&["fileId"])?;let path=state.resolve_file(call.project_id()?,string(params,"fileId")?)?;let rev=disk_revision(&path)?;Ok(json!({"revision":rev,"kind":if path.is_dir(){"directory"}else{"file"},"confirmationDigest":digest(format!("{}:{}",params["fileId"],rev["token"]))}))}
+        "file_stat"=>{
+            allowed(params, &["fileId"])?;
+            let project = call.project_id()?;
+            let file_id = string(params, "fileId")?;
+            let path = state.resolve_file(project, file_id)?;
+            let rev = disk_revision(&path)?;
+            let display_path = path.strip_prefix(state.project_root(project)?).ok().map(|p| p.to_string_lossy());
+            Ok(json!({"revision":rev,"kind":if path.is_dir(){"directory"}else{"file"},
+                "displayPath":display_path,"confirmationDigest":trash_digest(file_id, &path, &rev)}))
+        }
         "file_create"=>{
             allowed(params,&["parentEntryId","name","kind"])?;let project=call.project_id()?;let name=string(params,"name")?;validate_name(name)?;
             let parent=match params["parentEntryId"].as_str(){Some(file)=>state.resolve_file(project,file)?,None=>state.project_root(project)?};
             let path=parent.join(name);crate::state::ensure_inside(&state.project_root(project)?,&path)?;
             match string(params,"kind")?{"file"=>{fs::OpenOptions::new().create_new(true).write(true).open(&path)?.sync_all()?;},"directory"=>fs::create_dir(&path)?,_=>return Err(HostError::new("INVALID_ARGUMENT","未知文件类型"))};
-            let result=entry(&state,project,&path)?;state.persist()?;state.notify("horizon.files.v1",project,1,"invalidate");Ok(result)
+            let result=entry(&state,project,&path)?;state.persist()?;state.notify_file(project,project,1,Some(&parent));Ok(result)
         }
         "file_rename"=>{
             allowed(params,&["entryId","newName","expectedRevision"])?;let _guard=state.file_lock.lock().unwrap();let project=call.project_id()?;let file_id=string(params,"entryId")?;let path=state.resolve_file(project,file_id)?;
@@ -377,19 +505,19 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             drop(registry);
             let result=entry(&state,project,&target)?;
             for d in state.documents.lock().unwrap().values_mut(){if d.meta["file"]["projectId"]==project{if let Ok(updated)=state.resolve_file(project,d.meta["file"]["fileId"].as_str().unwrap_or("")){if updated.starts_with(&target){d.meta["file"]=state.file_ref(project,&updated)?;}}}}
-            state.persist()?;state.notify("horizon.files.v1",project,1,"invalidate");Ok(result)
+            state.persist()?;state.notify_file(project,project,1,target.parent());Ok(result)
         }
         "file_trash"=>{
             allowed(params,&["entryId","expectedRevision","confirmationDigest"])?;let _guard=state.file_lock.lock().unwrap();let project=call.project_id()?;let file_id=string(params,"entryId")?;let path=state.resolve_file(project,file_id)?;
             let rev=check_revision(&path,&params["expectedRevision"])?;
-            if params["confirmationDigest"]!=digest(format!("{}:{}",json!(file_id),rev["token"])){return Err(HostError::new("STALE_VERSION","删除确认已失效"));}
+            if params["confirmationDigest"]!=trash_digest(file_id,&path,&rev){return Err(HostError::new("STALE_VERSION","删除确认已失效"));}
             if path==state.project_root(project)?||state.dirty_documents(Some(project)).iter().any(|m|state.resolve_file(project,m["fileId"].as_str().unwrap_or("")).is_ok_and(|p|p.starts_with(&path))){return Err(HostError::new("RESOURCE_BUSY","不能删除项目根目录或未保存文档"));}
             let mut trash=trash::TrashContext::new();
             #[cfg(target_os="macos")]{use trash::macos::{DeleteMethod,TrashContextExtMacos};trash.set_delete_method(DeleteMethod::NsFileManager);}
             // Move through the native file manager; Finder AppleEvents can stall
             // for minutes while their automation request waits for a response.
             trash.delete(&path).map_err(|e|HostError::new("IO_ERROR",format!("移至废纸篓失败：{e}")))?;
-            state.notify("horizon.files.v1",project,1,"invalidate");Ok(json!({"trashed":true}))
+            state.notify_file(project,project,1,path.parent());Ok(json!({"trashed":true}))
         }
         "document_mark_dirty"=>{
             allowed(params,&["documentId","editorRevision","dirty"])?;let(doc_id,meta)=document_metadata(&state,&call)?;let rev=revision(params,"editorRevision")?;
@@ -424,7 +552,8 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             let file=state.authorized_file_ref(call.project_id()?,&target)?;
             if !save_as{let mut docs=state.documents.lock().unwrap();if let Some(d)=docs.get_mut(&doc_id){if d.meta["editorRevision"].as_u64().unwrap()<=rev{d.meta["editorRevision"]=json!(rev);d.meta["state"]=json!("clean");}d.meta["baseDiskRevision"]=disk.clone();d.meta["encoding"]=params["encoding"].clone();d.meta["eol"]=params["eol"].clone();}}
             let checkpoint=checkpoint_path(&state,&doc_id)?;if !save_as&&checkpoint.exists(){let saved:Value=serde_json::from_slice(&fs::read(&checkpoint)?)?;if saved["editorRevision"].as_u64().unwrap_or(u64::MAX)<=rev{fs::remove_file(checkpoint)?;}}
-            state.persist()?;if !save_as{state.notify_project("horizon.document.v1",&doc_id,rev,"upsert",Some(call.project_id()?));}state.notify("horizon.files.v1",file["fileId"].as_str().unwrap(),rev,"invalidate");
+            state.persist()?;if !save_as{state.notify_project("horizon.document.v1",&doc_id,rev,"upsert",Some(call.project_id()?));}
+            state.notify_file(call.project_id()?,file["fileId"].as_str().unwrap(),rev,if save_as{target.parent()}else{None});
             let result=json!({"savedEditorRevision":rev,"diskRevision":disk,"recoveryCheckpointId":null});if save_as{Ok(json!({"file":file,"result":result}))}else{Ok(result)}
         }
         "document_reload"=>{
@@ -455,8 +584,8 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
         "document_proposal_get"=>{allowed(params,&["proposalId"])?;let proposal=state.plans.lock().unwrap().get(string(params,"proposalId")?).cloned().ok_or_else(||HostError::new("NOT_FOUND","修改提案已过期"))?;let meta=state.document_meta(string(&proposal,"documentId")?)?;if meta["file"]["projectId"]!=call.project_id()?{return Err(HostError::new("PERMISSION_DENIED","提案属于其他项目"));}Ok(proposal)}
         "document_proposal_result"=>{allowed(params,&["proposalId","expectedEditorRevision","editorRevision","applied"])?;let mut plans=state.plans.lock().unwrap();let proposal=plans.get_mut(string(params,"proposalId")?).ok_or_else(||HostError::new("NOT_FOUND","修改提案已过期"))?;if proposal["expectedEditorRevision"]!=params["expectedEditorRevision"]{return Err(HostError::new("STALE_VERSION","提案编辑基线不同"));}let meta=state.document_meta(string(proposal,"documentId")?)?;if meta["file"]["projectId"]!=call.project_id()?{return Err(HostError::new("PERMISSION_DENIED","提案属于其他项目"));}let rev=revision(params,"editorRevision")?;if params["applied"]==true&&rev<=revision(params,"expectedEditorRevision")?{return Err(HostError::new("INVALID_ARGUMENT","应用后编辑版本必须递增"));}proposal["state"]=json!(if params["applied"]==true{"applied"}else{"rejected"});proposal["editorRevision"]=json!(rev);Ok(json!({"proposalId":params["proposalId"],"state":proposal["state"],"editorRevision":rev}))}
         "recovery_list"=>{
-            allowed(params,&["projectId"])?;let mut items=vec![];
-            for e in fs::read_dir(state.data_dir().join("recovery"))?{let path=e?.path();if path.extension().and_then(|s|s.to_str())!=Some("json"){continue;}let bytes=match fs::read(path){Ok(bytes)=>bytes,Err(error)if error.kind()==std::io::ErrorKind::NotFound=>continue,Err(error)=>return Err(error.into())};let data:Value=serde_json::from_slice(&bytes)?;if params["projectId"].as_str().is_some_and(|p|data["projectId"]!=p){continue;}items.push(json!({"checkpointId":data["checkpointId"],"documentId":data["documentId"],"projectId":data["projectId"],"file":data["file"],"editorRevision":data["editorRevision"],"updatedAt":data["updatedAt"],"byteCount":data["byteCount"]}));}Ok(json!({"items":items}))
+            allowed(params,&["projectId"])?;
+            list_recovery(&state, params["projectId"].as_str())
         }
         "recovery_read"=>{allowed(params,&["checkpointId"])?;Ok(serde_json::from_slice(&fs::read(checkpoint_path(&state,string(params,"checkpointId")?)?)?)?)}
         "recovery_resolve"=>{allowed(params,&["checkpointId","replacementDocumentId"])?;let old_id=string(params,"checkpointId")?;let new_id=string(params,"replacementDocumentId")?;if old_id==new_id{return Ok(json!({"resolved":true}));}let old_path=checkpoint_path(&state,old_id)?;let old:Value=serde_json::from_slice(&fs::read(&old_path)?)?;let new:Value=serde_json::from_slice(&fs::read(checkpoint_path(&state,new_id)?)?)?;let meta=state.document_meta(new_id)?;if old["projectId"]!=new["projectId"]||old["fileId"]!=new["fileId"]||old["text"]!=new["text"]||old["baseDiskRevision"]!=new["baseDiskRevision"]||new["editorRevision"]!=meta["editorRevision"]{return Err(HostError::new("STALE_VERSION","新恢复稿尚未完整接替旧稿"));}fs::remove_file(old_path)?;Ok(json!({"resolved":true}))}
@@ -495,11 +624,17 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
 fn read_chunk(state:&HostState,call:&Call)->Result<Value,HostError>{
     let params=&call.params;allowed(params,&["fileId","cursor","limitBytes"])?;
     let cursor=state.cursors.lock().unwrap().get(string(params,"cursor")?).cloned().ok_or_else(||HostError::new("STALE_CURSOR","读取位置已失效"))?;
-    if cursor["fileId"]!=params["fileId"]||cursor["projectId"]!=call.project_id()?{return Err(HostError::new("PERMISSION_DENIED","读取位置不属于此文件"));}
-    let path=state.resolve_file(call.project_id()?,string(params,"fileId")?)?;let rev=check_revision(&path,&cursor["revision"])?;let start=cursor["offset"].as_u64().unwrap_or(0);
-    let length=params["limitBytes"].as_u64().unwrap_or(256*1024).clamp(16,1024*1024)as usize;let mut file=fs::File::open(path)?;
+    if cursor["kind"]!="chunk"||cursor["fileId"]!=params["fileId"]||cursor["projectId"]!=call.project_id()?{return Err(HostError::new("PERMISSION_DENIED","读取位置不属于此文件"));}
+    let path=state.resolve_file(call.project_id()?,string(params,"fileId")?)?;
+    let mut file=open_chunk_file(&path)?;
+    let rev=chunk_revision(&file)?;
+    if rev!=cursor["revision"]{return Err(chunk_changed());}
+    let start=cursor["offset"].as_u64().unwrap_or(0);
+    let length=params["limitBytes"].as_u64().unwrap_or(256*1024).clamp(16,1024*1024)as usize;
     let mut bom=[0;3];let header_len=file.read(&mut bom)?;let utf16=header_len>=2&&(bom[..2]==[0xff,0xfe]||bom[..2]==[0xfe,0xff]);
-    file.seek(SeekFrom::Start(start))?;let mut bytes=vec![0;length+4];let count=file.read(&mut bytes)?;bytes.truncate(count.min(length));
+    file.seek(SeekFrom::Start(start))?;let mut bytes=Vec::with_capacity(length);
+    (&mut file).take(length as u64).read_to_end(&mut bytes)?;
+    finish_chunk(&path,&file,&rev)?;
     let(text,consumed)=if utf16{
         if bytes.len()%2!=0{bytes.pop();}let prefix=if start==0{2}else{0};let little=bom[0]==0xff;
         if bytes.len()>prefix+2{let n=bytes.len();let last=if little{u16::from_le_bytes([bytes[n-2],bytes[n-1]])}else{u16::from_be_bytes([bytes[n-2],bytes[n-1]])};if(0xd800..=0xdbff).contains(&last){bytes.truncate(n-2);}}
@@ -508,6 +643,7 @@ fn read_chunk(state:&HostState,call:&Call)->Result<Value,HostError>{
         let prefix=if start==0&&bytes.starts_with(&[0xef,0xbb,0xbf]){3}else{0};
         match std::str::from_utf8(&bytes[prefix..]){Ok(text)=>(text.to_owned(),bytes.len()),Err(e)if e.error_len().is_none()=>{let n=prefix+e.valid_up_to();(String::from_utf8(bytes[prefix..n].to_vec()).unwrap(),n)},Err(_)=>return Err(HostError::new("ENCODING_UNSUPPORTED","文本不是有效UTF-8"))}
     };
+    if consumed==0{return Err(HostError::new("ENCODING_UNSUPPORTED","文件末尾的字符不完整"));}
     let end=start+consumed as u64;let next=if end<rev["byteLength"].as_str().unwrap().parse::<u64>().unwrap(){let mut updated=cursor;updated["offset"]=json!(end);Some(state.register_cursor(updated))}else{None};
     Ok(json!({"text":text,"byteStart":start.to_string(),"byteEnd":end.to_string(),"nextCursor":next,"revision":rev}))
 }

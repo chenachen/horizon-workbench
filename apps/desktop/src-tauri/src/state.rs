@@ -301,13 +301,30 @@ impl HostState {
         self.notify_project(topic,entity_id,revision,change,project.as_deref());
     }
     pub fn notify_project(&self,topic:&str,entity_id:&str,revision:u64,change:&str,project:Option<&str>){
+        self.notify_scoped(topic,entity_id,revision,change,project,None);
+    }
+    /// A content write keeps the directory listing intact. Structural events
+    /// identify the parent by its opaque ID, including after deletion.
+    pub fn notify_file(&self, project: &str, entity_id: &str, revision: u64, parent: Option<&Path>) {
+        let detail = match parent {
+            None => Some(json!({"kind":"content"})),
+            Some(path) if self.project_root(project).is_ok_and(|root| root == path) =>
+                Some(json!({"kind":"directory", "directoryId":null})),
+            Some(path) => self.file_ref(project, path).ok().map(|file|
+                json!({"kind":"directory", "directoryId":file["fileId"]})),
+        };
+        self.notify_scoped("horizon.files.v1", entity_id, revision, "invalidate", Some(project), detail);
+    }
+    fn notify_scoped(&self,topic:&str,entity_id:&str,revision:u64,change:&str,project:Option<&str>,file_change:Option<Value>){
         let revision={let mut revisions=self.entity_revisions.lock().unwrap();let next=revisions.entry(format!("{topic}:{entity_id}")).or_default();*next=(*next+1).max(revision);*next};
         let mut subs=self.subscriptions.lock().unwrap();
         subs.retain(|subscription_id,s|{
             if !s.topics.iter().any(|t|t==topic){return true;}
             if s.scope["kind"]=="project" && project.is_some_and(|p|s.scope["projectId"]!=p){return true;}
             s.seq+=1;
-            s.channel.send(json!({"protocolVersion":1,"event":"horizon.subscription.v1","requestId":s.request_id,"subscriptionId":subscription_id,"scope":s.scope,"seq":s.seq,"topic":topic,"entityId":entity_id,"entityRevision":revision,"change":change})).is_ok()
+            let mut event=json!({"protocolVersion":1,"event":"horizon.subscription.v1","requestId":s.request_id,"subscriptionId":subscription_id,"scope":s.scope,"seq":s.seq,"topic":topic,"entityId":entity_id,"entityRevision":revision,"change":change});
+            if let Some(detail) = &file_change { event["fileChange"] = detail.clone(); }
+            s.channel.send(event).is_ok()
         });
     }
     pub fn release_extension_resources(&self,extension_id:&str,project:Option<&str>){

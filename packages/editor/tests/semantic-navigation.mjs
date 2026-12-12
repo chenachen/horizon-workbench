@@ -36,6 +36,7 @@ const bundled = await build({
         ` : fixture === 'textmate' ? `
           export const textmateHighlightReady = () => true;
         ` : `
+          export const nativeAvailable = () => false;
           export const call = async () => ({});
         `,
       }));

@@ -51,6 +51,83 @@ function nativeRun(stage?: 'session' | 'context' | 'submit') {
 
 const waitForTask = (handle: TaskHandle<RunResult>) => vi.waitFor(() => expect(store.agentView.get(projectId).task).toBe(handle));
 
+describe('agent transcript page ownership', () => {
+  const page = (text: string, nextCursor: string | null = null) => ({
+    items: [{ messageId: text, role: 'assistant' as const, state: 'sent', text }], nextCursor,
+  });
+  const other = { ...session, sessionId: 'other-session' };
+
+  beforeEach(() => {
+    store.agentView.patch(projectId, { messages: page('latest').items, historyCursor: '60' });
+  });
+
+  it.each(['reply', 'error'])('ignores a late history %s after switching sessions', async kind => {
+    const older = deferred<ReturnType<typeof page>>();
+    bridge.call.mockReturnValueOnce(older.promise).mockResolvedValueOnce(page('other', '20'));
+    const loading = store.loadEarlierMessages(projectId);
+    await store.selectSession(projectId, other);
+    if (kind === 'reply') older.resolve(page('stale'));
+    else older.reject(new Error('stale history error'));
+    await loading;
+    expect(store.agentView.get(projectId)).toMatchObject({
+      session: other, messages: page('other').items, historyCursor: '20', viewingHistory: false, error: null,
+    });
+  });
+
+  it('keeps the navigation back to recent messages on the oldest page', async () => {
+    bridge.call.mockResolvedValueOnce(page('first')).mockResolvedValueOnce(page('latest', '60'));
+    await store.loadEarlierMessages(projectId);
+    expect(bridge.call).toHaveBeenCalledWith('agent_transcript_read', { sessionId: session.sessionId, cursor: '60', limit: 100 }, projectId);
+    expect(store.agentView.get(projectId)).toMatchObject({ messages: page('first').items, historyCursor: null, viewingHistory: true });
+    await store.loadEarlierMessages(projectId);
+    expect(bridge.call).toHaveBeenCalledTimes(1);
+    await store.selectSession(projectId, session);
+    expect(store.agentView.get(projectId)).toMatchObject({ messages: page('latest').items, historyCursor: '60', viewingHistory: false });
+  });
+
+  it('rejects obsolete pages after changing profiles and allows current errors to surface', async () => {
+    const pending = deferred<ReturnType<typeof page>>();
+    bridge.call.mockRejectedValueOnce(new Error('read failed')).mockReturnValueOnce(pending.promise);
+    await expect(store.loadEarlierMessages(projectId)).rejects.toThrow('read failed');
+    const read = store.loadEarlierMessages(projectId);
+    store.setProfile(projectId, 'task');
+    pending.resolve(page('stale', '100')); await read;
+    expect(store.agentView.get(projectId)).toMatchObject({ session: null, messages: [], historyCursor: null, viewingHistory: false });
+  });
+
+  it('restores recent messages before submitting from history, and invalidates the previous review', async () => {
+    store.agentView.patch(projectId, { viewingHistory: true, messages: page('old').items, reviewId: 'previous' });
+    const run = nativeRun();
+    bridge.call.mockResolvedValueOnce(page('recent', '4'));
+    const sending = store.sendAgent(projectId);
+    await waitForTask(run.handle);
+    expect(store.agentView.get(projectId)).toMatchObject({ viewingHistory: false, historyCursor: '4', reviewRevision: 1 });
+    expect(store.agentView.get(projectId).messages.map(message => message.text)).toEqual(['recent', draft]);
+    run.result.resolve({ ...success, reviewId: 'previous' }); await sending;
+    expect(store.agentView.get(projectId)).toMatchObject({ reviewId: 'previous', reviewRevision: 1 });
+  });
+
+  it.each([null, '60'])('keeps evicted messages reachable when the recent page starts at %s', async historyCursor => {
+    const release = store.retainAgentView(projectId);
+    const messages = Array.from({ length: 100 }, (_, index) => page(String(index)).items[0]);
+    store.agentView.patch(projectId, { messages, historyCursor });
+    const run = nativeRun(), sending = store.sendAgent(projectId);
+    await waitForTask(run.handle);
+    bridge.start.mock.calls[0][2]({ payload: { kind: 'agent.event', data: {
+      payload: { type: 'messageFinal', messageId: 'response', text: 'Done', stopReason: 'stop' },
+    } } });
+    run.result.resolve(success); await sending;
+    const recent = store.agentView.get(projectId).messages;
+    expect(recent).toHaveLength(100);
+    expect(recent[0].text).toBe('2');
+    await store.loadEarlierMessages(projectId);
+    expect(bridge.call).toHaveBeenCalledWith('agent_transcript_read', {
+      sessionId: session.sessionId, cursor: String(Number(historyCursor) + 2), limit: 100,
+    }, projectId);
+    release();
+  });
+});
+
 describe('agent draft ownership during submission', () => {
   it.each(['session', 'context', 'submit'] as const)('keeps text entered while %s startup is pending and submits the original snapshot', async stage => {
     const run = nativeRun(stage), sending = store.sendAgent(projectId);

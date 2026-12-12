@@ -464,7 +464,7 @@ async fn start_session(
         session.send(json!({"type":"hello","protocolVersion":1,"hostEpoch":session.epoch,"packageDigest":session.digest}))?;
         session.request("activate",json!({"source":entry["source"],"manifest":entry["manifest"]})).await?;
         session.ready.store(true,Ordering::Release);
-        let _=app.emit("horizon:extension:v1",json!({"extensionId":session.extension_id}));
+        let _=app.emit("horizon:extension:v1",json!({"extensionId":session.extension_id,"projectId":session.project_id}));
         Ok(json!({"active":true,"pid":pid,"manifest":entry["manifest"],"heapLimitBytes":32*1024*1024}))
     }.await;
     if result.is_err() {

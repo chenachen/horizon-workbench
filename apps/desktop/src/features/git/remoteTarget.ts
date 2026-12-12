@@ -13,6 +13,9 @@ export function resolveRemoteTarget(
     return { remote, branch: upstreamName.slice(remote.length + 1) };
   }
 
+  // A new branch has no configured destination. Multiple remotes require a
+  // choice in the sync dialog, regardless of the order returned by Git.
+  if (remotes.length !== 1) return null;
   const remote = remotes[0];
   const branch = snapshot.head.name;
   return remote && branch ? { remote, branch } : null;

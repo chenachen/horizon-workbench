@@ -371,19 +371,21 @@ describe('versioned editor documents', () => {
     expect(rebound.getText()).toBe('read-3'); expect(store.getSnapshot().error).toBeNull();
   });
 
-  it('abandons an interrupted session restore and retries its whole tab list with a fresh activation', async () => {
+  it('abandons an interrupted session read and retries only the active tab on a fresh activation', async () => {
     const firstRead = deferred<OpenDocument>(); let first = true;
     const { store, call } = fixture({ document_open: (params, projectId) => { if (first) { first = false; return firstRead.promise; } return opened(projectId!, String(params.fileId)); } });
     store.setProject('a', 1, { schemaVersion: 1, revision: 1, tabs: ['one', 'two'].map(fileId => ({ fileId, pinned: true, selection: { anchor: 1, head: 1 }, scrollTop: 10 })), activeFileId: 'two', expandedEntryIds: [], searchDraft: '' });
     const restore = store.restoreProjectSession('a', store.captureRestoreTicket('a', 1));
-    store.hostClosedProject('a'); firstRead.resolve(opened('a', 'one')); await restore;
+    store.hostClosedProject('a'); firstRead.resolve(opened('a', 'two')); await restore;
     expect(store.getSnapshot().projects.get('a')?.restored).toBe(false);
-    expect(store.getBuffer('a', 'one')).toBeUndefined();
+    expect(store.getBuffer('a', 'one')).toMatchObject({ evicted: true, meta: undefined });
+    expect(store.getBuffer('a', 'two')).toMatchObject({ evicted: true, meta: undefined });
     expect(call.mock.calls.filter(([method]) => method === 'document_open')).toHaveLength(1);
     await store.restoreProjectSession('a', store.captureRestoreTicket('a', 1));
     expect(store.getSnapshot().projects.get('a')?.tabs).toEqual(['one', 'two']);
     expect(store.getSnapshot().projects.get('a')?.restored).toBe(true);
     expect(store.getActive()?.fileId).toBe('two');
+    expect(call.mock.calls.filter(([method]) => method === 'document_open').map(([, p]) => p?.fileId)).toEqual(['two', 'two']);
   });
 
   it('does not let an old restore clear the new restore session-write barrier', async () => {
@@ -742,6 +744,52 @@ describe('versioned editor documents', () => {
     expect(call.mock.calls.filter(([method]) => method === 'document_open')).toHaveLength(1);
   });
 
+  it('stops an unconfirmed close when the buffer changes before sending document_close', async () => {
+    const { store, edit, call } = fixture();
+    await store.openFile('one');
+    const closing = store.close('one', 'saved');
+    edit('one', 'new input');
+    expect(await closing).toBe(false);
+    expect(call.mock.calls.some(([method]) => method === 'document_close')).toBe(false);
+    expect(store.getActive()?.getText()).toBe('new input');
+    expect(store.getActive()?.dirty).toBe(true);
+  });
+
+  it.each([false, true])('keeps and checkpoints a final edit after the host closed the old document (disk changed: %s)', async changed => {
+    const ack = deferred<unknown>();
+    let handles = 0;
+    const { store, edit, call } = fixture({
+      document_open: () => {
+        const result = opened('a', 'one');
+        if (result.mode === 'editor') {
+          result.meta.documentId = `doc-${++handles}`;
+          if (handles > 1 && changed) result.meta.baseDiskRevision = revision('external');
+        }
+        return result;
+      },
+      document_close: () => ack.promise,
+    });
+    const original = await store.openFile('one', { preview: true });
+    const closing = store.close('one', 'saved');
+    await tick();
+    expect(original?.closing).toBe(true);
+    expect(await store.close('one', 'saved')).toBe(false);
+    edit('one', '最终输入');
+    expect(await store.saveActive()).toBe(false);
+    ack.resolve({ closed: true });
+    expect(await closing).toBe(false);
+    expect(store.getActive()).toBe(original);
+    expect(store.getActive()?.getText()).toBe('最终输入');
+    expect(store.getActive()).toMatchObject({ closing: false, dirty: true, preview: false, conflict: changed, checkpointVersion: 1, meta: { documentId: 'doc-2', baseDiskRevision: { token: 'disk-0' } } });
+    expect(call.mock.calls.filter(([method]) => method === 'document_close')).toHaveLength(1);
+    expect(call.mock.calls.find(([method]) => method === 'document_checkpoint')?.[1]).toMatchObject({ documentId: 'doc-2', text: '最终输入' });
+    expect(call.mock.calls.some(([method]) => method === 'document_save')).toBe(false);
+    if (!changed) {
+      expect(await store.saveActive()).toBe(true);
+      expect(call.mock.calls.find(([method]) => method === 'document_save')?.[1]).toMatchObject({ documentId: 'doc-2', text: '最终输入' });
+    }
+  });
+
   it('closes clean tabs in a batch, pauses at each dirty tab, and cancellation preserves remaining tabs', async () => {
     const { store, edit } = fixture(); await store.openFile('clean'); await store.openFile('dirty-1'); edit('dirty-1', 'one'); await store.openFile('dirty-2'); edit('dirty-2', 'two');
     store.requestCloseMany(['clean', 'dirty-1', 'dirty-2'], 'a'); await tick();
@@ -972,16 +1020,17 @@ describe('G01 real editor operation loading', () => {
     expect(store.getSnapshot().error).toBe('B current error');
   });
 
-  it('G01 actual multi-tab restoration publishes until all bytes settle without changing session writes', async () => {
-    const one = deferred<OpenDocument>(), two = deferred<OpenDocument>();
-    const { store, call } = fixture({ document_open: params => params.fileId === 'one' ? one.promise : two.promise });
+  it('G01 publishes the full tab strip before reading the active file and excludes partial session writes', async () => {
+    const two = deferred<OpenDocument>();
+    const { store, call } = fixture({ document_open: () => two.promise });
     store.setProject('a', 1, session(['one', 'two']));
     expect(store.getProjectLoadState('a')).toBeUndefined();
     const restoring = store.restoreProjectSession('a');
     expect(store.getProjectLoadState('a')).toBe('restoring');
     expect(store.getActive()).toBeUndefined();
-    one.resolve(opened('a', 'one')); await tick();
-    expect(store.getSnapshot().projects.get('a')?.tabs).toEqual(['one']);
+    expect(store.getSnapshot().projects.get('a')?.tabs).toEqual(['one', 'two']);
+    expect(call.mock.calls.filter(([method]) => method === 'document_open').map(([, p]) => p?.fileId)).toEqual(['two']);
+    expect(store.getBuffer('a', 'one')).toMatchObject({ evicted: true, scrollTop: 10 });
     expect(store.getProjectLoadState('a')).toBe('restoring');
     expect(store.getActive()).toBeUndefined();
     await store.flushSessions('a');
@@ -996,7 +1045,70 @@ describe('G01 real editor operation loading', () => {
     expect(writes[0][1]).toMatchObject({ activeFileId: 'two', tabs: session(['one', 'two']).tabs, expandedEntryIds: [], searchDraft: '' });
   });
 
-  it('G01 rejected restore clears both actual opening and restoring while retaining error', async () => {
+  it('restores 40 tabs with one read and defers preview and cursor clamping until activation', async () => {
+    const { store, call } = fixture();
+    const ids = Array.from({ length: 40 }, (_, i) => `tab-${i}`);
+    const tabs = session(ids).tabs.map((tab, i) => ({ ...tab, displayPath: `src/${i}.ts`, pinned: i !== 1, selection: { anchor: 1, head: i + 5 }, scrollTop: i * 100 }));
+    store.setProject('a', 1, { ...session(ids), activeFileId: ids[0], tabs });
+    await store.restoreProjectSession('a');
+    expect(store.getActive()?.fileId).toBe(ids[0]);
+    expect(store.getSnapshot().projects.get('a')?.tabs).toEqual(ids);
+    expect(store.getBuffer('a', ids[1])).toMatchObject({ path: 'src/1.ts', preview: true, evicted: true, selection: { anchor: 1, head: 6 }, scrollTop: 100 });
+    expect(call.mock.calls.filter(([method]) => method === 'document_open')).toHaveLength(1);
+    await store.flushSessions('a');
+    expect(call.mock.calls.find(([method]) => method === 'session_update')?.[1]?.tabs).toEqual(tabs.map(({ displayPath: _, ...rest }) => rest));
+    store.activate(ids[1]);
+    await tick();
+    expect(store.getActive()).toMatchObject({ fileId: ids[1], preview: true, selection: { anchor: 1, head: 5 }, scrollTop: 100 });
+    expect(store.getSnapshot().projects.get('a')?.tabs).toEqual(ids);
+    expect(call.mock.calls.filter(([method]) => method === 'document_open').map(([, p]) => p?.fileId)).toEqual(ids.slice(0, 2));
+    await store.openFile(ids[2], { preview: true });
+    expect(store.getActive()).toMatchObject({ fileId: ids[2], preview: false });
+    expect(store.getSnapshot().projects.get('a')?.tabs).toEqual(ids);
+    expect(call.mock.calls.some(([method]) => method === 'document_close')).toBe(false);
+  });
+
+  it('honors a tab selection while the initially selected session document is still loading', async () => {
+    const read = deferred<OpenDocument>();
+    const { store } = fixture({ document_open: p => p.fileId === 'two' ? read.promise : opened('a', 'one') });
+    store.setProject('a', 1, session(['one', 'two']));
+    const restore = store.restoreProjectSession('a');
+    store.activate('one'); await tick();
+    read.resolve(opened('a', 'two')); await restore;
+    expect(store.getActive()?.fileId).toBe('one');
+    expect(store.getSnapshot().projects.get('a')?.tabs).toEqual(['one', 'two']);
+  });
+
+  it('does not resurrect a placeholder closed before its read completes', async () => {
+    const read = deferred<OpenDocument>();
+    const { store, call } = fixture({ document_open: p => p.fileId === 'one' ? read.promise : opened('a', 'two') });
+    store.setProject('a', 1, session(['one', 'two']));
+    await store.restoreProjectSession('a');
+    store.activate('one');
+    expect(await store.close('one', 'saved')).toBe(true);
+    read.resolve(opened('a', 'one')); await tick();
+    expect(store.getActive()?.fileId).toBe('two');
+    expect(store.getSnapshot().projects.get('a')?.tabs).toEqual(['two']);
+    expect(call.mock.calls.find(([method]) => method === 'document_close')?.[1]).toMatchObject({ documentId: 'doc-a-one' });
+  });
+
+  it('can explicitly reopen a cold tab before the abandoned read finishes', async () => {
+    const read = deferred<OpenDocument>();
+    let reads = 0;
+    const { store } = fixture({ document_open: p => p.fileId === 'one' && ++reads === 1 ? read.promise : opened('a', String(p.fileId), 'fresh') });
+    store.setProject('a', 1, session(['one', 'two']));
+    await store.restoreProjectSession('a');
+    store.activate('one');
+    await store.close('one', 'saved');
+    const reopened = store.openFile('one');
+    read.resolve(opened('a', 'one', 'abandoned'));
+    await reopened;
+    expect(reads).toBe(2);
+    expect(store.getActive()?.fileId).toBe('one');
+    expect(store.getActive()?.getText()).toBe('fresh');
+  });
+
+  it('G01 rejected restore keeps the session tab and attaches its read error for retry', async () => {
     const read = deferred<OpenDocument>();
     const { store } = fixture({ document_open: () => read.promise });
     store.setProject('a', 1, session(['one']));
@@ -1004,8 +1116,8 @@ describe('G01 real editor operation loading', () => {
     expect(store.getProjectLoadState('a')).toBe('restoring');
     read.reject(new Error('restore read failed')); await restoring;
     expect(store.getProjectLoadState('a')).toBeUndefined();
-    expect(store.getSnapshot().error).toBe('restore read failed');
-    expect(store.getActive()).toBeUndefined();
+    expect(store.getActive()).toMatchObject({ fileId: 'one', evicted: true, accessError: { message: 'restore read failed' } });
+    expect(store.getSnapshot().projects.get('a')?.tabs).toEqual(['one']);
   });
 
   it('G01 obsolete restore finalizer cannot clear fresh restore pending', async () => {

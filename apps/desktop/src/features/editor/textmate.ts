@@ -1,8 +1,8 @@
 import { Facet, RangeSetBuilder, StateEffect, type ChangeDesc, type Extension, type Text } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, logException, type DecorationSet, type ViewUpdate } from '@codemirror/view';
-import { INITIAL, Registry, type IGrammar, type IOnigLib, type IRawGrammar, type IRawTheme, type StateStack } from 'vscode-textmate';
-import { loadWASM, OnigScanner, OnigString } from 'vscode-oniguruma';
-import onigurumaUrl from 'vscode-oniguruma/release/onig.wasm?url';
+import { INITIAL, Registry, type IGrammar, type IRawGrammar, type IRawTheme, type StateStack } from 'vscode-textmate';
+import { loadOniguruma } from './textmateOniguruma';
+import { LongLineTokenizer, type WorkerGrammar } from './textmateLongLines';
 import type { TokenColorRule } from '../../../../../packages/plugins/src/types';
 
 export interface TextmateLanguageInput {
@@ -13,21 +13,6 @@ export interface TextmateLanguageInput {
   foreground: string;
   background: string;
   onError?(error: unknown): void;
-}
-
-let oniguruma: Promise<IOnigLib> | undefined;
-function loadOniguruma(): Promise<IOnigLib> {
-  if (!oniguruma) {
-    oniguruma = fetch(onigurumaUrl).then(async response => {
-      if (!response.ok) throw new Error(`无法加载 TextMate 正则引擎 (${response.status})`);
-      await loadWASM(await response.arrayBuffer());
-      return {
-        createOnigScanner: (patterns: string[]) => new OnigScanner(patterns),
-        createOnigString: (text: string) => new OnigString(text),
-      };
-    }).catch(error => { oniguruma = undefined; throw error; });
-  }
-  return oniguruma;
 }
 
 function textmateTheme(input: TextmateLanguageInput): IRawTheme {
@@ -98,11 +83,13 @@ export class TextmateDocument {
     this.document = document;
   }
 
-  tokenizeThrough(line: number, deadline = Infinity): void {
+  tokenizeThrough(line: number, deadline = Infinity, maxLineLength = Infinity): boolean {
     const target = Math.min(line, this.document.lines);
     while (this.nextLine <= target && performance.now() < deadline) {
       const index = this.nextLine - 1;
-      const text = this.document.line(this.nextLine).text;
+      const row = this.document.line(this.nextLine);
+      if (row.length > maxLineLength) return false;
+      const text = row.text;
       const incoming = index ? this.lines[index - 1]!.outgoing : INITIAL;
       let cached = this.lines[index];
       if (!cached || cached.text !== text || !cached.incoming.equals(incoming)) {
@@ -117,6 +104,7 @@ export class TextmateDocument {
         this.dirtyThrough = 0;
       }
     }
+    return true;
   }
 }
 
@@ -127,6 +115,8 @@ type Configuration = {
   documents: WeakMap<Text, TextmateDocument>;
   disposed: boolean;
   failed: boolean;
+  workerGrammar: WorkerGrammar;
+  longLines: Set<LongLineTokenizer>;
   onError?: TextmateLanguageInput['onError'];
 };
 const configuration = Facet.define<Configuration, Configuration>({ combine: values => values[0] });
@@ -162,6 +152,7 @@ class TextmateView {
   private config: Configuration;
   private document: TextmateDocument;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private background?: LongLineTokenizer;
 
   constructor(private view: EditorView) {
     this.config = view.state.facet(configuration);
@@ -170,16 +161,22 @@ class TextmateView {
   }
 
   get ready(): boolean {
-    return !this.config.disposed && !this.config.failed && this.document.readyThrough >= this.view.state.doc.lineAt(this.view.viewport.to).number;
+    return !this.config.disposed && !this.config.failed && Math.max(this.document.readyThrough, this.background?.readyThrough ?? 0) >= this.view.state.doc.lineAt(this.view.viewport.to).number;
   }
 
   update(update: ViewUpdate): void {
     const config = update.state.facet(configuration);
     const configurationChanged = config !== this.config;
     if (configurationChanged) {
+      this.stopBackground();
       this.config = config;
       this.document = cachedDocument(config, update.state.doc);
     } else if (update.docChanged) {
+      if (this.background) {
+        let first = update.state.doc.lines + 1;
+        update.changes.iterChangedRanges((_a, _b, from) => { first = Math.min(first, update.state.doc.lineAt(from).number); });
+        this.background.invalidate(first);
+      }
       this.document = config.documents.get(update.state.doc) ?? this.document.fork(update.state.doc, update.changes);
       config.documents.set(update.state.doc, this.document);
     }
@@ -193,38 +190,67 @@ class TextmateView {
     if (this.config.disposed || this.config.failed) { this.decorations = Decoration.none; return; }
     try {
       const lastLine = this.view.state.doc.lineAt(this.view.viewport.to).number;
-      this.document.tokenizeThrough(lastLine, performance.now() + 8);
+      // About 4 ms per 1,000 characters in the packaged JS grammar on WKWebView.
+      // Stop before a long line can spend a frame inside one synchronous regex pass.
+      const shortLines = this.document.tokenizeThrough(lastLine, performance.now() + 8, 2048);
+      if (!shortLines) {
+        if (!this.background) {
+          this.background = new LongLineTokenizer(this.config.workerGrammar, () => {
+            this.view.dispatch({ effects: tokenizationProgress.of(null) });
+          }, error => this.fail(error));
+          this.config.longLines.add(this.background);
+        }
+        this.background.advance(this.view.state.doc, lastLine, this.document.readyThrough + 1);
+      } else if (this.background && this.document.readyThrough === this.view.state.doc.lines) this.stopBackground();
       const builder = new RangeSetBuilder<Decoration>();
-      let previousLine = 0;
       for (const range of this.view.visibleRanges) {
-        const first = Math.max(previousLine + 1, this.view.state.doc.lineAt(range.from).number);
+        const first = this.view.state.doc.lineAt(range.from).number;
         const last = this.view.state.doc.lineAt(range.to).number;
         for (let number = first; number <= last; number++) {
           const line = this.view.state.doc.line(number);
-          const tokens = this.document.tokensFor(number);
+          const tokens = this.document.tokensFor(number) ?? this.background?.tokensFor(number);
           if (!tokens) continue;
-          for (let index = 0; index < tokens.length; index += 2) {
-            const from = line.from + tokens[index];
-            const to = line.from + Math.min(line.length, index + 2 < tokens.length ? tokens[index + 2] : line.length);
+          // CodeMirror can hide most of a long line behind horizontal viewport gaps.
+          // Decorate only the visible intervals, including a second interval on the same line.
+          let start = 0, end = tokens.length >> 1;
+          if (range.from > line.from) while (start + 1 < end) {
+            const middle = (start + end) >> 1;
+            if (line.from + tokens[middle * 2] <= range.from) start = middle;
+            else end = middle;
+          }
+          for (let index = start * 2; index < tokens.length && line.from + tokens[index] < range.to; index += 2) {
+            const from = Math.max(range.from, line.from + tokens[index]);
+            const to = Math.min(range.to, line.to, index + 2 < tokens.length ? line.from + tokens[index + 2] : line.to);
             if (from < to) builder.add(from, to, tokenMark(this.config, tokens[index + 1]));
           }
         }
-        previousLine = last;
       }
       this.decorations = builder.finish();
-      if (!this.ready) this.timer = setTimeout(() => {
+      if (!this.ready && shortLines) this.timer = setTimeout(() => {
         this.timer = undefined;
         this.view.dispatch({ effects: tokenizationProgress.of(null) });
       }, 0);
-    } catch (error) {
-      this.config.failed = true;
-      this.decorations = Decoration.none;
-      if (this.config.onError) this.config.onError(error);
-      else logException(this.view.state, error, 'TextMate highlighting');
-    }
+    } catch (error) { this.fail(error); }
   }
 
-  destroy(): void { if (this.timer !== undefined) clearTimeout(this.timer); }
+  private fail(error: unknown): void {
+    this.stopBackground();
+    this.config.failed = true;
+    this.decorations = Decoration.none;
+    if (this.config.onError) this.config.onError(error);
+    else logException(this.view.state, error, 'TextMate highlighting');
+  }
+
+  private stopBackground(): void {
+    if (!this.background) return;
+    if (this.config.longLines.delete(this.background)) this.background.dispose();
+    this.background = undefined;
+  }
+
+  destroy(): void {
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.stopBackground();
+  }
 }
 
 const textmateView = ViewPlugin.fromClass(TextmateView, { decorations: plugin => plugin.decorations });
@@ -234,11 +260,20 @@ export function textmateHighlightReady(view: EditorView): boolean {
 }
 
 export async function createTextmateLanguage(input: TextmateLanguageInput): Promise<Extension> {
+  const workerGrammar: WorkerGrammar = { scope: input.scopeName, theme: textmateTheme(input), grammars: new Map(), injections: new Map() };
   const registry = new Registry({
     onigLib: loadOniguruma(),
-    theme: textmateTheme(input),
-    loadGrammar: input.loadGrammar,
-    getInjections: input.getInjections,
+    theme: workerGrammar.theme,
+    loadGrammar: async scope => {
+      const raw = await input.loadGrammar(scope);
+      if (raw) workerGrammar.grammars.set(scope, raw);
+      return raw;
+    },
+    getInjections: scope => {
+      const injections = input.getInjections(scope);
+      if (injections.length) workerGrammar.injections.set(scope, injections);
+      return injections;
+    },
   });
   try {
     const grammar = await registry.loadGrammar(input.scopeName);
@@ -251,7 +286,7 @@ export async function createTextmateLanguage(input: TextmateLanguageInput): Prom
       '.cm-tm-underline.cm-tm-strikethrough': { textDecoration: 'underline line-through' },
     };
     registry.getColorMap().forEach((color, index) => { if (color) styles[`.cm-tm-fg-${index}`] = { color }; });
-    const config: Configuration = { grammar, registry, marks: new Map(), documents: new WeakMap(), disposed: false, failed: false, onError: input.onError };
+    const config: Configuration = { grammar, registry, workerGrammar, longLines: new Set(), marks: new Map(), documents: new WeakMap(), disposed: false, failed: false, onError: input.onError };
     const extension: Extension = [configuration.of(config), textmateView, EditorView.theme(styles)];
     languageConfigurations.set(extension, config);
     return extension;
@@ -262,6 +297,10 @@ export function disposeTextmateLanguage(extension: Extension): void {
   const config = languageConfigurations.get(extension);
   if (config && !config.disposed) {
     config.disposed = true;
+    for (const tokenizer of config.longLines) tokenizer.dispose();
+    config.longLines.clear();
+    config.workerGrammar.grammars.clear();
+    config.workerGrammar.injections.clear();
     config.registry.dispose();
     config.marks.clear();
     config.documents = new WeakMap();

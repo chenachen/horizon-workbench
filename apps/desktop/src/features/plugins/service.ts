@@ -4,8 +4,13 @@ import { pluginRuntime } from '../../../../../packages/plugins/src/runtime';
 import type { ExtensionState, PluginLifecycle, UiSlotId } from '../../../../../packages/plugins/src/types';
 export { pluginRuntime };
 const refreshes = new Map<string, Promise<void>>();
-const subscriptions = new Map<string, { count: number; close: Promise<() => void> }>();
-const knownProjects = new Set<string | undefined>();
+type Scope = string | undefined;
+export type PluginChange = { projectId?: string | null; extensionId?: string; catalogChanged?: boolean };
+type ChangeListener = (event: PluginChange, refreshScope: (projectId?: string) => Promise<void>) => void;
+const changeListeners = new Set<ChangeListener>();
+const scopes = new Map<Scope, { users: number; listUsers: number; observed: boolean }>();
+let connection: Promise<() => void> | undefined;
+
 const pendingRefresh = new Set<string>();
 let lastError = '';
 const errorListeners = new Set<() => void>();
@@ -17,7 +22,6 @@ pluginRuntime.onActivationError((state, projectId, error) => {
 export const usePluginError = () => useSyncExternalStore(listener => { errorListeners.add(listener); return () => errorListeners.delete(listener); }, () => lastError);
 export async function refreshPlugins(projectId?: string, fresh = false): Promise<void> {
   if (!nativeAvailable()) return;
-  knownProjects.add(projectId);
   const key = projectId ?? '@app';
   let promise = refreshes.get(key);
   if (promise && fresh) {
@@ -27,29 +31,125 @@ export async function refreshPlugins(projectId?: string, fresh = false): Promise
     await promise.catch(() => {});
     return refreshes.get(key) ?? refreshPlugins(projectId);
   }
-  if (!promise) { promise = call<{ items: ExtensionState[] }>('extension_list', { projectId }).then(async ({ items }) => { if (items.some(item => item.manifest?.runtime.kind === 'quickjs')) { const { registerWorkerPackage } = await import('./workerHost'); for (const item of items) if (item.manifest) registerWorkerPackage(item.manifest); } await pluginRuntime.syncNative(items, projectId); if (lastError) { lastError = ''; errorListeners.forEach(listener => listener()); } }).catch(error => { report(error); throw error; }).finally(() => { refreshes.delete(key); if (pendingRefresh.delete(key)) void refreshPlugins(projectId).catch(() => {}); }); refreshes.set(key, promise); }
+  if (!promise) {
+    promise = call<{ items: ExtensionState[] }>('extension_list', { projectId }).then(async ({ items }) => {
+      if (items.some(item => item.manifest?.runtime.kind === 'quickjs')) {
+        const { registerWorkerPackage } = await import('./workerHost');
+        for (const item of items) if (item.manifest) registerWorkerPackage(item.manifest);
+      }
+      await pluginRuntime.syncNative(items, projectId);
+      if (pluginRuntime.needsLifecycleUpdates(projectId) && !scopes.has(projectId)) {
+        scopes.set(projectId, { users: 0, listUsers: 0, observed: false });
+        await listenForChanges();
+      }
+      if (lastError) { lastError = ''; errorListeners.forEach(listener => listener()); }
+    }).catch(error => { report(error); throw error; }).finally(() => {
+      refreshes.delete(key);
+      if (pendingRefresh.delete(key)) void refreshPlugins(projectId).catch(() => {});
+      else releaseUnusedScope(projectId);
+    });
+    refreshes.set(key, promise);
+  }
   return promise;
 }
-export async function initializePlugins(projectId?: string): Promise<() => void> {
-  await refreshPlugins(projectId);
+
+function handleChange(event: PluginChange) {
+  const reads = new Map<Scope, Promise<void>>();
+  const refreshScope = (projectId?: string) => {
+    let read = reads.get(projectId);
+    if (!read) { read = refreshPlugins(projectId, true); reads.set(projectId, read); }
+    return read;
+  };
+  for (const [projectId, scope] of scopes) {
+    // The plugin center displays the shared package revision and aggregate
+    // instance list. Other scopes need only their own lifecycle transitions.
+    if (!event.projectId || projectId === event.projectId || scope.listUsers > 0) {
+      void refreshScope(projectId).catch(() => {});
+    }
+  }
+  for (const listen of changeListeners) listen(event, refreshScope);
+}
+
+function listenForChanges() {
+  if (!connection) {
+    const opening = onEvent<PluginChange>('horizon.extension.v1', event => {
+      if (connection === opening) handleChange(event);
+    });
+    connection = opening;
+    void opening.catch(() => { if (connection === opening) connection = undefined; });
+  }
+  return connection;
+}
+
+function closeUnusedListener() {
+  if (scopes.size || changeListeners.size || !connection) return;
+  const closing = connection;
+  connection = undefined;
+  void closing.then(close => close()).catch(report);
+}
+
+function releaseUnusedScope(projectId?: string) {
+  const scope = scopes.get(projectId);
+  if (!scope || scope.users || refreshes.has(projectId ?? '@app') || pluginRuntime.needsLifecycleUpdates(projectId)) return;
+  scopes.delete(projectId);
+  if (scope.observed && projectId !== undefined) pluginRuntime.forgetSnapshot(projectId);
+  closeUnusedListener();
+}
+
+function retainScope(projectId: Scope, listUser = false, observed = false) {
+  const scope = scopes.get(projectId) ?? { users: 0, listUsers: 0, observed: false };
+  scopes.set(projectId, scope);
+  scope.observed ||= observed;
+  scope.users++;
+  if (listUser) scope.listUsers++;
+  return () => {
+    scope.users--;
+    if (listUser) scope.listUsers--;
+    releaseUnusedScope(projectId);
+  };
+}
+
+export function subscribePluginChanges(listener: ChangeListener) {
   if (!nativeAvailable()) return () => {};
-  const key = projectId ?? '@app'; let entry = subscriptions.get(key);
-  if (!entry) { entry = { count: 0, close: onEvent('horizon.extension.v1', () => { for (const project of knownProjects) { if (refreshes.has(project ?? '@app')) pendingRefresh.add(project ?? '@app'); else void refreshPlugins(project).catch(() => {}); } }) }; subscriptions.set(key, entry); }
-  entry.count++;
-  return () => { const current = subscriptions.get(key); if (current && --current.count === 0) { void current.close.then(close => close()); subscriptions.delete(key); } };
+  changeListeners.add(listener);
+  void listenForChanges().catch(report);
+  return () => { changeListeners.delete(listener); closeUnusedListener(); };
+}
+
+export async function initializePlugins(projectId?: string, listUser = projectId === undefined): Promise<() => void> {
+  if (!nativeAvailable()) return () => {};
+  const release = retainScope(projectId, listUser, true);
+  try {
+    await listenForChanges();
+    await refreshPlugins(projectId);
+    return release;
+  } catch (error) { release(); throw error; }
 }
 export async function activatePlugin(id: string, projectId?: string, event: 'view' | 'command' | { kind: 'language'; id: string } = 'view') {
   if (!nativeAvailable()) return;
-  await refreshPlugins(projectId, true);
-  const state = pluginRuntime.getSnapshot(projectId).find(s => s.id === id);
-  if (state?.runState === 'active' || state?.runState === 'activating' || !state?.effectiveEnabled || state.effectivePaused) return;
-  const commandId = state?.manifest?.contributes.commands?.[0]?.id ?? `${id}.open`;
-  const reason = typeof event === 'object' ? event : { kind: event, id: event === 'command' ? commandId : `${id}.view` };
-  const handle = await start<ExtensionState>('extension_activate', { extensionId: id, reason }, undefined, projectId);
-  await handle.result; await refreshPlugins(projectId, true);
+  // A view may unmount while native activation is still in flight.
+  const release = retainScope(projectId);
+  try {
+    await listenForChanges();
+    await refreshPlugins(projectId, true);
+    const state = pluginRuntime.getSnapshot(projectId).find(s => s.id === id);
+    if (state?.runState === 'active' || state?.runState === 'activating' || !state?.effectiveEnabled || state.effectivePaused) return;
+    const commandId = state?.manifest?.contributes.commands?.[0]?.id ?? `${id}.open`;
+    const reason = typeof event === 'object' ? event : { kind: event, id: event === 'command' ? commandId : `${id}.view` };
+    const handle = await start<ExtensionState>('extension_activate', { extensionId: id, reason }, undefined, projectId);
+    await handle.result; await refreshPlugins(projectId, true);
+  } finally { release(); }
+}
+export function usePluginScope(projectId?: string, enabled = true, listUser = false) {
+  useEffect(() => {
+    if (!enabled) return;
+    let close: (() => void) | undefined, gone = false;
+    void initializePlugins(projectId, listUser).then(dispose => { if (gone) dispose(); else close = dispose; }).catch(report);
+    return () => { gone = true; close?.(); };
+  }, [projectId, enabled, listUser]);
 }
 export function usePlugins(projectId?: string) {
-  useEffect(() => { let close: (() => void) | undefined; let gone = false; void initializePlugins(projectId).then(dispose => { if (gone) dispose(); else close = dispose; }).catch(report); return () => { gone = true; close?.(); }; }, [projectId]);
+  usePluginScope(projectId, true, true);
   return useSyncExternalStore(pluginRuntime.subscribe, useCallback(() => pluginRuntime.getSnapshot(projectId), [projectId]));
 }
 export function usePluginEnabled(id: string, projectId?: string) {

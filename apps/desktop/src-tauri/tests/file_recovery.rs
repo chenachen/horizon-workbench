@@ -41,6 +41,108 @@ impl Fixture {
     fn recovery(&self,meta:&Value)->Value { self.command("recovery_read",json!({"checkpointId":meta["documentId"]})).unwrap() }
 }
 
+#[test]
+fn recovery_list_keeps_valid_entries_and_bad_files_in_place() {
+    let f = Fixture::new();
+    let file = f.file("kept.txt", "disk");
+    let meta = f.draft(&f.open(&file)["meta"], "未保存\n\"quoted\"", 1);
+    let directory = f.data.path().join("recovery");
+    let broken = directory.join(format!("{}.json", state::id()));
+    fs::write(&broken, b"{truncated").unwrap();
+    fs::write(directory.join(format!("{}.json", state::id())), b"{}").unwrap();
+    fs::write(directory.join("unrelated.tmp"), b"ignored").unwrap();
+    for params in [json!({}), json!({"projectId":f.project})] {
+        let result = f.command("recovery_list", params).unwrap();
+        assert_eq!(result["skippedCount"], 2);
+        assert_eq!(result["items"].as_array().unwrap().len(), 1);
+        assert_eq!(result["items"][0]["checkpointId"], meta["documentId"]);
+        assert_eq!(result["items"][0]["file"], file);
+        assert!(result["items"][0].get("text").is_none());
+    }
+    let other = f.command("recovery_list", json!({"projectId":"other"})).unwrap();
+    assert_eq!(other["items"], json!([]));
+    assert_eq!(fs::read(broken).unwrap(), b"{truncated");
+    assert_eq!(f.recovery(&meta)["text"], "未保存\n\"quoted\"");
+    assert_eq!(fs::read_to_string(f.root.join("kept.txt")).unwrap(), "disk");
+}
+
+#[test]
+fn chunk_cursor_checks_identity_and_in_place_edits_without_a_content_hash() {
+    use std::io::Write;
+    let f = Fixture::new();
+    let file = f.file("large.log", vec![b'a'; 8192]);
+    let path = f.root.join("large.log");
+    let size = 100 * 1024 * 1024;
+    fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(size).unwrap();
+    let opened = f.open(&file);
+    assert_eq!(opened["mode"], "chunked");
+    assert!(opened["revision"].get("contentHash").is_none());
+    assert_eq!(opened["revision"]["byteLength"], size.to_string());
+    let read = |cursor: &Value| f.command("file_read_chunk", json!({
+        "cursor":cursor, "fileId":file["fileId"], "limitBytes":1024
+    }));
+    let first = read(&opened["cursor"]).unwrap();
+    assert_eq!(first["revision"], opened["revision"]);
+    assert_eq!(first["text"], "a".repeat(1024));
+    let second = read(&first["nextCursor"]).unwrap();
+    assert_eq!(second["byteEnd"], "2048");
+    let original_time = fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    {
+        let mut writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.write_all(b"b").unwrap();
+        writer.set_modified(original_time).unwrap();
+    }
+    assert_eq!(read(&second["nextCursor"]).unwrap_err().code, "FILE_CHANGED");
+    let reopened = f.open(&file);
+    assert_eq!(read(&reopened["cursor"]).unwrap()["text"].as_str().unwrap().as_bytes()[0], b'b');
+    fs::rename(&path, f.root.join("previous.log")).unwrap();
+    {
+        let mut replacement = fs::File::create(&path).unwrap();
+        replacement.write_all(&[b'c'; 8192]).unwrap();
+        replacement.set_len(size).unwrap();
+        replacement.set_modified(original_time).unwrap();
+    }
+    assert_eq!(read(&reopened["cursor"]).unwrap_err().code, "FILE_CHANGED");
+    let replaced = f.open(&file);
+    fs::remove_file(path).unwrap();
+    assert_eq!(read(&replaced["cursor"]).unwrap_err().code, "FILE_CHANGED");
+}
+
+#[test]
+fn relocated_large_file_uses_the_same_read_only_cursor() {
+    let f = Fixture::new();
+    let file = f.file("lost.txt", "lost");
+    fs::remove_file(f.root.join("lost.txt")).unwrap();
+    let path = f.root.join("large.log");
+    fs::write(&path, vec![b'a'; 256 * 1024]).unwrap();
+    fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(50 * 1024 * 1024).unwrap();
+    let plan = f.prepare(&file, None, &path).unwrap();
+    assert_eq!(plan["candidate"]["mode"], "chunked");
+    let applied = f.apply(&plan, "useSelected").unwrap();
+    let opened = &applied["opened"];
+    let first = f.command("file_read_chunk", json!({
+        "cursor":opened["cursor"],"fileId":opened["file"]["fileId"],"limitBytes":16
+    })).unwrap();
+    assert_eq!(first["text"], "a".repeat(16));
+    assert_eq!(first["revision"], plan["candidate"]["diskRevision"]);
+    assert!(f.state.documents.lock().unwrap().is_empty());
+}
+
+#[test]
+fn activation_derives_tab_paths_from_the_registry_even_when_a_file_is_missing() {
+    let f = Fixture::new();
+    let file = f.file("src/notes.txt", "disk");
+    fs::remove_file(f.root.join("src/notes.txt")).unwrap();
+    let dispatch = |method, params| horizon_host::projects::dispatch(f.state.clone(), f.call(method, params)).unwrap();
+    let session = dispatch("session_update", json!({"tabs":[{"fileId":file["fileId"],"pinned":true,"displayPath":"stale"}]}));
+    assert!(session["tabs"][0].get("displayPath").is_none());
+    let active = dispatch("project_activate", json!({"projectId":f.project}));
+    assert_eq!(active["session"]["tabs"][0]["displayPath"], file["displayPath"]);
+    assert_eq!(dispatch("session_get", json!({})), session);
+    assert!(f.state.documents.lock().unwrap().is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn broken_link_open_retains_registered_identity_without_leaking_cross_project_file_refs() {

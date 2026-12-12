@@ -1,9 +1,10 @@
+import type { ReactNode } from 'react';
 import { Zap } from 'lucide-react';
 import type { ExtensionState } from '../../../../../packages/plugins/src/types';
 import { PluginGlyph, pluginCategory, pluginScope, pluginTrigger, pluginUsesProcess } from './presentation';
 
-export function PluginCard({ state, status, busy, onDetails, onToggle, onPause, onResume, onRestore }: {
-  state: ExtensionState; status: string; busy: boolean;
+export function PluginCard({ state, status, busy, scopeNotice, onDetails, onToggle, onPause, onResume, onRestore }: {
+  state: ExtensionState; status: string; busy: boolean; scopeNotice?: ReactNode;
   onDetails(): void; onToggle(): void; onPause(): void; onResume(): void; onRestore(): void;
 }) {
   const installed = state.installState !== 'absent';
@@ -14,7 +15,8 @@ export function PluginCard({ state, status, busy, onDetails, onToggle, onPause, 
     <div className="plugin-trigger"><Zap size={12} />{pluginTrigger(state.manifest)}</div>
     {state.error ? <p className="plugin-error">{state.error.message}</p> : null}
     <div className="plugin-card-foot"><small>v{state.installedVersion ?? state.manifest?.version}{installed ? ` · ${pluginScope(state)}` : ''}</small><div className="plugin-card-actions">
-      {installed ? <><button onClick={onDetails}>详情</button><button className={state.effectiveEnabled ? 'plugin-text-button' : 'plugin-tonal'} disabled={busy} onClick={onToggle}>{state.effectiveEnabled ? '停用' : '启用'}</button>{state.effectiveEnabled ? <button className="plugin-text-button" disabled={busy} onClick={state.effectivePaused ? onResume : onPause}>{state.effectivePaused ? '恢复' : '暂停'}</button> : null}</> : <button className="plugin-primary" disabled={busy} onClick={onRestore}>恢复安装</button>}
+      {installed ? <><button onClick={onDetails}>详情</button><button className={state.effectiveEnabled ? 'plugin-text-button' : 'plugin-tonal'} disabled={busy} data-scope-action="enable" onClick={onToggle}>{state.effectiveEnabled ? '停用' : '启用'}</button>{state.effectiveEnabled ? <button className="plugin-text-button" disabled={busy} data-scope-action="resume" onClick={state.effectivePaused ? onResume : onPause}>{state.effectivePaused ? '恢复' : '暂停'}</button> : null}</> : <button className="plugin-primary" disabled={busy} onClick={onRestore}>恢复安装</button>}
     </div></div>
+    {scopeNotice}
   </article>;
 }

@@ -21,7 +21,7 @@ const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', 
   let props = { projectId: 'a', projectEpoch: 1, initialMode: 'files', host: true, open: false };
   const h = window.quickHarness = { pending: [], opened: [], commands: [], errors: [], saved: 0, found: 0, went: 0, definitions: 0, closed: 0, searchStarts: [], searchCancelled: 0,
     request: (method, params, projectId) => new Promise((resolve, reject) => h.pending.push({ method, params, projectId, resolve, reject })),
-    startSearch: (method, params) => new Promise(resolveHandle => h.searchStarts.push({ method, params, resolveHandle })),
+    startSearch: (method, params, send) => new Promise(resolveHandle => h.searchStarts.push({ method, params, send, resolveHandle })),
     resolveSearchHandle: () => { let rejectResult; const result = new Promise((_, reject) => { rejectResult = reject; }); h.searchStarts.at(-1).resolveHandle({ result, cancel: async () => { h.searchCancelled++; rejectResult(Object.assign(new Error('cancelled'), { code: 'CANCELLED' })); } }); },
     showSearch: () => { props.search = true; render(); },
     show: next => { props = { ...props, ...next, open: true }; render(); }, hide: () => { props.open = false; render(); },
@@ -112,6 +112,54 @@ try {
   assert.equal(await page.evaluate(() => window.quickHarness.searchCancelled), 1);
   assert.equal(await searchInput.inputValue(), 'no-matches');
   phase('delayed search handle with no matches renders Stop; cancellation reaches confirmed terminal state');
+
+  await searchInput.fill('foo');
+  await searchInput.press('Enter');
+  await page.waitForFunction(() => window.quickHarness.searchStarts.length === 2);
+  await page.evaluate(() => {
+    const { send, resolveHandle } = window.quickHarness.searchStarts.at(-1);
+    document.querySelector('#root').style.cssText = 'width:218px;height:580px';
+    const file = { projectId: 'search', fileId: 'a', displayPath: 'a.ts' };
+    const range = from => ({ unit: 'utf16', from, to: from + 3 });
+    const line = { file, line: 9, lineText: 'foo '.repeat(101) };
+    const emit = items => send({ payload: { type: 'data', kind: 'search.matches', data: { items } } });
+    emit([
+      { file, line: 7, lineText: '中😀foo foo foo', ranges: [3, 7, 11].map(range) },
+      { ...line, ranges: Array.from({ length: 100 }, (_, i) => range(4 * i)) },
+    ]);
+    emit([
+      { ...line, ranges: [range(400)] },
+      { file: { ...file, fileId: 'b', displayPath: 'b.ts' }, line: 0, lineText: 'foo', ranges: [range(0)] },
+    ]);
+    resolveHandle({ result: Promise.resolve({ matches: 105, files: 2, truncated: true }), cancel: async () => {} });
+  });
+  const summary = page.locator('.search-summary');
+  await summary.filter({ hasText: '105 处匹配 · 2 个文件' }).waitFor();
+  assert.deepEqual(await page.locator('.search-file > span:last-child').allTextContents(), ['104', '1']);
+  const hits = page.locator('.search-match');
+  assert.equal(await hits.count(), 3);
+  const lastPosition = () => page.evaluate(() => window.quickHarness.opened.at(-1).options);
+  await hits.first().locator('mark').nth(1).click();
+  assert.deepEqual(await lastPosition(), { projectId: 'search', preview: true, line: 7, column: 7 });
+  await hits.first().press('ArrowRight');
+  await hits.first().press('Enter');
+  assert.equal((await lastPosition()).column, 11);
+  await hits.first().locator('.search-occurrence').click();
+  assert.equal((await lastPosition()).column, 3);
+  await hits.nth(1).press('ArrowLeft');
+  assert.ok(await hits.nth(1).locator('mark.current-hit').evaluate(mark => {
+    const rect = mark.getBoundingClientRect();
+    const clip = mark.parentElement.getBoundingClientRect();
+    return rect.left >= clip.left && rect.right <= clip.right;
+  }));
+  await hits.nth(1).press('Enter');
+  assert.deepEqual(await lastPosition(), { projectId: 'search', preview: true, line: 9, column: 400 });
+  await page.locator('.search-collapse').first().click();
+  assert.equal(await hits.count(), 1);
+  assert.match(await summary.innerText(), /105 处匹配 · 2 个文件/);
+  await searchInput.fill('');
+  assert.doesNotMatch(await summary.innerText(), /达到上限/);
+  phase('search counts all ranges, joins chunks across batches and navigates individual UTF-16 matches by mouse and keyboard');
   assert.deepEqual(pageErrors, []); evidence.passed = true;
 } catch (error) { evidence.passed = false; evidence.error = String(error); evidence.pageErrors = pageErrors; process.exitCode = 1; }
 finally { if (output) await writeFile(output, JSON.stringify(evidence, null, 2) + '\n'); console.log(JSON.stringify({ passed: evidence.passed, phases: evidence.phases.length, error: evidence.error, output })); await browser.close(); await new Promise(resolve => server.close(resolve)); }

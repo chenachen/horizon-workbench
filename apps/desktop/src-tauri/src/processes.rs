@@ -2212,7 +2212,7 @@ fn release_process_lease(process: &Arc<Mutex<Process>>, app: Option<&AppHandle>)
         p.revision += 1;
     }
     if let Some(app) = app {
-        let _ = app.emit(EVENT_EXTENSION, json!({"extensionId":"horizon.terminal"}));
+        let _ = app.emit(EVENT_EXTENSION, json!({"extensionId":"horizon.terminal","projectId":process.lock().unwrap().project}));
     }
     result
 }
@@ -2238,7 +2238,7 @@ fn release_run_requirements(run_id: &str, app: &Option<AppHandle>) -> Result<()>
         break (state, run.project.clone());
     };
     let result = if let Some(state) = lease.0.upgrade() {
-        release_lease(state, lease.1, run_id.into())
+        release_lease(state, lease.1.clone(), run_id.into())
     } else {
         Ok(())
     };
@@ -2254,7 +2254,7 @@ fn release_run_requirements(run_id: &str, app: &Option<AppHandle>) -> Result<()>
         }
     }
     if let Some(app) = app {
-        let _ = app.emit(EVENT_EXTENSION, json!({"launchRunId":run_id}));
+        let _ = app.emit(EVENT_EXTENSION, json!({"launchRunId":run_id,"projectId":lease.1}));
     }
     result
 }

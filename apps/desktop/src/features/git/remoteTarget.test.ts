@@ -42,11 +42,17 @@ describe('Git remote targets', () => {
     }, ['origin'])).toEqual({ remote: 'origin', branch: 'review' });
   });
 
-  it('uses the first remote and local branch when publishing a branch', () => {
+  it('uses the only remote and local branch when publishing a branch', () => {
     expect(resolveRemoteTarget({
       head: { state: 'branch', name: 'feature/git-panel' },
       upstream: null,
-    }, ['origin', 'backup'])).toEqual({ remote: 'origin', branch: 'feature/git-panel' });
+    }, ['origin'])).toEqual({ remote: 'origin', branch: 'feature/git-panel' });
+  });
+
+  it('requires a choice before publishing to one of several remotes', () => {
+    const snapshot = { head, upstream: null };
+    expect(resolveRemoteTarget(snapshot, ['backup', 'origin'])).toBeNull();
+    expect(resolveRemoteTarget(snapshot, ['origin', 'backup'])).toBeNull();
   });
 
   it('requires a remote and named head for the publishing fallback', () => {

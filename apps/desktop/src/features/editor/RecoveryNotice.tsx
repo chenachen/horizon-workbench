@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { FileClock, X } from 'lucide-react';
 import { call } from '../../bridge';
-import { errorMessage, type RecoveryDraft, type RecoveryItem } from '../../../../../packages/editor/src/types';
+import { errorMessage, type RecoveryDraft, type RecoveryItem, type RecoveryList } from '../../../../../packages/editor/src/types';
 import { editorStore, useEditor } from './store';
 
 type Comparison = { draft: RecoveryDraft; disk?: string; diskError?: string };
@@ -13,6 +13,7 @@ export function RecoveryNotice({ projectId, projectEpoch }: { projectId: string;
     .filter(buffer => buffer.projectId === projectId && (buffer.checkpointId || buffer.recoveryPending || buffer.savedVersion > 0))
     .map(buffer => [buffer.fileId, buffer.checkpointId, buffer.dirty, buffer.recoveryPending, buffer.savedVersion, buffer.evicted]));
   const [items, setItems] = useState<RecoveryItem[]>([]);
+  const [skipped, setSkipped] = useState(0);
   const [selected, setSelected] = useState('');
   const [comparison, setComparison] = useState<Comparison>();
   const [error, setError] = useState('');
@@ -28,9 +29,10 @@ export function RecoveryNotice({ projectId, projectEpoch }: { projectId: string;
   }, [projectId, projectEpoch]);
   useEffect(() => {
     const token = ++request.current;
-    setItems([]); setSelected(''); setComparison(undefined); setError(''); setBusy(false);
-    void call<{ items: RecoveryItem[] }>('recovery_list', { projectId }).then(result => {
+    setItems([]); setSkipped(0); setSelected(''); setComparison(undefined); setError(''); setBusy(false);
+    void call<RecoveryList>('recovery_list', { projectId }).then(result => {
       if (request.current !== token) return;
+      setSkipped(result.skippedCount ?? 0);
       setItems(result.items.filter(item => item.projectId === projectId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
     }).catch(reason => { if (request.current === token) setError(errorMessage(reason)); });
     return () => { ++request.current; };
@@ -77,11 +79,12 @@ export function RecoveryNotice({ projectId, projectEpoch }: { projectId: string;
     } catch (reason) { if (operationScope.current === token) setError(errorMessage(reason)); }
     finally { if (operationScope.current === token) setBusy(false); }
   };
-  if (!candidates.length && !error) return null;
+  if (!candidates.length && !error && !skipped) return null;
   return <>
     <div className="editor-notice" role="status">
       <FileClock size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
       {candidates.length ? <><strong>{candidates.length} 份未保存草稿待恢复</strong><select aria-label="选择待恢复草稿" value={selectedItem?.checkpointId ?? ''} onChange={event => setSelected(event.target.value)} style={{ maxWidth: '35%', marginLeft: 10 }} disabled={busy}>{candidates.map((item, index) => <option key={item.checkpointId} value={item.checkpointId}>{item.file?.displayPath ?? `恢复草稿 ${index + 1}`} · {new Date(item.updatedAt).toLocaleString()}</option>)}</select><button disabled={busy} onClick={() => void compare()}>比较草稿与磁盘</button><button disabled={busy || !selectedItem} onClick={() => selectedItem && void restore(selectedItem.checkpointId)}>恢复到编辑器</button></> : <strong>恢复草稿暂时无法读取</strong>}
+      {skipped > 0 && <p>恢复目录中有 {skipped} 份草稿无法读取，已保留原文件。{!error && <button disabled={busy} onClick={() => setRefresh(value => value + 1)}>重新读取</button>}</p>}
       {error && <p role="alert">{error}<button disabled={busy} onClick={() => setRefresh(value => value + 1)}>重新读取</button></p>}
     </div>
     {comparison && <section className="disk-compare" role="dialog" aria-modal="true" aria-label="恢复草稿与磁盘内容比较" onKeyDown={event => {

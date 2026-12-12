@@ -35,9 +35,13 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
         "app_bootstrap"=>{
             allowed(p,&["clientVersion","protocolVersion"])?;
             if p["protocolVersion"]!=1{return Err(HostError::new("PROTOCOL_UNSUPPORTED","协议版本不受支持"));}
-            let reg=state.registry.lock().unwrap();
             let mut services=vec!["kernel","projects","files","recovery","settings","extensions","appearance"];
-            for (extension,service) in [("horizon.files","explorer"),("horizon.editor","editor"),("horizon.search","search"),("horizon.git","git"),("horizon.terminal","terminal"),("horizon.launch","launch"),("horizon.agent","agent")]{if crate::extensions::extension_gate(&state,extension,None).is_ok(){services.push(service);}}
+            if let Ok(extensions) = crate::extensions::RegistrySnapshot::read(&state) {
+                for (extension,service) in [("horizon.files","explorer"),("horizon.editor","editor"),("horizon.search","search"),("horizon.git","git"),("horizon.terminal","terminal"),("horizon.launch","launch"),("horizon.agent","agent")] {
+                    if extensions.gate(extension,None).is_ok() { services.push(service); }
+                }
+            }
+            let reg=state.registry.lock().unwrap();
             let active=reg.sessions.get("__app").cloned().unwrap_or(json!({}));
             Ok(json!({"protocolVersion":1,"schemaHash":"horizon-v1-0.4.0","workspaces":reg.workspaces,"projects":reg.projects,"availableServices":services,"activeProjectId":active["activeProjectId"],"activeWorkspaceId":active["activeWorkspaceId"]}))
         }
@@ -95,7 +99,17 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             state.last_activity.lock().unwrap().insert(project_id.into(),std::time::Instant::now());
             let mut reg=state.registry.lock().unwrap();for project in &mut reg.projects{if project["state"]=="active"{project["state"]=json!("idle");}}
             let project=reg.projects.iter_mut().find(|p|p["id"]==project_id).ok_or_else(||HostError::new("NOT_FOUND","项目不存在"))?;project["state"]=json!("active");project.as_object_mut().unwrap().remove("accessError");project["lastOpenedAt"]=json!(crate::state::now());let project=project.clone();
-            let session=reg.sessions.entry(project_id.into()).or_insert_with(default_session).clone();let active=reg.sessions.entry("__app".into()).or_insert(json!({}));active["activeProjectId"]=json!(project_id);active["activeWorkspaceId"]=project["workspaceId"].clone();active["workspaceProjects"][project["workspaceId"].as_str().unwrap()]=json!(project_id);drop(reg);state.persist()?;
+            let mut session=reg.sessions.entry(project_id.into()).or_insert_with(default_session).clone();let active=reg.sessions.entry("__app".into()).or_insert(json!({}));active["activeProjectId"]=json!(project_id);active["activeWorkspaceId"]=project["workspaceId"].clone();active["workspaceProjects"][project["workspaceId"].as_str().unwrap()]=json!(project_id);drop(reg);state.persist()?;
+            // The registry already knows the labels. Don't open every file to
+            // restore inactive tabs or persist a second, stale copy of its path.
+            if let Some(tabs) = session["tabs"].as_array_mut() {
+                for tab in tabs {
+                    if let Some(file) = tab["fileId"].as_str()
+                        .and_then(|file_id| state.registered_file_ref(project_id, file_id).ok()) {
+                        tab["displayPath"] = file["displayPath"].clone();
+                    }
+                }
+            }
             Ok(json!({"project":project,"projectEpoch":epoch,"session":session}))
         }
         "session_get"|"project_session_get"=>{allowed(p,&[])?;let project=call.project_id()?;let reg=state.registry.lock().unwrap();Ok(reg.sessions.get(project).cloned().unwrap_or_else(default_session))}
@@ -109,6 +123,9 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             let mut reg=state.registry.lock().unwrap();let session=reg.sessions.entry(project.into()).or_insert_with(default_session);
             if p.get("expectedRevision").is_some()&&p["expectedRevision"]!=session["revision"]{return Err(HostError::new("STALE_VERSION","项目会话已更新"));}
             for key in ["tabs","activeFileId","expandedEntryIds","searchDraft","commitDraft","layout"]{if let Some(value)=p.get(key){session[key]=value.clone();}}
+            if let Some(tabs) = session["tabs"].as_array_mut() {
+                for tab in tabs.iter_mut().filter_map(Value::as_object_mut) { tab.remove("displayPath"); }
+            }
             session["revision"]=json!(session["revision"].as_u64().unwrap()+1);let result=session.clone();drop(reg);state.persist()?;Ok(result)
         }
         "project_close_plan"|"app_exit_plan"=>{
@@ -132,6 +149,33 @@ pub fn resources(project:Option<&str>)->Vec<Value>{
     values.extend(crate::git::resource_snapshot(project));values.extend(crate::search::resources(project));values.extend(crate::extension_host::resources(project));values.extend(crate::picker::resources(project));values.extend(crate::language_servers::resources(project));
     for resource in &mut values{if resource["resourceId"].is_null(){resource["resourceId"]=resource["id"].clone();}if resource["kind"].is_null(){resource["kind"]=resource["type"].clone();}if resource["actions"].is_null(){resource["actions"]=json!(["stop"]);}}
     values
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_checks_current_extension_policy_and_keeps_core_services_on_registry_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(HostState::new(dir.path().into()).unwrap());
+        let bootstrap = || {
+            let call = Call { protocol_version: 1, request_id: "bootstrap".into(),
+                method: "app_bootstrap".into(), scope: json!({"kind":"app"}),
+                params: json!({"protocolVersion":1}), idempotency_key: None };
+            dispatch(state.clone(), call).unwrap()["availableServices"].clone()
+        };
+        assert!(bootstrap().as_array().unwrap().contains(&json!("git")));
+        let path = state.data_dir().join("extensions/registry.json");
+        let mut registry: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        registry["records"]["horizon.git"]["pausedGlobal"] = json!(true);
+        std::fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+        let services = bootstrap();
+        assert!(!services.as_array().unwrap().contains(&json!("git")));
+        assert!(services.as_array().unwrap().contains(&json!("editor")));
+        std::fs::write(path, b"invalid").unwrap();
+        assert_eq!(bootstrap(), json!(["kernel","projects","files","recovery","settings","extensions","appearance"]));
+    }
 }
 
 pub fn validate_close_decisions(plan:&Value,decisions:&[Value])->Result<(),HostError>{

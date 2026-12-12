@@ -1,4 +1,4 @@
-use crate::{Call, HostError, HostState};
+use crate::{extensions::RegistrySnapshot, Call, HostError, HostState};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{ImageDecoder, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
@@ -197,13 +197,8 @@ fn field_from_key(key: &str) -> Value {
     }
 }
 fn manifest_definition(state: &HostState, id: &str, kind: &str) -> Result<Value, HostError> {
-    let owner = crate::extensions::contribution_owner(state, kind, id)?;
-    let manifest = crate::extensions::manifest(state, &owner)?;
-    manifest["contributes"][kind]
-        .as_array()
-        .and_then(|a| a.iter().find(|v| v["id"] == id))
-        .cloned()
-        .ok_or_else(|| HostError::new("NOT_FOUND", format!("资源 {id} 不存在")))
+    let registry = RegistrySnapshot::read(state)?;
+    registry.contribution(kind, id).map(|(_, item)| item.clone())
 }
 fn resource_gate(
     state: &HostState,
@@ -211,9 +206,10 @@ fn resource_gate(
     kind: &str,
     project: Option<&str>,
 ) -> Result<String, HostError> {
-    let owner = crate::extensions::contribution_owner(state, kind, id)?;
-    crate::extensions::extension_gate(state, &owner, project)?;
-    Ok(owner)
+    let registry = RegistrySnapshot::read(state)?;
+    let (owner, _) = registry.contribution(kind, id)?;
+    registry.gate(owner, project)?;
+    Ok(owner.to_owned())
 }
 fn snapshot(
     state: &HostState,
@@ -236,11 +232,18 @@ fn snapshot(
     let mut prefs = defaults();
     overlay(&mut prefs, &fields);
     let mut notices = vec![];
+    let registry = RegistrySnapshot::read(state).ok();
+    let mut layout = None;
     for (key, kind) in [("layoutId", "layouts"), ("themeId", "themes")] {
         let id = string(&prefs, key)?.to_owned();
-        if resource_gate(state, &id, kind, None).is_err()
-            || manifest_definition(state, &id, kind).is_err()
-        {
+        let enabled = registry.as_ref().and_then(|registry| {
+            let (owner, item) = registry.contribution(kind, &id).ok()?;
+            registry.gate(owner, None).ok()?;
+            Some(item)
+        });
+        if let Some(item) = enabled {
+            if key == "layoutId" { layout = Some(item); }
+        } else {
             notices.push(json!({"code":"EXTENSION_UNAVAILABLE","message":format!("{id} 不可用，当前使用内置恢复外观。可在插件中心恢复后重新选择。") }));
             prefs[key] = json!(if key == "layoutId" {
                 "horizon.layout.mist"
@@ -250,7 +253,9 @@ fn snapshot(
         }
     }
     let layout_id = string(&prefs, "layoutId")?.to_owned();
-    let layout = manifest_definition(state, &layout_id, "layouts").unwrap_or_else(|_| {
+    let layout = layout.or_else(|| {
+        registry.as_ref()?.contribution("layouts", &layout_id).ok().map(|(_, item)| item)
+    }).cloned().unwrap_or_else(|| {
         serde_json::from_str::<Value>(include_str!(
             "../../../../packages/plugins/builtins/horizon.layout.mist/manifest.json"
         ))
@@ -1363,6 +1368,29 @@ mod tests {
         values["colorsByTheme"] =
             json!({"horizon.theme.mist":{"light":{"accent":"url(https://example.com/image)"}}});
         assert!(make_preset(&state, "无效", &values).is_err());
+    }
+    #[test]
+    fn snapshot_rechecks_selected_layout_and_recovers_from_unavailable_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HostState::new(dir.path().into()).unwrap();
+        let mut store = Store::default();
+        store.global.insert("layoutId".into(), json!("horizon.layout.paper"));
+        let read = || snapshot(&state, &store, "global", &json!({"width":1200,"height":900})).unwrap();
+        let paused = read();
+        assert_eq!(paused["effective"]["layoutId"], "horizon.layout.mist");
+        assert_eq!(paused["notices"].as_array().unwrap().len(), 1);
+        let path = state.data_dir().join("extensions/registry.json");
+        let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        registry["records"]["horizon.layout.paper"]["enabledGlobal"] = json!(true);
+        fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+        let enabled = read();
+        assert_eq!(enabled["effective"]["layoutId"], "horizon.layout.paper");
+        assert!(enabled["notices"].as_array().unwrap().is_empty());
+        fs::write(path, b"invalid").unwrap();
+        let recovered = read();
+        assert_eq!(recovered["effective"]["layoutId"], "horizon.layout.mist");
+        assert_eq!(recovered["notices"].as_array().unwrap().len(), 2);
+        assert_eq!(recovered["effectiveGeometry"], paused["effectiveGeometry"]);
     }
     #[test]
     fn imported_image_is_resized_deduplicated_and_independent_of_original() {

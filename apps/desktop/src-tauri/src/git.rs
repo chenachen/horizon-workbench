@@ -484,7 +484,7 @@ pub async fn dispatch(
 }
 fn validate_params(call: &Call) -> Result<(), HostError> {
     let fields: &[&str] = match call.method.as_str() {
-        "git_status" => &["refresh"],
+        "git_status" => &["refresh", "includeBranches"],
         "git_detect" | "git_identity" => &[],
         "git_diff" => &[
             "repoId",
@@ -637,17 +637,22 @@ pub async fn read_diff_snapshot(
     let path = state
         .data_dir()
         .join("git-cache")
-        .join(format!("diff-{diff_id}.json"));
-    let metadata = tokio::fs::metadata(&path)
+        .join(format!("diff-{diff_id}.patch"));
+    let cached = tokio::fs::File::open(&path)
         .await
         .map_err(|_| HostError::new("STALE_CURSOR", "差异缓存已失效，请重新打开差异"))?;
-    if metadata.modified()?.elapsed().unwrap_or_default().as_secs() > 600 {
+    if cached.metadata().await?.modified()?.elapsed().unwrap_or_default().as_secs() > 600 {
         return Err(HostError::new(
             "STALE_CURSOR",
             "差异缓存已过期，请重新打开差异",
         ));
     }
-    let data: Value = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+    // The sidecar stores one metadata/index JSON line followed by raw patch bytes.
+    let mut reader = BufReader::new(cached);
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).await?;
+    let header: Value = serde_json::from_slice(&line)?;
+    let data = &header["metadata"];
     let root = state.project_root(project_id)?;
     if data["repoId"] != crate::state::digest(root.as_os_str().as_encoded_bytes()) {
         return Err(HostError::new("PERMISSION_DENIED", "差异不属于当前项目"));
@@ -672,7 +677,12 @@ pub async fn read_diff_snapshot(
                 .ok_or_else(|| HostError::new("IO_ERROR", "差异元数据损坏"))?,
         ),
     )?;
+    let mut patch = String::new();
+    reader.read_to_string(&mut patch).await?;
+    if data["byteLength"].as_str().and_then(|s| s.parse::<usize>().ok()) != Some(patch.len()) {
+        return Err(HostError::new("IO_ERROR", "差异缓存长度不符，请重新读取"));
+    }
     Ok(
-        json!({"diffId":diff_id,"repoToken":data["repoToken"],"base":data["base"],"file":file,"text":data["patch"],"byteLength":data["byteLength"],"readOnly":true}),
+        json!({"diffId":diff_id,"repoToken":data["repoToken"],"base":data["base"],"file":file,"text":patch,"byteLength":data["byteLength"],"readOnly":true}),
     )
 }

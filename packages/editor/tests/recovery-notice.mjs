@@ -11,11 +11,16 @@ const repository = fileURLToPath(new URL('../../../', import.meta.url));
 const evidence = { kind: 'RecoveryNotice and EditorStore async cleanup regression', phases: [] }, output = process.argv[2];
 const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', target: 'es2022', jsx: 'automatic', write: false, outfile: '/tmp/recovery-notice-regression.js', plugins: [{ name: 'recovery-rpc-fixture', setup(builder) {
   builder.onResolve({ filter: /^\.\.\/\.\.\/bridge$/ }, args => /\/features\/editor\/(RecoveryNotice\.tsx|store\.ts)$/.test(args.importer) ? { path: args.path, namespace: 'fixture' } : undefined);
-  builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export const call = (...args) => window.recoveryHarness.request(...args);' }));
+  builder.onResolve({ filter: /^\.\.\/bridge$/ }, args => args.importer.endsWith('/RecoveryPanel.tsx') ? { path: args.path, namespace: 'fixture' } : undefined);
+  builder.onResolve({ filter: /^\.\.\/features\/plugins\/service$/ }, () => ({ path: 'panel-plugins', namespace: 'fixture' }));
+  builder.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path === 'panel-plugins'
+    ? 'export const usePluginScope = () => {}, usePluginEnabled = () => true;'
+    : 'export const call = (...args) => window.recoveryHarness.request(...args), errorMessage = error => error.message;' }));
 } }], stdin: { resolveDir: repository, contents: `
   import React from 'react';
   import { createRoot } from 'react-dom/client';
   import { RecoveryNotice } from './apps/desktop/src/features/editor/RecoveryNotice.tsx';
+  import { RecoveryPanel } from './apps/desktop/src/components/RecoveryPanel.tsx';
   import { editorStore } from './apps/desktop/src/features/editor/store.ts';
   const file = { projectId: 'a', fileId: 'file-a', displayPath: 'example.txt' };
   const revision = { token: 'disk-1', size: '5', modifiedAt: '2026-11-01T00:00:00Z' };
@@ -32,7 +37,8 @@ const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', 
     edit: identity => { editorStore.edited('a', 'file-a', () => identity, { anchor: 0, head: 0 }, identity); },
     buffer: () => { const b = editorStore.getBuffer('a', 'file-a'); return { dirty: b.dirty, checkpointId: b.checkpointId, checkpointVersion: b.checkpointVersion, version: b.version }; },
     rejectList: index => h.lists[index].reject(Object.assign(new Error('missing recovery file'), { code: 'NOT_FOUND' })),
-    resolveList: (index, items) => h.lists[index].resolve({ items }),
+    resolveList: (index, items, skippedCount) => h.lists[index].resolve({ items, skippedCount }),
+    showPanel: () => root.render(React.createElement(RecoveryPanel, { projects: [{ id: 'a', displayName: 'Project A' }], onRestore: async () => {} })),
     nextEpoch: () => { h.epoch++; editorStore.setProject('a', h.epoch); render(); },
     publish: () => editorStore.activate('file-a', 'a'),
   };
@@ -92,6 +98,43 @@ try {
   assert.ok((await page.getByRole('alert').textContent()).includes('actual draft is missing'));
   assert.equal(await page.getByRole('button', { name: '恢复到编辑器' }).count(), 1);
   phase('a genuinely missing selected draft remains an actionable recovery error');
+  await page.evaluate(() => window.recoveryHarness.nextEpoch()); await waitLists(6);
+  await page.evaluate(item => window.recoveryHarness.resolveList(5, [item], 2), item);
+  await page.getByText('恢复目录中有 2 份草稿无法读取', { exact: false }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '恢复到编辑器' }).count(), 1);
+  phase('a partial recovery warning keeps valid drafts actionable in the editor');
+
+  await page.evaluate(() => window.recoveryHarness.showPanel()); await waitLists(7);
+  await page.getByText('正在读取恢复稿…').waitFor();
+  await page.evaluate(() => window.recoveryHarness.rejectList(6));
+  await page.getByText('暂时没有可读取的草稿').waitFor();
+  assert.equal(await page.getByText('没有待恢复的草稿').count(), 0);
+  phase('the recovery panel differentiates loading and listing errors from an empty directory');
+
+  await page.getByRole('button', { name: '刷新恢复草稿' }).click(); await waitLists(8);
+  await page.evaluate(item => window.recoveryHarness.resolveList(7, [item], 1), item);
+  await page.getByText('恢复目录中有 1 份草稿暂时无法读取', { exact: false }).waitFor();
+  await page.getByRole('button', { name: /example\.txt/ }).click();
+  await page.waitForFunction(() => window.recoveryHarness.reads.length === 2);
+  await page.evaluate(item => window.recoveryHarness.reads[1].resolve({ ...item, text: 'valid draft' }), item);
+  await page.getByText('valid draft').waitFor();
+  assert.equal(await page.getByRole('button', { name: '导出恢复稿' }).isEnabled(), true);
+  phase('a malformed sibling does not block preview and export of a valid draft');
+
+  await page.getByRole('button', { name: '刷新恢复草稿' }).click(); await waitLists(9);
+  await page.getByRole('combobox', { name: '筛选恢复稿项目' }).selectOption('a'); await waitLists(10);
+  await page.evaluate(item => {
+    window.recoveryHarness.resolveList(9, [], 1);
+    window.recoveryHarness.resolveList(8, [item]);
+  }, item);
+  await page.getByText('暂时没有可读取的草稿').waitFor();
+  assert.equal(await page.getByText('没有待恢复的草稿').count(), 0);
+  assert.equal(await page.getByText('valid draft').count(), 0);
+  await page.getByRole('button', { name: '刷新恢复草稿' }).click(); await waitLists(11);
+  await page.evaluate(() => window.recoveryHarness.resolveList(10, [], 0));
+  await page.getByText('没有待恢复的草稿').waitFor();
+  assert.equal(await page.getByRole('alert').count(), 0);
+  phase('a stale unfiltered list cannot replace the current warning or show the wrong project');
   assert.deepEqual(pageErrors, []); evidence.passed = true;
 } catch (error) { evidence.passed = false; evidence.error = String(error); evidence.pageErrors = pageErrors; process.exitCode = 1; }
 finally { if (output) await writeFile(output, JSON.stringify(evidence, null, 2) + '\n'); console.log(JSON.stringify({ passed: evidence.passed, phases: evidence.phases.length, error: evidence.error, output })); await browser.close(); await new Promise(resolve => server.close(resolve)); }

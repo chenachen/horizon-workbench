@@ -89,6 +89,7 @@ const bundled = await build({
           version: buffer.version, selection: { ...buffer.selection },
         })),
         active: () => editorStore.getActive(projectId)?.fileId,
+        open: fileId => editorStore.openFile(fileId, { projectId, preview: false }),
         draft: () => editorStore.getSnapshot().projects.get(projectId)?.searchDraft,
       };
       function render() {
@@ -195,6 +196,32 @@ try {
   await expectTab('beta.ts');
   phase('IME composition navigation leaves focus and active tab unchanged; ordinary arrow resumes navigation');
   assert.deepEqual(await documents(), beforeSearch);
+  const cycleTab = hidden => page.evaluate(hidden => {
+    const workbench = document.querySelector('.editor-workbench');
+    workbench.hidden = hidden;
+    const event = new KeyboardEvent('keydown', { key: 'Tab', ctrlKey: true, cancelable: true });
+    window.dispatchEvent(event);
+    workbench.hidden = false;
+    return { prevented: event.defaultPrevented, fileId: window.focusHarness.active() };
+  }, hidden);
+  assert.deepEqual(await cycleTab(true), { prevented: false, fileId: 'beta.ts' });
+  assert.deepEqual(await cycleTab(false), { prevented: true, fileId: 'gamma.ts' });
+  phase('Ctrl+Tab only cycles documents in a visible workbench');
+
+  const names = ['ui/src/index.ts', 'api/src/index.ts', 'docs/examples/index.ts', 'index.ts'];
+  for (const name of names) await page.evaluate(name => window.focusHarness.open(name), name);
+  const namedTab = name => page.getByRole('tab', { name, exact: true });
+  for (const [i, dir] of ['ui/src', 'api/src', 'examples', '.'].entries()) {
+    const tab = namedTab(names[i]);
+    assert.equal(await tab.locator('.tab-directory').textContent(), dir);
+    assert.equal(await tab.getAttribute('title'), names[i]);
+  }
+  for (const name of names.slice(1)) {
+    await page.getByRole('button', { name: '关闭 ' + name, exact: true }).click();
+    await namedTab(name).waitFor({ state: 'detached' });
+  }
+  assert.equal(await namedTab(names[0]).locator('.tab-directory').count(), 0);
+  phase('duplicate filenames receive shortest directory hints and full accessible paths until unique again');
   assert.deepEqual(errors, []);
   evidence.passed = true;
 } catch (error) {

@@ -1,3 +1,4 @@
+mod diff_cache;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -478,17 +479,20 @@ impl Repo {
         self.prune_cache()?;
         Ok(id)
     }
-    fn cache_read(&self, kind: &str, id: &str) -> Result<Value> {
+    fn open_cached(&self, name: &str, id: &str) -> Result<fs::File> {
         if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::new("INVALID_ARGUMENT", "无效分页标识"));
         }
-        let p = self.cache.join(format!("{kind}-{id}.json"));
-        let metadata =
-            fs::metadata(&p).map_err(|_| Error::new("STALE_CURSOR", "内容已过期，请重新读取"))?;
-        if metadata.modified()?.elapsed().unwrap_or_default().as_secs() > 600 {
+        let file = fs::File::open(self.cache.join(name))
+            .map_err(|_| Error::new("STALE_CURSOR", "内容已过期，请重新读取"))?;
+        if file.metadata()?.modified()?.elapsed().unwrap_or_default().as_secs() > 600 {
             return Err(Error::new("STALE_CURSOR", "内容已过期，请重新读取"));
         }
-        serde_json::from_slice(&fs::read(p)?).map_err(|e| Error::new("IO_ERROR", e.to_string()))
+        Ok(file)
+    }
+    fn cache_read(&self, kind: &str, id: &str) -> Result<Value> {
+        let file = self.open_cached(&format!("{kind}-{id}.json"), id)?;
+        serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| Error::new("IO_ERROR", e.to_string()))
     }
     fn prune_cache(&self) -> Result<()> {
         let mut entries = fs::read_dir(&self.cache)?
@@ -499,6 +503,12 @@ impl Repo {
                     .map(|m| (e.path(), m.modified().ok(), m.len()))
             })
             .collect::<Vec<_>>();
+        // A killed sidecar can leave a temporary file. Do not evict another
+        // live writer's temporary file while pruning completed records.
+        entries.retain(|(path, modified, _)| {
+            !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".tmp")) ||
+                modified.and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 600)
+        });
         entries.sort_by_key(|e| e.1);
         let mut bytes = entries.iter().map(|e| e.2).sum::<u64>();
         let count = entries.len();
@@ -522,7 +532,13 @@ pub fn dispatch(request: Request) -> Result<Value> {
     };
     let p = &request.params;
     match request.method.as_str() {
-        "git_status" => repo.status(),
+        "git_status" => {
+            let mut status = repo.status()?;
+            if flag(p, "includeBranches") {
+                status["branches"] = branch_list(&repo, &status["repoToken"])?;
+            }
+            Ok(status)
+        },
         "git_diff" => diff(&repo, p),
         "git_diff_page" => diff_page(&repo, p),
         "git_history" => history(&repo, p),
@@ -565,27 +581,6 @@ pub fn dispatch(request: Request) -> Result<Value> {
     }
 }
 
-fn utf8_page(value: &str, start: usize, size: usize) -> Result<(String, Option<String>)> {
-    if start > value.len() || !value.is_char_boundary(start) {
-        return Err(Error::new("INVALID_ARGUMENT", "无效分页偏移"));
-    }
-    let mut end = (start + size).min(value.len());
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    // Prefer complete lines; exceptionally long lines remain bounded fragments.
-    if end < value.len() {
-        if let Some(newline) = value[start..end].rfind('\n') {
-            if newline > size / 2 {
-                end = start + newline + 1;
-            }
-        }
-    }
-    Ok((
-        value[start..end].into(),
-        (end < value.len()).then(|| end.to_string()),
-    ))
-}
 fn diff(repo: &Repo, p: &Value) -> Result<Value> {
     let snapshot = repo.expected(p)?;
     let path = text(p, "path")?;
@@ -784,7 +779,7 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
         output.bytes.truncate(MAX_OUTPUT);
         output.truncated = true;
     }
-    let patch = String::from_utf8_lossy(&output.bytes).into_owned();
+    let patch = String::from_utf8_lossy(&output.bytes);
     let binary = patch.lines().any(|line| {
         line.starts_with("Binary files ") || line == "GIT binary patch"
     });
@@ -801,9 +796,8 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
             removed += usize::from(line.starts_with('-'));
         }
     }
-    let record = json!({"repoId":snapshot["repoId"],"repoToken":snapshot["repoToken"],"base":base,"path":path,"byteLength":patch.len().to_string(),"patch":patch,"binary":binary,"truncated":output.truncated,"oldOid":old_oid,"newOid":new_oid,"fullContext":full_context,"added":added,"removed":removed});
-    let id = repo.cache_write("diff", &record)?;
-    let (page, next) = utf8_page(record["patch"].as_str().unwrap(), 0, PAGE_BYTES)?;
+    let record = json!({"repoId":snapshot["repoId"],"repoToken":snapshot["repoToken"],"base":base,"path":path,"byteLength":patch.len().to_string(),"binary":binary,"truncated":output.truncated,"oldOid":old_oid,"newOid":new_oid,"fullContext":full_context,"added":added,"removed":removed});
+    let (id, page, next) = diff_cache::store(repo, &record, &patch)?;
     let mut result = record;
     result["patch"] = json!(page);
     result["diffId"] = json!(id);
@@ -814,60 +808,18 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
     Ok(result)
 }
 fn diff_page(repo: &Repo, p: &Value) -> Result<Value> {
-    let id = text(p, "diffId")?;
-    let cached = repo.cache_read("diff", &id)?;
-    if cached["repoId"] != digest(repo.root.as_os_str().as_encoded_bytes()) {
-        return Err(Error::new("PERMISSION_DENIED", "差异不属于当前项目"));
-    }
-    let start = text(p, "cursor")?
-        .parse::<usize>()
-        .map_err(|_| Error::new("INVALID_ARGUMENT", "无效分页偏移"))?;
-    let (page, next) = utf8_page(cached["patch"].as_str().unwrap_or(""), start, PAGE_BYTES)?;
-    let patch = cached["patch"].as_str().unwrap_or("");
-    let (old_line, new_line) = patch_position(&patch[..start]);
-    Ok(
-        json!({"diffId":id,"patch":page,"nextCursor":next,"repoToken":cached["repoToken"],"oldLine":old_line,"newLine":new_line,"startsMidLine":start>0&&patch.as_bytes()[start-1]!=b'\n'}),
-    )
-}
-fn patch_position(prefix: &str) -> (usize, usize) {
-    let (mut old, mut new) = (0, 0);
-    let mut in_hunk = false;
-    for line in prefix.split_inclusive('\n') {
-        if !line.ends_with('\n') {
-            break;
-        }
-        if line.starts_with("@@ ") {
-            in_hunk = true;
-            let parts = line.split_whitespace().collect::<Vec<_>>();
-            old = parts
-                .get(1)
-                .and_then(|s| s.trim_start_matches('-').split(',').next())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            new = parts
-                .get(2)
-                .and_then(|s| s.trim_start_matches('+').split(',').next())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-        } else if line.starts_with("diff --git ") {
-            in_hunk = false;
-        } else if in_hunk {
-            if line.starts_with('-') || line.starts_with(' ') {
-                old += 1;
-            }
-            if line.starts_with('+') || line.starts_with(' ') {
-                new += 1;
-            }
-        }
-    }
-    (old, new)
+    diff_cache::load(repo, &text(p, "diffId")?, &text(p, "cursor")?)
 }
 fn history(repo: &Repo, p: &Value) -> Result<Value> {
-    let s = repo.status()?;
-    if s["head"]["state"] == "unborn" {
-        return Ok(json!({"items":[],"nextCursor":null,"shallow":false}));
-    }
-    let head = s["head"]["oid"].as_str().unwrap();
+    repo.check_root()?;
+    let head = match repo.string(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+        Ok(oid) => oid,
+        Err(error) if error.details.as_ref().is_some_and(|d| d["exitCode"] == 1 && d["outputEmpty"] == true) => {
+            return Ok(json!({"items":[],"nextCursor":null,"shallow":false}));
+        }
+        Err(error) => return Err(error),
+    };
+    let shallow = repo.string(&["rev-parse", "--is-shallow-repository"])? == "true";
     let mut offset = 0;
     if let Some(c) = p["cursor"].as_str() {
         let parts = c.split(':').collect::<Vec<_>>();
@@ -881,7 +833,7 @@ fn history(repo: &Repo, p: &Value) -> Result<Value> {
     let limit = p["limit"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
     let raw = repo.string(&[
         "log",
-        head,
+        &head,
         &format!("--skip={offset}"),
         &format!("--max-count={}", limit + 1),
         "--format=%H%x00%P%x00%s%x00%an%x00%aI%x00",
@@ -896,11 +848,14 @@ fn history(repo: &Repo, p: &Value) -> Result<Value> {
     let more = items.len() > limit;
     items.truncate(limit);
     Ok(
-        json!({"items":items,"nextCursor":more.then(||format!("{head}:{}",offset+limit)),"shallow":s["shallow"]}),
+        json!({"items":items,"nextCursor":more.then(||format!("{head}:{}",offset+limit)),"shallow":shallow}),
     )
 }
 fn branches(repo: &Repo) -> Result<Value> {
-    let s = repo.status()?;
+    let status = repo.status()?;
+    branch_list(repo, &status["repoToken"])
+}
+fn branch_list(repo: &Repo, token: &Value) -> Result<Value> {
     let raw = repo.string(&[
         "for-each-ref",
         "--format=%(refname:short)%00%(objectname)%00%(HEAD)%00%(upstream:short)%00%(refname)%00%(symref)",
@@ -913,7 +868,7 @@ fn branches(repo: &Repo) -> Result<Value> {
         .lines()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    Ok(json!({"items":items,"repoToken":s["repoToken"],"remotes":remotes}))
+    Ok(json!({"items":items,"repoToken":token,"remotes":remotes}))
 }
 fn compare(repo: &Repo, p: &Value) -> Result<Value> {
     repo.check_root()?;

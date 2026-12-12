@@ -2,8 +2,10 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { call, onEvent, nativeAvailable } from '../../bridge';
 import { applyAppearance, normalizeColor, type AppearanceSnapshot, type AppearanceTarget, type GeometryKey, type LayoutDefinition, type ThemeDefinition } from '../../../../../packages/appearance/src';
 import { platform } from '../../platform';
-import { builtinLayouts, builtinThemes } from '../../../../../packages/plugins/src/builtins';
+import { builtinLayouts, builtinPackages, builtinThemes } from '../../../../../packages/plugins/src/builtins';
 import type { ExtensionState } from '../../../../../packages/plugins/src/types';
+import { pluginRuntime, refreshPlugins, subscribePluginChanges } from '../plugins/service';
+import { appearancePackageChanges } from './appearancePackageChanges';
 import { backgroundObjectUrl } from './background';
 
 interface AppearanceContextValue {
@@ -17,8 +19,10 @@ interface AppearanceContextValue {
   composing: React.MutableRefObject<boolean>;
 }
 const AppearanceContext = createContext<AppearanceContextValue | null>(null);
+const builtinAppearanceChange = appearancePackageChanges(builtinPackages);
 export const appearanceTarget = (): AppearanceTarget => ({ kind: 'global' });
 export const windowGeometry = () => ({ width: window.innerWidth, height: window.innerHeight, scale: window.devicePixelRatio });
+const readAppearance = () => call<AppearanceSnapshot>('appearance_get', { target: appearanceTarget(), windowGeometry: windowGeometry() });
 export function AppearanceProvider({ onError, children }: { onError?: (error: unknown) => void; children: ReactNode }) {
   const { settings } = useSettings();
   const [snapshot, setSnapshot] = useState<AppearanceSnapshot | null>(null);
@@ -33,17 +37,14 @@ export function AppearanceProvider({ onError, children }: { onError?: (error: un
   const refresh = useCallback(async () => {
     if (!nativeAvailable()) return;
     const current = ++generation.current;
-    const [next, registry] = await Promise.all([
-      call<AppearanceSnapshot>('appearance_get', { target: appearanceTarget(), windowGeometry: windowGeometry() }),
-      call<{ items: ExtensionState[] }>('extension_list', {}),
-    ]);
+    const next = await readAppearance();
     if (current !== generation.current) return;
-    setSnapshot(next); setExtensions(registry.items);
+    setSnapshot(next);
   }, []);
   const setGeometry = useCallback((key: GeometryKey, value: number) => {
     const pending = geometryQueue.current.then(async () => {
       try {
-        const current = await call<AppearanceSnapshot>('appearance_get', { target: appearanceTarget(), windowGeometry: windowGeometry() });
+        const current = await readAppearance();
         await call('appearance_patch', { target: appearanceTarget(), expectedRevision: current.revision, changes: [{ field: { kind: 'geometry', layoutId: current.effective.layoutId, key }, operation: 'set', value }] });
       } catch (error) {
         // Restore the authoritative geometry without replacing the write error.
@@ -56,14 +57,29 @@ export function AppearanceProvider({ onError, children }: { onError?: (error: un
     return pending;
   }, [refresh]);
   useEffect(() => {
-    void refresh().catch(error => errorRef.current?.(error));
+    let catalogueRequest = 0;
+    let affectsAppearance = builtinAppearanceChange;
+    const refreshPackages = async (read: () => Promise<void>) => {
+      const catalogue = ++catalogueRequest, appearance = ++generation.current;
+      const [next] = await Promise.all([readAppearance(), read()]);
+      if (catalogue !== catalogueRequest) return;
+      const items = pluginRuntime.getSnapshot();
+      affectsAppearance = appearancePackageChanges(items.flatMap(item => item.manifest ?? []));
+      setExtensions([...items]);
+      if (appearance === generation.current) setSnapshot(next);
+    };
+    const reportError = (error: unknown) => errorRef.current?.(error);
+    const unsubscribe = nativeAvailable() ? subscribePluginChanges((event, refreshScope) => {
+      if (affectsAppearance(event)) void refreshPackages(refreshScope).catch(reportError);
+    }) : undefined;
+    if (nativeAvailable()) void refreshPackages(refreshPlugins).catch(reportError);
     let timer: ReturnType<typeof setTimeout>;
     const resized = () => { clearTimeout(timer); timer = setTimeout(() => void refresh().catch(error => errorRef.current?.(error)), 100); };
     window.addEventListener('resize', resized);
     const changed = () => void refresh().catch(error => errorRef.current?.(error));
     window.addEventListener('horizon:appearance-changed', changed);
-    const listeners = nativeAvailable() ? [onEvent('appearance.changed', changed), onEvent('horizon.extension.v1', changed)] : [];
-    return () => { ++generation.current; clearTimeout(timer); window.removeEventListener('resize', resized); window.removeEventListener('horizon:appearance-changed', changed); for (const listener of listeners) void listener.then(stop => stop()); };
+    const listener = nativeAvailable() ? onEvent('appearance.changed', changed) : undefined;
+    return () => { ++generation.current; ++catalogueRequest; unsubscribe?.(); clearTimeout(timer); window.removeEventListener('resize', resized); window.removeEventListener('horizon:appearance-changed', changed); if (listener) void listener.then(stop => stop()); };
   }, [refresh]);
   useEffect(() => {
     const query = matchMedia('(prefers-color-scheme: dark)');

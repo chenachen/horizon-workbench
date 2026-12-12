@@ -13,7 +13,7 @@ export function projectAfterRemoval(projects: Project[], removedId: string): Pro
     .find(project => project.state !== 'unavailable');
 }
 export interface ProjectSession {
-  schemaVersion: 1; revision: number; tabs: Array<{ fileId: string; pinned: boolean; selection: { anchor: number; head: number }; scrollTop: number }>;
+  schemaVersion: 1; revision: number; tabs: Array<{ fileId: string; displayPath?: string; pinned: boolean; selection: { anchor: number; head: number }; scrollTop: number }>;
   activeFileId: string | null; expandedEntryIds: string[]; searchDraft: string; commitDraft: string;
   layout: { panels: Record<string, { visible: boolean; activeViewId: string | null }>; focusMode: boolean; focusRestore: Record<string, boolean> | null };
 }

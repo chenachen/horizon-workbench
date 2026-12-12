@@ -2,7 +2,7 @@
 
 本目录维护真实应用证据。功能矩阵覆盖 104 条首版需求、39 项首版任务；视觉索引保留 8 × 73 项设计。当前状态看 [功能矩阵](MACOS_ACCEPTANCE.md)、[视觉矩阵](VISUAL_MATRIX.md) 与 [交互对照报告](visual-report.html)。工具自检不等于应用通过。
 
-实测结果与未测场景见 [性能报告](PERFORMANCE.md)。
+实测结果与未测场景见 [性能报告](PERFORMANCE.md)。Git、编辑器和插件宿主的专项测量见 [2026-12-11 插件性能分析](PLUGIN_PERFORMANCE_20261211.md)及[修复与复测](PLUGIN_PERFORMANCE_FIXES_20261211.md)。
 
 2026-11-02 本次交付：356 条功能证据，需求 103 完整 / 1 部分，任务 38 完整 / 1 部分；528 个适用视觉状态通过，8 个参考条件不适用。部分项分别为 Windows 125%／150% 缩放与文件占用未测。macOS 安装包与最终数据整理见[安装说明](../MACOS_CANDIDATE.md)，Windows 原生测试、欢迎页实拍和安装器见[试用说明](../WINDOWS_TRIAL.md)。
 

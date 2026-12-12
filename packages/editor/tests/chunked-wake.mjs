@@ -9,10 +9,10 @@ import { build } from 'esbuild';
 // Production Workbench/LargeFile and EditorStore; only native RPC and outer providers are fixtures.
 const repository = fileURLToPath(new URL('../../../', import.meta.url));
 const output = process.argv[2], evidence = { kind: 'Same-file chunked wake mount regression', phases: [] };
-const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', target: 'es2022', jsx: 'automatic', write: false, outfile: '/tmp/chunked-wake.js', plugins: [{ name: 'chunked-wake-fixture', setup(builder) {
+const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', target: 'es2022', jsx: 'automatic', loader: { '.wasm': 'file' }, write: false, outfile: '/tmp/chunked-wake.js', plugins: [{ name: 'chunked-wake-fixture', setup(builder) {
   builder.onResolve({ filter: /^\.\.\/\.\.\/bridge$/ }, args => args.importer.includes('/features/editor/') ? { path: 'bridge', namespace: 'fixture' } : undefined);
   builder.onResolve({ filter: /^\.\.\/settings\/AppearanceProvider$|^\.\.\/plugins\/service$/ }, args => args.importer.endsWith('/EditorWorkbench.tsx') ? { path: args.path.includes('Appearance') ? 'settings' : 'plugins', namespace: 'fixture' } : undefined);
-  builder.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path === 'bridge' ? `export const call = (...args) => window.chunkHarness.request(...args); export const subscribe = async () => ({ close: async () => {} });` : args.path === 'settings' ? `export const useSettings = () => ({ settings: { effective: {} } });` : `export const usePluginEnabled = () => true;` }));
+  builder.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path === 'bridge' ? `export const call = (...args) => window.chunkHarness.request(...args); export const nativeAvailable = () => true; export const getProjectEpoch = () => window.chunkHarness.epoch; export const subscribe = async () => ({ close: async () => {} });` : args.path === 'settings' ? `export const useSettings = () => ({ settings: { effective: {} } });` : `export const usePluginEnabled = () => true;` }));
 } }], stdin: { resolveDir: repository, contents: `
   import React from 'react';
   import { createRoot } from 'react-dom/client';
@@ -38,7 +38,11 @@ const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', 
   editorStore.setProject('a', 1); await editorStore.openFile('large'); h.render();
 ` } });
 const assets = new Map(bundled.outputFiles.map(file => [path.basename(file.path), file.contents]));
-const server = createServer((request, response) => { response.setHeader('Content-Type', request.url.endsWith('.js') ? 'text/javascript' : request.url.endsWith('.css') ? 'text/css' : 'text/html'); response.end(assets.get(request.url.slice(1)) ?? '<!doctype html><html><head><link rel="stylesheet" href="/chunked-wake.css"></head><body><div id="root" style="width:900px;height:600px"></div><div id="editor-status-slot"></div><script type="module" src="/chunked-wake.js"></script></body></html>'); });
+const server = createServer((request, response) => {
+  const pathname = new URL(request.url, 'http://localhost').pathname;
+  response.setHeader('Content-Type', { '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' }[path.extname(pathname)] ?? 'text/html');
+  response.end(assets.get(pathname.slice(1)) ?? '<!doctype html><html><head><link rel="stylesheet" href="/chunked-wake.css"></head><body><div id="root" style="width:900px;height:600px"></div><div id="editor-status-slot"></div><script type="module" src="/chunked-wake.js"></script></body></html>');
+});
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const browser = await chromium.launch({ headless: true }), page = await browser.newPage(), errors = [];
 page.on('pageerror', error => errors.push(error.message));

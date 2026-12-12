@@ -51,3 +51,11 @@
 
 .modal.agent-context-modal,.modal.agent-connection-modal,.modal.agent-permission-modal{border-radius:calc(var(--h-radius,18px) + 8px)}
 .agent-context-modal>.modal-header h2,.agent-connection-modal>.modal-header h2,.agent-permission-modal>.modal-header h2{font-size:22px;font-weight:500}
+
+.agent-review-partial { color: var(--h-accent); white-space: nowrap; }
+.agent-review-limit { display: flex; align-items: center; gap: 12px; background: var(--h-low); color: var(--h-ink); font-size: 11px; }
+.agent-review-limit button { flex: none; color: var(--h-on-tonal); background: var(--h-tonal); border-radius: 8px; padding: 6px 10px; }
+.agent-review-modal .modal-body { overflow-wrap: anywhere; }
+.agent-review-modal ul { max-height: 40vh; overflow: auto; padding-left: 20px; line-height: 1.8; }
+.agent-review-modal pre { max-height: 52vh; overflow: auto; padding: 12px; background: var(--h-low); border-radius: 8px; font: 12px/1.65 SFMono-Regular, Consolas, monospace; }
+.agent-review-modal button[aria-pressed=true] { color: var(--h-on-tonal); background: var(--h-tonal); }

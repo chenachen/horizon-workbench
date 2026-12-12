@@ -81,10 +81,36 @@ export class EditorStore {
       if (reattached && this.projectIsLive(projectId, ticket)) this.persistSession(projectId);
       return;
     }
-    this.restoringSessions.set(projectId, ticket); this.emit(); const activeAtStart = project.activeFileId;
-    try { for (const tab of session.tabs) { const buffer = await this.openFile(tab.fileId, { projectId, preview: !tab.pinned, activate: false }); if (!this.projectIsLive(projectId, ticket)) return; if (buffer) { buffer.selection = clampSelection(tab.selection, editorTextLength(buffer.getText())); buffer.scrollTop = tab.scrollTop; } }
+    this.restoringSessions.set(projectId, ticket);
+    // The activation response carries paths and positions. Reuse the evicted-tab
+    // path to defer reading every other document until it is selected.
+    const activeAtStart = project.activeFileId, navigation = this.navigation.get(projectId);
+    const tabOrder = new Set<string>();
+    for (const tab of session.tabs) {
+      const { fileId } = tab;
+      tabOrder.add(fileId);
+      const key = bufferKey(projectId, fileId);
+      if (!this.buffers.has(key)) this.buffers.set(key, {
+        key, projectId, fileId, path: tab.displayPath ?? fileId, mode: 'unavailable', evicted: true,
+        preview: !tab.pinned, selection: tab.selection, scrollTop: tab.scrollTop,
+        simplified: false, dirty: false, saving: false, conflict: false, loading: false,
+        version: 0, savedVersion: 0, contentVersion: 0, checkpointVersion: -1, lastUsed: 0, getText: () => '',
+      });
+    }
+    for (const id of project.tabs) tabOrder.add(id);
+    project.tabs = [...tabOrder];
+    const target = activeAtStart ?? (session.activeFileId && tabOrder.has(session.activeFileId) ? session.activeFileId : project.tabs[0]);
+    this.emit();
+    try {
+      const tab = target && this.getBuffer(projectId, target);
+      if (tab && tab.evicted) {
+        beginEditorOpen(projectId, tab.fileId, 'cold');
+        await this.openFile(tab.fileId, { projectId, preview: tab.preview, activate: false });
+      }
       if (!this.projectIsLive(projectId, ticket)) return;
-      if (project.activeFileId === activeAtStart && session.activeFileId && this.getBuffer(projectId, session.activeFileId)) this.activate(session.activeFileId, projectId);
+      if (target && project.activeFileId === activeAtStart && this.navigation.get(projectId) === navigation && this.getBuffer(projectId, target)) {
+        project.activeFileId = target;
+      }
       project.restored = true; if (this.pendingSessions.get(projectId) === session) this.pendingSessions.delete(projectId);
     } finally {
       if (this.restoringSessions.get(projectId) === ticket) { this.restoringSessions.delete(projectId); this.emit(); }
@@ -115,15 +141,19 @@ export class EditorStore {
         if (!this.projectIsLive(projectId, ticket)) return;
         const result = await this.transport.call<OpenDocument>('document_open', { fileId, mode: 'auto' }, projectId);
         if (!this.projectIsLive(projectId, ticket)) return;
-        if (activation()?.preview) {
-          const previous = project.tabs.map(f => this.getBuffer(projectId, f)).find(b => b?.preview && !b.dirty && !b.saving);
+        if (activation()?.preview && (!buffer || (buffer.preview && this.buffers.get(key) === buffer))) {
+          const previous = project.tabs.map(f => this.getBuffer(projectId, f)).find(b => b?.fileId !== fileId && b?.preview && !b.dirty && !b.saving);
           if (previous) await this.close(previous.fileId, 'saved', projectId);
           if (!this.projectIsLive(projectId, ticket)) return;
         }
+        // The tab may be closed while reading. Release the cold handle, unless
+        // another live buffer now owns it, and honor any subsequent reopen.
+        const closedWhileReading = buffer && this.buffers.get(key) !== buffer;
+        if (closedWhileReading && this.buffers.has(key)) return;
         const previous = buffer;
         const requested = pending?.intent ?? intent;
         const preview = previous ? previous.preview && (requested?.preview ?? true) : requested?.preview ?? !!options.preview;
-        if (preview && !previous && requested && !activation() && project.activeFileId) {
+        if (closedWhileReading || (preview && !previous && requested && !activation() && project.activeFileId)) {
           if (result.mode === 'editor') await this.transport.call('document_close', { documentId: result.meta.documentId, expectedEditorRevision: result.meta.editorRevision, decision: 'saved' }, projectId);
           if (!this.projectIsLive(projectId, ticket)) return;
           const latest = pending?.intent;
@@ -153,13 +183,14 @@ export class EditorStore {
         this.emit(null); this.persistSession(projectId); this.evictClean();
         return buffer;
       } catch (error) {
-        if (!this.projectIsLive(projectId, ticket) || this.snapshot.activeProjectId !== projectId) return undefined;
+        if (!this.projectIsLive(projectId, ticket) || this.snapshot.activeProjectId !== projectId || (buffer && !this.buffers.has(key))) return undefined;
         const file = typeof error === 'object' && error && 'details' in error ? (error as { details?: { file?: FileRef } }).details?.file : undefined;
         if (!buffer && file?.projectId === projectId && file.fileId === fileId && typeof file.displayPath === 'string') {
           buffer = { key, projectId, fileId, path: file.displayPath, mode: 'unavailable', simplified: false, dirty: false, saving: false, conflict: false, preview: false, loading: false, version: 0, savedVersion: 0, contentVersion: 0, selection: { anchor: 0, head: 0 }, scrollTop: 0, getText: () => '', checkpointVersion: -1, lastUsed: Date.now() };
           this.buffers.set(key, buffer); if (!project.tabs.includes(fileId)) project.tabs.push(fileId);
         }
         if (buffer) {
+          if (file?.projectId === projectId && file.fileId === fileId && file.displayPath) buffer.path = file.displayPath;
           buffer.loading = false; buffer.accessError = fileAccessError(error);
           if (activation()) project.activeFileId = fileId;
           this.emit(null); this.persistSession(projectId); return buffer;
@@ -174,7 +205,7 @@ export class EditorStore {
   };
   prepareFileRelocation = async (fileId: string, projectId: string): Promise<FileRelocationPlan | null> => {
     const buffer = this.getBuffer(projectId, fileId);
-    if (!buffer || buffer.saving || buffer.composing || buffer.proposalPending) throw new Error('文档正在处理，请稍后重新定位。');
+    if (!buffer || buffer.closing || buffer.saving || buffer.composing || buffer.proposalPending) throw new Error('文档正在处理，请稍后重新定位。');
     buffer.proposalPending = true; this.emit();
     try {
       await this.marks.get(buffer.key);
@@ -258,7 +289,7 @@ export class EditorStore {
       this.documentChangeListeners.forEach(listener => listener(event));
     }
     this.editListeners.forEach(listener => listener(b.key));
-    if (wasDirty !== b.dirty) { this.emit(); void this.markDirty(b, b.dirty); }
+    if (wasDirty !== b.dirty) { this.emit(); if (!b.closing) void this.markDirty(b, b.dirty); }
     if (!b.dirty) { for (const timers of [this.draftTimers, this.maxDraftTimers]) { const timer = timers.get(b.key); if (timer) clearTimeout(timer); timers.delete(b.key); } b.checkpointError = undefined; return; }
     const old = this.draftTimers.get(b.key); if (old) clearTimeout(old);
     this.draftTimers.set(b.key, setTimeout(() => { this.draftTimers.delete(b.key); void this.checkpoint(b).catch(this.reportError); }, 2000));
@@ -295,7 +326,7 @@ export class EditorStore {
     return b ? this.saveBuffer(b) : Promise.resolve(false);
   };
   private saveBuffer(b: EditorBuffer, diskRevision?: DiskRevision): Promise<boolean> {
-    if (!b.meta || b.mode !== 'editor' || b.meta.readOnly || b.meta.eol === 'mixed' || b.composing || b.proposalPending) return Promise.resolve(false);
+    if (!b.meta || b.mode !== 'editor' || b.meta.readOnly || b.meta.eol === 'mixed' || b.closing || b.composing || b.proposalPending) return Promise.resolve(false);
     if (this.saves.has(b.key)) return this.saves.get(b.key)!;
     if (!b.dirty && !diskRevision) return Promise.resolve(true);
     const projectId = b.projectId, version = b.version, text = b.getText(), savedIdentity = b.contentIdentity, expectedDiskRevision = diskRevision ?? b.meta.baseDiskRevision;
@@ -326,21 +357,69 @@ export class EditorStore {
     const ticket = this.captureRestoreTicket(projectId, p.epoch)!;
     const ownsBuffer = () => this.projectIsLive(projectId, ticket) && this.getBuffer(projectId, fileId) === b;
     if (!ownsBuffer()) return false;
-    if (b.saving || b.composing) return false;
+    if (b.closing || b.saving || b.composing || b.proposalPending) return false;
+    const version = b.version;
     if (decision === 'saved' && b.dirty && !await this.save(fileId, projectId)) return false;
-    if (!ownsBuffer()) return false;
-    try { if (b.meta) { await this.marks.get(b.key); if (!ownsBuffer()) return false; await this.checkpoints.get(b.key); if (!ownsBuffer()) return false; if (b.dirty && decision === 'discard') { await this.transport.call('document_mark_dirty', { documentId: b.meta.documentId, editorRevision: b.version, dirty: true }, projectId); if (!ownsBuffer()) return false; } await this.transport.call('document_close', { documentId: b.meta.documentId, expectedEditorRevision: b.version, decision }, projectId); } }
-    catch (error) { if (ownsBuffer()) { b.error = errorMessage(error); this.emit(); } return false; }
+    if (!ownsBuffer() || b.version !== version) return false;
+    if (b.meta) {
+      const canClose = () => ownsBuffer() && b.version === version && !b.closing && !b.composing && !b.saving && !b.proposalPending;
+      const documentId = b.meta.documentId;
+      try {
+        await this.marks.get(b.key);
+        if (!canClose()) return false;
+        await this.checkpoints.get(b.key);
+        if (!canClose()) return false;
+        if (b.dirty && decision === 'discard') {
+          await this.transport.call('document_mark_dirty', { documentId, editorRevision: version, dirty: true }, projectId);
+          if (!canClose()) return false;
+        }
+      } catch (error) { if (ownsBuffer()) { b.error = errorMessage(error); this.emit(); } return false; }
+      b.closing = true;
+      this.emit();
+      try {
+        await this.transport.call('document_close', { documentId, expectedEditorRevision: version, decision }, projectId);
+        if (!ownsBuffer()) return false;
+        if (b.version !== version) {
+          // A final editor transaction can land before the read-only view commits.
+          // The host has already retired the old handle. Keep the local document
+          // and its disk baseline, and checkpoint it under a fresh handle.
+          const reopened = await this.transport.call<OpenDocument>('document_open', { fileId, mode: 'auto' }, projectId);
+          if (!ownsBuffer()) return false;
+          if (reopened.mode !== 'editor') throw new Error('文件已无法编辑。关闭期间的输入仍保留在编辑器中，请先复制内容。');
+          b.conflict ||= b.meta.baseDiskRevision.token !== reopened.meta.baseDiskRevision.token;
+          b.meta.documentId = reopened.meta.documentId;
+          b.meta.readOnly = reopened.meta.readOnly;
+          b.version = Math.max(b.version, reopened.meta.editorRevision + 1);
+          b.checkpointId = undefined; b.checkpointVersion = -1;
+          b.dirty = true; b.preview = false;
+          await this.markDirty(b, true);
+          if (!ownsBuffer()) return false;
+          await this.checkpoint(b);
+          return false;
+        }
+      } catch (error) {
+        if (ownsBuffer()) {
+          b.error = errorMessage(error);
+          if (b.version !== version && b.meta.documentId === documentId) void this.markDirty(b, b.dirty);
+        }
+        return false;
+      } finally {
+        b.closing = false;
+        if (ownsBuffer() && (b.error || b.version !== version)) this.emit();
+      }
+    }
     if (!ownsBuffer()) return false;
     const i = p.tabs.indexOf(fileId); p.tabs = p.tabs.filter(f => f !== fileId); if (p.activeFileId === fileId) p.activeFileId = p.tabs[i] ?? p.tabs[i - 1] ?? null;
     const timer = this.draftTimers.get(b.key); if (timer) clearTimeout(timer); this.draftTimers.delete(b.key);
     const maxTimer = this.maxDraftTimers.get(b.key); if (maxTimer) clearTimeout(maxTimer); this.maxDraftTimers.delete(b.key);
+    const pendingRead = this.opens.get(b.key);
+    if (pendingRead) pendingRead.intent = undefined;
     this.buffers.delete(b.key); this.snapshot = { ...this.snapshot, pendingClose: null };
     if (this.closeQueue[0]?.projectId === projectId && this.closeQueue[0]?.fileId === fileId) this.closeQueue.shift();
     this.emit(); this.persistSession(projectId); if (this.closeQueue.length && !this.processingCloseQueue) void this.advanceCloseQueue(); return true;
   };
   reload = async (fileId: string, discardLocal: boolean, projectId = this.snapshot.activeProjectId ?? '') => {
-    const b = this.getBuffer(projectId, fileId); if (!b?.meta || (b.dirty && !discardLocal)) return;
+    const b = this.getBuffer(projectId, fileId); if (!b?.meta || b.closing || (b.dirty && !discardLocal)) return;
     const version = b.version;
     try {
       if (b.dirty) await this.transport.call('document_mark_dirty', { documentId: b.meta.documentId, editorRevision: b.version, dirty: true }, projectId);
@@ -353,7 +432,7 @@ export class EditorStore {
     } catch (error) { b.error = errorMessage(error); b.accessError = fileAccessError(error); b.conflict = b.dirty; this.emit(); }
   };
   externalChanged = async (projectId: string, entityId?: string) => { for (const b of this.buffers.values()) {
-    if (b.projectId !== projectId || (entityId && entityId !== projectId && b.fileId !== entityId && b.meta?.documentId !== entityId) || b.saving || b.proposalPending || !b.meta || b.evicted) continue;
+    if (b.projectId !== projectId || (entityId && entityId !== projectId && b.fileId !== entityId && b.meta?.documentId !== entityId) || b.closing || b.saving || b.proposalPending || !b.meta || b.evicted) continue;
     try { const stat = await this.transport.call<{ revision: NonNullable<EditorBuffer['revision']> }>('file_stat', { fileId: b.fileId }, projectId); if (stat.revision.token === b.meta.baseDiskRevision.token) continue; if (b.dirty) { b.conflict = true; this.emit(); } else await this.reload(b.fileId, false, projectId); }
     catch (error) { b.error = `磁盘文件不可用：${errorMessage(error)}。已保留打开内容，可另存副本。`; b.accessError = fileAccessError(error); b.conflict = true; this.emit(); }
   } };
@@ -411,7 +490,7 @@ export class EditorStore {
   flushSessions = async (projectId?: string) => { const ids = (projectId ? [projectId] : [...this.projects.keys()]).filter(id => !this.detachedProjects.has(id)); await Promise.all(ids.map(id => { const timer = this.sessionTimers.get(id); if (timer) clearTimeout(timer); this.sessionTimers.delete(id); return this.writeSession(id); })); };
   private evictClean() {
     const active = this.getActive();
-    const clean = [...this.buffers.values()].filter(b => !b.dirty && !b.saving && !b.evicted && b.mode === 'editor').sort((a, b) => a.lastUsed - b.lastUsed);
+    const clean = [...this.buffers.values()].filter(b => !b.dirty && !b.saving && !b.closing && !b.evicted && b.mode === 'editor').sort((a, b) => a.lastUsed - b.lastUsed);
     let count = clean.length, bytes = clean.reduce((total, b) => total + Number(b.meta?.baseDiskRevision.byteLength ?? 0), 0);
     for (const b of clean) { if (count <= this.cleanLimit && bytes <= this.cleanBytesLimit) break; if (b === active) continue; b.getText = () => ''; b.contentIdentity = undefined; b.savedContentIdentity = undefined; b.evicted = true; bytes -= Number(b.meta?.baseDiskRevision.byteLength ?? 0); count--; }
   }

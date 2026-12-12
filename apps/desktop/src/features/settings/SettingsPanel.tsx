@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
 import { call, start, errorMessage, getBridgeDiagnostics, HorizonError, nativeAvailable } from '../../bridge';
 import { appearanceTarget, useAppearance, useSettings, windowGeometry, type SettingsSnapshot } from './AppearanceProvider';
 import { contrastRatio, fieldKey, geometryLabels, normalizeColor, sourceLabel, tokenLabels, type AppearanceChange, type AppearanceField, type AppearancePreset, type AppearanceSnapshot, type BackgroundAppearance, type BackgroundAsset, type ColorMode, type GeometryKey, type LayoutDefinition, type ThemeDefinition, type ThemeToken } from '../../../../../packages/appearance/src';
 import type { ExtensionState } from '../../../../../packages/plugins/src/types';
+import type { RecoveryList } from '../../../../../packages/editor/src/types';
 import type { Bootstrap, Project } from '../../workspace';
 import { Palette, PanelsTopLeft, Ruler, Image, Bookmark, BookmarkPlus, Code, Folders, Sparkles, GitBranch, Keyboard, Shield, ImagePlus, Check, Info, AlertCircle, Pencil, Puzzle, Download, Trash2, X } from 'lucide-react';
 import './settings.css';
@@ -12,7 +13,7 @@ import { defaultShortcuts, shortcutLabels, shortcutDisplay, shortcutFromEvent, i
 import { platformLabel } from '../../platform';
 import { previewAppearanceChanges, settleAppearanceChanges } from './pendingAppearance';
 import { useFormDirty, type FormDirtyListener } from '../../components/UnsavedChanges';
-import type { ProjectActivitySnapshot } from '../../useProjectActivity';
+import type { ProjectActivitySource } from '../../useProjectActivity';
 
 const sections = [
   ['appearance', '主题与配色', '外观', '调整整个应用的外观，切换项目保持一致。'],
@@ -49,15 +50,16 @@ function Row({ label, description, source, children, onReset }: { label: string;
 function Note({ children, error = false }: { children: ReactNode; error?: boolean }) { const Icon = error ? AlertCircle : Info; return <div className={`setting-note setting-note-with-icon${error ? ' setting-note-error' : ''}`}><Icon size={16} aria-hidden="true" /><div>{children}</div></div>; }
 const resourceKindLabels: Record<string, string> = { terminal: '终端', launchProcess: '启动方案进程', agent: 'Pi 任务', agentCommand: 'Pi 工具进程', git: 'Git 操作', search: '项目搜索', extensionRuntime: '扩展运行时', picker: '文件选择窗口' };
 const resourceStateLabels: Record<string, string> = { running: '运行中', starting: '启动中', stopping: '停止中', waiting: '等待中', failed: '异常' };
-export function ProjectResourceOverview({ projects, activity }: { projects: Project[]; activity?: ProjectActivitySnapshot }) {
+export function ProjectResourceOverview({ projects, source }: { projects: Project[]; source: ProjectActivitySource }) {
+  const activity = useSyncExternalStore(source.subscribe, source.getSnapshot);
   return <section className="settings-group" aria-label="项目自有资源" aria-live="off">
     <h3 className="settings-group-label">项目自有资源</h3>
-    <p className="settings-secondary">{activity?.updatedAt ? <>最近读取 <time dateTime={activity.updatedAt}>{new Date(activity.updatedAt).toLocaleTimeString()}</time></> : '尚未读取资源，活动数量未知。'}</p>
-    {activity?.error ? <Note error>资源读取失败：{activity.error}{activity.updatedAt ? '。以下保留上次读取结果。' : ''}</Note> : null}
-    {activity?.updatedAt ? projects.length ? projects.map(project => {
+    <p className="settings-secondary">{!projects.length ? '尚无项目' : activity.updatedAt ? <>最近读取 <time dateTime={activity.updatedAt}>{new Date(activity.updatedAt).toLocaleTimeString()}</time></> : '尚未读取资源，活动数量未知。'}</p>
+    {activity.error ? <Note error>资源读取失败：{activity.error}{activity.updatedAt ? '。以下保留上次读取结果。' : ''}</Note> : null}
+    {activity.updatedAt ? projects.map(project => {
       const resources = activity.resources.filter(resource => resource.projectId === project.id);
       return <section key={project.id} aria-label={`${project.displayName} 自有资源`}><h4 title={project.rootDisplayPath}>{project.displayName}</h4>{resources.length ? resources.map(resource => <Row key={resource.resourceId} label={resource.title || resource.label || resourceKindLabels[resource.kind] || resource.kind} description={`${resource.ownerExtensionId} · ${resourceKindLabels[resource.kind] ?? resource.kind}${resource.pid && resource.pid > 0 ? ` · PID ${resource.pid}` : ''}`}><span className="settings-pill">{resourceStateLabels[resource.state] ?? resource.state}</span></Row>) : <p className="settings-secondary">当前无活动自有资源</p>}</section>;
-    }) : <p className="settings-secondary">尚无项目</p> : null}
+    }) : null}
   </section>;
 }
 function Toggle({ label, value, onChange }: { label: string; value: boolean; onChange(value: boolean): void }) {
@@ -124,7 +126,7 @@ function DataExportDialog({ preview, busy, error, onClose, onConfirm }: { previe
   </dialog>;
 }
 
-export function SettingsPanel({ formStatus, projectId, projectName, projects = [], resourceActivity, onSelectProject, onError, agentSettings, projectSettings, initialSection = 'appearance', onSectionChange, onManagePlugins, onManageRecovery, onDirtyChange, onClose }: { formStatus?: string; projectId?: string; projectName?: string; projects?: Project[]; resourceActivity?: ProjectActivitySnapshot; onSelectProject?: (id: string) => Promise<boolean | 'cancelled'>; onError?: (error: unknown) => void; agentSettings?: ReactNode; projectSettings?: ReactNode; initialSection?: SettingsSection; onSectionChange?: (section: SettingsSection) => void; onManagePlugins?: () => void; onManageRecovery?: () => void; onDirtyChange?: FormDirtyListener; onClose?: () => void }) {
+export function SettingsPanel({ formStatus, projectId, projectName, projects = [], resourceActivity, onSelectProject, onError, agentSettings, projectSettings, initialSection = 'appearance', onSectionChange, onManagePlugins, onManageRecovery, onDirtyChange, onClose }: { formStatus?: string; projectId?: string; projectName?: string; projects?: Project[]; resourceActivity: ProjectActivitySource; onSelectProject?: (id: string) => Promise<boolean | 'cancelled'>; onError?: (error: unknown) => void; agentSettings?: ReactNode; projectSettings?: ReactNode; initialSection?: SettingsSection; onSectionChange?: (section: SettingsSection) => void; onManagePlugins?: () => void; onManageRecovery?: () => void; onDirtyChange?: FormDirtyListener; onClose?: () => void }) {
   const appearance = useAppearance();
   const [section, setSection] = useState<Section>(() => initialSettingsSection(initialSection));
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -160,7 +162,8 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
   const [gitIdentity, setGitIdentity] = useState<{ name: { value: string | null; source: string }; email: { value: string | null; source: string } } | null>(null);
   const [clearCategory, setClearCategory] = useState('');
   const [clearPlan, setClearPlan] = useState<{ planId: string; digest: string; items: { id: string; category: string; bytes: string }[]; blockedIds: string[]; externalUntouched: string[] } | null>(null);
-  const [drafts, setDrafts] = useState<{ checkpointId: string; documentId: string; projectId: string; updatedAt: string; byteCount: string }[]>([]);
+  const [draftList, setDraftList] = useState<RecoveryList>();
+  const drafts = draftList?.items ?? [];
   const [selectedDrafts, setSelectedDrafts] = useState<string[]>([]);
   const [credentials, setCredentials] = useState<{ credentialRef: string; connectionId: string; persistence: string; configured: boolean }[]>([]);
   const [selectedCredentials, setSelectedCredentials] = useState<string[]>([]);
@@ -212,10 +215,11 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
   useEffect(() => {
     if (section !== 'data' || !nativeAvailable()) return;
     let active = true;
+    setDraftList(undefined); setSelectedDrafts([]);
     void Promise.all([
-      call<{ items: typeof drafts }>('recovery_list', projectId ? { projectId } : {}),
+      call<RecoveryList>('recovery_list', projectId ? { projectId } : {}),
       call<{ items: typeof credentials }>('credential_list'),
-    ]).then(([recovery, keys]) => { if (active) { setDrafts(recovery.items); setCredentials(keys.items); } }).catch(reportError);
+    ]).then(([recovery, keys]) => { if (active) { setDraftList(recovery); setCredentials(keys.items); } }).catch(reportError);
     return () => { active = false; };
   }, [section, projectId, reportError]);
   const assetId = snapshot?.effective.background.assetId;
@@ -349,7 +353,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
     if (!clearPlan) return;
     const task = await start<{ clearedIds: string[]; failed: { id: string; error: { message: string } }[]; externalUntouched: string[] }>('data_clear_apply', { planId: clearPlan.planId, digest: clearPlan.digest });
     const result = await task.result; setClearCategory(''); setClearPlan(null); setSelectedDrafts([]);
-    setDrafts((await call<{ items: typeof drafts }>('recovery_list', projectId ? { projectId } : {})).items);
+    setDraftList(await call<RecoveryList>('recovery_list', projectId ? { projectId } : {}));
     if (result.failed.length) throw new Error(`已清理 ${result.clearedIds.length} 项；${result.failed.map(item => item.error.message).join('；')}`);
     setMessage(`已清理 ${result.clearedIds.length} 项。${result.externalUntouched.join('、')}保留。`);
   });
@@ -509,7 +513,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
           <Row label="终端任务" description="切换项目不会中断已运行的命令。"><span className="settings-pill">运行任务保持活动</span></Row>
           <Row label="能力预设" source={settingSource('resources.profile')} description="组合编辑、Git、AI 与终端能力。"><span className="settings-secondary">{({ minimal: '极简', review: '代码审查', development: '开发', custom: '自定义' } as Record<string, string>)[String(setting('resources.profile', 'review'))]}</span>{onManagePlugins ? <button className="tonal" onClick={onManagePlugins}><Puzzle size={15} />管理预设</button> : null}</Row>
           {summaryWorkspace ? <section className="settings-group" aria-label="当前工作区项目"><h3 className="settings-group-label">当前工作区 · {summaryWorkspace.name}</h3>{summaryProjects.length ? summaryProjects.map(project => <Row key={project.id} label={project.displayName}><span className={`settings-pill settings-project-state state-${project.state}`}>{projectStateLabels[project.state]}</span></Row>) : <p className="settings-secondary">尚无项目</p>}</section> : null}
-          <ProjectResourceOverview projects={projectSummary?.projects ?? projects} activity={resourceActivity} />
+          <ProjectResourceOverview projects={projectSummary?.projects ?? projects} source={resourceActivity} />
         </> : null}
         {section === 'editor' ? <>
           <Row label="代码字体" source={settingSource('editor.fontFamily')} onReset={() => void writeSettings({}, ['editor.fontFamily'])}><select aria-label="代码字体" value={String(setting('editor.fontFamily', 'system'))} onChange={event => void writeSettings({ 'editor.fontFamily': event.target.value })}><option value="system">系统等宽字体</option><option value="Menlo">Menlo</option><option value="JetBrains Mono">JetBrains Mono</option></select></Row>
@@ -549,7 +553,8 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
           <Row label="缓存" description="仅清理可重建索引与预览，未解决草稿保留。"><button className="settings-data-action settings-data-outline" disabled={!!busy} onClick={() => void prepareClear('cache')}><Trash2 size={16} aria-hidden="true" />清理缓存</button></Row>
           <Row label="聊天记录" description="仅清理 Horizon 保存的聊天。外部 Agent 的自有数据保留。"><button disabled={!!busy} onClick={() => void prepareClear('agentHistory')}>清理聊天</button></Row>
           <Row label="恢复草稿" description="预览、导出未保存内容，或单独选中待清理草稿。">{onManageRecovery ? <button className="tonal" onClick={onManageRecovery}>查看恢复草稿</button> : null}<button disabled={!selectedDrafts.length || !!busy} onClick={() => void prepareClear('recoveryDrafts')}>清理所选草稿</button></Row>
-          <div className="settings-data-items">{drafts.length ? drafts.map(draft => <label className="settings-checkbox" key={draft.checkpointId}><input type="checkbox" checked={selectedDrafts.includes(draft.checkpointId)} onChange={event => setSelectedDrafts(values => event.target.checked ? [...values, draft.checkpointId] : values.filter(id => id !== draft.checkpointId))} /><span>{new Date(draft.updatedAt).toLocaleString()} · {(Number(draft.byteCount) / 1024).toFixed(1)} KiB<small>{draft.documentId}</small></span></label>) : <small>没有恢复草稿</small>}</div>
+          {!!draftList?.skippedCount && <Note error>恢复目录中有 {draftList.skippedCount} 份草稿无法读取，已保留原文件。</Note>}
+          <div className="settings-data-items">{drafts.length ? drafts.map(draft => <label className="settings-checkbox" key={draft.checkpointId}><input type="checkbox" checked={selectedDrafts.includes(draft.checkpointId)} onChange={event => setSelectedDrafts(values => event.target.checked ? [...values, draft.checkpointId] : values.filter(id => id !== draft.checkpointId))} /><span>{new Date(draft.updatedAt).toLocaleString()} · {(Number(draft.byteCount) / 1024).toFixed(1)} KiB<small>{draft.documentId}</small></span></label>) : draftList && !draftList.skippedCount && <small>没有恢复草稿</small>}</div>
           <Row label="连接凭据" description="单独选中待清理凭据；清理后需要重新配置。"><button disabled={!selectedCredentials.length || !!busy} onClick={() => void prepareClear('credentials')}>清理所选凭据</button></Row>
           <div className="settings-data-items">{credentials.length ? credentials.map(credential => <label className="settings-checkbox" key={credential.credentialRef}><input type="checkbox" disabled={!!busy} checked={selectedCredentials.includes(credential.credentialRef)} onChange={event => setSelectedCredentials(values => event.target.checked ? [...values, credential.credentialRef] : values.filter(id => id !== credential.credentialRef))} /><span>{credential.connectionId}<small>{credential.persistence === 'system' ? '系统安全存储' : '本次会话'} · {credential.configured ? '已配置' : '未配置'}</small></span></label>) : <small>没有保存的连接凭据</small>}</div>
           {clearCategory ? <div className="settings-error" role="alert"><strong>确认清理{({ cache: '缓存', agentHistory: '聊天记录', recoveryDrafts: '恢复草稿', credentials: '连接凭据' } as Record<string, string>)[clearCategory]}</strong><p>{clearCategory === 'cache' ? '将移除可重建缓存，项目文件和恢复草稿保留。' : '此操作会删除所选本地数据，无法撤销。项目源文件保留。'}</p><p>{clearCategory === 'credentials' ? selectedCredentials.length : clearPlan?.items.length ?? 0} 项待清理{clearPlan?.blockedIds.length ? `；${clearPlan.blockedIds.length} 项正在使用，保留` : ''}。</p><div className="settings-button-row"><button disabled={!!busy} onClick={() => void applyClear()}>确认清理</button><button onClick={() => { setClearCategory(''); setClearPlan(null); }}>取消</button></div></div> : null}

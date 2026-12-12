@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, Check, ChevronDown, CloudUpload, Download, GitBranch, History, Plus, RefreshCw, X } from 'lucide-react';
 import { call, errorMessage, start, subscribe, type TaskHandle } from '../../bridge';
 import { usePluginEnabled } from '../plugins/service';
-import { editorStore } from '../editor/store';
+import { DirtyStageDialog, dirtyFiles } from './DirtyStageDialog';
+import { beginWrite, patchWrite, publishWrite, releaseWrite, stopWrite, useGitWrite, writeError, writes, type GitWrite } from './write';
 import { ConflictViewer } from './ConflictViewer';
 import { DiffViewer } from './DiffViewer';
 import { GitModal } from './Modal';
@@ -11,27 +12,16 @@ import type { DiffSelection, DiscardPlan, GitBranches, GitCommit, GitFile, GitSn
 import { resolveRemoteTarget } from './remoteTarget';
 import './git.css';
 
-export type GitPanelProps = { projectId: string; sharedSnapshot?: GitSnapshot; onOpenFile?: (file: GitFile) => void; onError?: (error: unknown) => void; onOpenDiff?: (review: { projectId: string; selection: DiffSelection; snapshot: GitSnapshot; onToggleStage?: () => void; onRefreshSnapshot?: (snapshot: GitSnapshot) => void }) => void; onSnapshot?: (value: { projectId: string; snapshot: GitSnapshot }) => void; conflictTargetId?: string; conflictVisible?: boolean; onConflictVisibilityChange?: (projectId: string, visible: boolean) => void };
+export type GitPanelProps = { projectId: string; sidebarVisible?: boolean; reviewVisible?: boolean; sharedSnapshot?: GitSnapshot; onOpenFile?: (file: GitFile) => void; onError?: (error: unknown) => void; onOpenDiff?: (review: { projectId: string; selection: DiffSelection; snapshot: GitSnapshot; onRefreshSnapshot?: (snapshot: GitSnapshot) => void }) => void; onSnapshot?: (value: { projectId: string; snapshot: GitSnapshot }) => void; conflictTargetId?: string; conflictVisible?: boolean; onConflictVisibilityChange?: (projectId: string, visible: boolean) => void };
 type Page = { items: GitCommit[]; nextCursor: string | null; shallow: boolean };
 type Compare = { commit?: GitCommit; source: string | null; target: string; items: { file: GitFile; status: string; originalPath?: string }[]; truncated: boolean };
 const staged = (f: GitStatusFile) => f.index !== '.' && f.index !== ' ' && f.index !== '?' && f.kind !== 'unmerged';
 const unstaged = (f: GitStatusFile) => f.worktree !== '.' && f.worktree !== ' ' && f.kind !== 'unmerged';
-const dirtyFiles = (projectId: string) => [...editorStore.getSnapshot().buffers.values()].filter(b => b.projectId === projectId && b.dirty);
 const DRAFT = 'horizon.git.commitDraft.';
 const draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
 function persistDraft(projectId: string, commitDraft: string) {
   clearTimeout(draftTimers.get(projectId));
   draftTimers.set(projectId, setTimeout(() => { draftTimers.delete(projectId); void call('session_update', { commitDraft }, projectId).catch(() => {}); }, 600));
-}
-type WriteError = { message: string; code: string };
-type GitWrite = { token: symbol; pending: boolean; operation: string; message?: string; base?: GitSnapshot; task: TaskHandle<unknown> | null; progress: string; cancelRequested: boolean; error?: WriteError; failedOperation?: string; notice?: string; stale?: boolean; draftCleared?: boolean };
-const writes = new Map<string, GitWrite>(), writeListeners = new Set<() => void>();
-const writeError = (error: unknown): WriteError => ({ message: errorMessage(error), code: typeof error === 'object' && error && 'code' in error ? String(error.code) : '' });
-function publishWrite(projectId: string, value: GitWrite | null) { if (value) writes.set(projectId, value); else writes.delete(projectId); writeListeners.forEach(listener => listener()); }
-function patchWrite(projectId: string, token: symbol, changes: Partial<GitWrite>) { const current = writes.get(projectId); if (current?.token === token) publishWrite(projectId, { ...current, ...changes }); }
-function releaseWrite(projectId: string, token: symbol) { const current = writes.get(projectId); if (current?.token === token && !current.pending) publishWrite(projectId, null); }
-function useGitWrite(projectId: string) {
-  return useSyncExternalStore(useCallback(listener => { writeListeners.add(listener); return () => { writeListeners.delete(listener); }; }, []), useCallback(() => writes.get(projectId) ?? null, [projectId]));
 }
 function clearCommittedDraft(projectId: string, message: string | undefined) {
   if (message === undefined || sessionStorage.getItem(DRAFT + projectId) !== message) return false;
@@ -45,11 +35,6 @@ function settleWrite(projectId: string, token: symbol, outcome: Pick<GitWrite, '
   // A hidden terminal record needs no file list, result snapshot or live handle.
   publishWrite(projectId, { token, pending: false, operation: current.operation, message: current.message, task: null, progress: '', cancelRequested: false, draftCleared, ...outcome });
 }
-function stopWrite(projectId: string) {
-  const current = writes.get(projectId); if (!current?.pending || !current.task || current.cancelRequested) return;
-  patchWrite(projectId, current.token, { cancelRequested: true });
-  void current.task.cancel().catch(error => { if (writes.get(projectId)?.pending) patchWrite(projectId, current.token, { cancelRequested: false, error: writeError(error) }); });
-}
 const recoveryText: Record<string, string> = { GIT_AUTH_REQUIRED: '请检查系统 Git 凭据助手、SSH 密钥与远端权限，再重试。', GIT_NON_FAST_FORWARD: '远端与本地历史分歧。请获取远端并比较分支，再在外部 Git 处理；不会强制推送。', GIT_LOCKED: '其他 Git 操作可能正在运行。结束该操作后刷新；不会自动删除锁。', OUTCOME_UNKNOWN: '请先刷新并核对 HEAD、暂存区和远端，再决定是否重试。', GIT_NOT_FOUND: '请在设置中配置可用的 Git 路径。', NOT_FOUND: '可单独添加真正的仓库根目录；不会自动初始化仓库。', STALE_VERSION: '仓库已变化。刷新后重新核对范围，再执行操作。' };
 const errorSummary: Record<string, string> = { GIT_AUTH_REQUIRED: '远端身份验证未通过。', GIT_NON_FAST_FORWARD: '远端包含本地尚未合并的提交。', GIT_LOCKED: 'Git 仓库被其他操作锁定。', GIT_COMMAND_FAILED: 'Git 命令未完成，请展开查看原因。', OUTCOME_UNKNOWN: '任务已停止，操作结果需要核对。', GIT_NOT_FOUND: '未找到可用的 Git。' };
 function ErrorContent({ error }: { error: { message: string; code: string } }) {
@@ -61,7 +46,7 @@ function RefreshIcon({ spinning }: { spinning: boolean }) {
   return <span className={`git-refresh-icon${spinning ? ' is-spinning' : ''}`} aria-hidden="true"><RefreshCw size={14} /></span>;
 }
 
-export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, onSnapshot, conflictTargetId, conflictVisible, onConflictVisibilityChange }: GitPanelProps) {
+export function GitPanel({ projectId, sidebarVisible = true, reviewVisible = false, sharedSnapshot, onOpenFile, onOpenDiff, onSnapshot, conflictTargetId, conflictVisible, onConflictVisibilityChange }: GitPanelProps) {
   const enabled = usePluginEnabled('horizon.git', projectId);
   const [snapshot, setSnapshot] = useState<GitSnapshot | null>(null), [stale, setStaleState] = useState(false), [loading, setLoading] = useState(false);
   const staleRef = useRef(false);
@@ -70,6 +55,10 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
   const [autoRefresh, setAutoRefresh] = useState(true), [autoFetch, setAutoFetch] = useState(false);
   const [filePages, setFilePages] = useState({ index: 0, disk: 0 });
   const [tab, setTab] = useState<'changes' | 'history' | 'branches'>('changes'), [draft, setDraft] = useState(() => sessionStorage.getItem(DRAFT + projectId) ?? '');
+  const visible = sidebarVisible || reviewVisible;
+  const includeBranches = useRef(false);
+  includeBranches.current = sidebarVisible && tab === 'branches';
+  const refreshedBranches = useRef<{ snapshot: GitSnapshot; list: GitBranches } | null>(null);
   const [readTask, setReadTask] = useState<TaskHandle<GitSnapshot> | null>(null);
   const write = useGitWrite(projectId), task = write?.pending ? write.task : null, busy = !!write?.pending, progress = write?.progress ?? '', cancelRequested = write?.cancelRequested ?? false;
   const [selection, setSelection] = useState<DiffSelection | null>(null), [conflictFile, setConflictFile] = useState<GitFile | null>(null), [plan, setPlan] = useState<DiscardPlan | null>(null), [dirtyStage, setDirtyStage] = useState<GitStatusFile[] | null>(null);
@@ -95,10 +84,10 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
   useEffect(() => {
     if (conflictVisible === false) setConflictFile(null);
   }, [projectId, conflictVisible]);
-  const stagingAction = useRef<(fileId: string, base: DiffSelection['base']) => Promise<boolean>>(() => Promise.resolve(false));
   const snapshotRef = useRef<GitSnapshot | null>(null);
   const snapshotListener = useRef(onSnapshot); snapshotListener.current = onSnapshot;
   const refreshing = useRef(false);
+  const resetIdlePoll = useRef<((reading?: boolean) => void) | null>(null);
   const generation = useRef(0), statusRequest = useRef(0), branchRequest = useRef(0), busyRef = useRef(false), currentProject = useRef(projectId);
   const mounted = useRef(false), enabledRef = useRef(enabled);
   const historyRequest = useRef(0), compareRequest = useRef(0);
@@ -124,8 +113,31 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
     }
   }, [projectId, setStale]);
   const refresh = useCallback(async (quiet = false) => {
-  if (!enabled || writes.get(projectId)?.pending) return; const version = generation.current, request = ++statusRequest.current; refreshing.current = true; if (!quiet) setLoading(true);
-    try { let value: GitSnapshot; if (quiet) value = await call<GitSnapshot>('git_status', { refresh: true }, projectId); else { const handle = await start<GitSnapshot>('git_status', { refresh: true }, undefined, projectId); if (version === generation.current) setReadTask(handle); value = await handle.result; } if (version !== generation.current || request !== statusRequest.current) return; snapshotRef.current = value; setSnapshot(value); setStale(false); if (!quiet) setError(null); snapshotListener.current?.({ projectId, snapshot: value }); }
+    if (!enabled || writes.get(projectId)?.pending) return;
+    const version = generation.current, request = ++statusRequest.current;
+    const params = includeBranches.current ? { refresh: true, includeBranches: true } : { refresh: true };
+    refreshing.current = true;
+    if (!quiet) {
+      resetIdlePoll.current?.(true);
+      setLoading(true);
+    }
+    try {
+      let response: GitSnapshot & { branches?: GitBranches };
+      if (quiet) response = await call('git_status', params, projectId);
+      else {
+        const handle = await start<typeof response>('git_status', params, undefined, projectId);
+        if (version === generation.current) setReadTask(handle);
+        response = await handle.result;
+      }
+      if (version !== generation.current || request !== statusRequest.current) return;
+      const { branches: list, ...value } = response;
+      refreshedBranches.current = list ? { snapshot: value, list } : null;
+      snapshotRef.current = value;
+      setSnapshot(value);
+      setStale(false);
+      if (!quiet) setError(null);
+      snapshotListener.current?.({ projectId, snapshot: value });
+    }
     catch (e) { if (version === generation.current && request === statusRequest.current) { setStale(true); if (!quiet) fail(e); } }
     finally { if (version === generation.current && request === statusRequest.current) { refreshing.current = false; setReadTask(null); setLoading(false); } }
   }, [projectId, enabled, fail, setStale]);
@@ -156,6 +168,7 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
     setConflictFile(null);
     setPlan(null);
     setDirtyStage(null);
+    setCommitAction('commit');
     setDraft(sessionStorage.getItem(DRAFT + projectId) ?? '');
     setError(null);
     setNotice('');
@@ -163,7 +176,7 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
     setRemote('');
     setRemoteBranch('');
     if (base) snapshotListener.current?.({ projectId, snapshot: base });
-    if (enabled && !pending) void refresh();
+    refreshedBranches.current = null;
     return () => { mounted.current = false; generation.current++; statusRequest.current++; };
   }, [projectId, enabled]);
   useEffect(() => {
@@ -187,7 +200,86 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
     read(); void subscribe(['horizon.settings.v1'], read, projectId).then(s => { if (alive) close = s.close; else void s.close(); }).catch(() => {});
     return () => { alive = false; void close?.(); };
   }, [projectId, enabled]);
-  useEffect(() => { if (!enabled || !autoRefresh) return; const interval = window.setInterval(() => { if (document.visibilityState === 'visible' && !busyRef.current && !refreshing.current) void refresh(true); }, 6000); const focus = () => { if (!busyRef.current && !refreshing.current) void refresh(true); }; window.addEventListener('focus', focus); return () => { clearInterval(interval); window.removeEventListener('focus', focus); }; }, [enabled, autoRefresh, refresh]);
+  useEffect(() => {
+    if (!enabled || !visible) return;
+    const onReveal = () => {
+      if (document.visibilityState === 'visible' && !writes.has(projectId) && !refreshing.current) void refresh(!!snapshotRef.current);
+    };
+    onReveal();
+    document.addEventListener('visibilitychange', onReveal);
+    return () => document.removeEventListener('visibilitychange', onReveal);
+  }, [enabled, visible, projectId, refresh]);
+  useEffect(() => {
+    if (!enabled || !visible || !autoRefresh) return;
+    // Native file events exclude .git, and some projects have no watcher yet.
+    // Keep a bounded fallback for external index, HEAD and branch changes.
+    const initialDelay = 6_000, maxDelay = 60_000, settle = 400;
+    let delay = initialDelay, alive = true;
+    let timer: number | undefined, firstChange: number | undefined;
+    let lastReveal = -Infinity, lastFileRead = -Infinity;
+    const schedule = (ms: number) => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (alive && document.visibilityState === 'visible') timer = window.setTimeout(poll, ms);
+    };
+    const poll = async () => {
+      timer = undefined;
+      if (!alive || document.visibilityState !== 'visible') return;
+      if (busyRef.current || refreshing.current) {
+        schedule(firstChange === undefined ? initialDelay : settle);
+        return;
+      }
+      const fallback = firstChange === undefined;
+      if (!fallback) lastFileRead = performance.now();
+      firstChange = undefined;
+      const before = snapshotRef.current?.repoToken;
+      await refresh(true);
+      // A notification during the scan already scheduled a follow-up.
+      if (!alive || timer !== undefined) return;
+      delay = fallback && before && before === snapshotRef.current?.repoToken && !staleRef.current
+        ? Math.min(delay * 2, maxDelay) : initialDelay;
+      schedule(delay);
+    };
+    const reset = (reading = false) => {
+      // A fresh read covers notifications already waiting on the debounce timer.
+      if (reading) firstChange = undefined;
+      delay = initialDelay;
+      if (firstChange === undefined) schedule(delay);
+    };
+    const filesChanged = () => {
+      if (!alive || document.visibilityState !== 'visible') return;
+      const now = performance.now();
+      firstChange ??= now;
+      // Bound reads during build bursts, but flush at least once in six seconds.
+      const deadline = firstChange + initialDelay;
+      if (now >= deadline) return;
+      schedule(Math.max(lastFileRead + 1_500 - now, Math.min(settle, deadline - now)));
+    };
+    const onVisibility = () => {
+      lastReveal = performance.now();
+      reset(true);
+    };
+    const onFocus = () => {
+      if (document.visibilityState !== 'visible' || performance.now() - lastReveal < settle) return;
+      if (busyRef.current || refreshing.current) return;
+      reset(true);
+      void refresh(true);
+    };
+    resetIdlePoll.current = reset;
+    reset();
+    const files = subscribe(['horizon.files.v1'], filesChanged, projectId).catch(() => undefined);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      resetIdlePoll.current = null;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      void files.then(subscription => subscription?.close()).catch(() => {});
+    };
+  }, [enabled, visible, autoRefresh, projectId, refresh]);
+  useEffect(() => { resetIdlePoll.current?.(); }, [loading, busy, snapshot?.repoToken, tab]);
   const writeDraft = (value: string) => { setDraft(value); sessionStorage.setItem(DRAFT + projectId, value); persistDraft(projectId, value); };
   const openDiff = (selection: DiffSelection) => {
     compareRequest.current++;
@@ -195,7 +287,7 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
     setConflictFile(null);
     if (tab === 'branches') setTab('changes');
     const current = snapshotRef.current;
-    if (onOpenDiff && current) onOpenDiff({ projectId, selection, snapshot: current, onToggleStage: selection.base === 'commitToParent' ? undefined : () => currentProject.current === projectId ? stagingAction.current(selection.file.fileId, selection.base) : Promise.resolve(false), onRefreshSnapshot: acceptSnapshot });
+    if (onOpenDiff && current) onOpenDiff({ projectId, selection, snapshot: current, onRefreshSnapshot: onSnapshot ? snapshot => onSnapshot({ projectId, snapshot }) : acceptSnapshot });
     else setSelection(selection);
   };
   const run = async (params: Record<string, unknown>, method = 'git_mutate', pushCommitted = false): Promise<boolean> => {
@@ -204,21 +296,11 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
     if (['switch', 'pull'].includes(String(params.operation)) || (params.operation === 'createBranch' && params.switchAfter)) {
       const dirty = dirtyFiles(projectId); if (dirty.length) { fail(new Error(`请先保存或关闭 ${dirty.length} 个未保存文件，再切换分支或拉取。`)); return false; }
     }
-    const version = generation.current, token = Symbol();
+    const version = generation.current;
     const currentView = () => version === generation.current && currentProject.current === projectId;
     busyRef.current = true; ++statusRequest.current; ++branchRequest.current; refreshing.current = false; setReadTask(null); setLoading(false); setBranchesLoading(false);
-    publishWrite(projectId, { token, pending: true, operation: String(params.operation ?? method), message: params.operation === 'commit' ? String(params.message) : undefined, base, task: null, progress: '等待 Git…', cancelRequested: false });
+    const { token, execute } = beginWrite(projectId, base, String(params.operation ?? method), params.operation === 'commit' ? String(params.message) : undefined);
     setError(null); setFailedOperation(''); setNotice('');
-    const execute = async <T,>(taskMethod: string, taskParams: Record<string, unknown>) => {
-      if (writes.get(projectId)?.cancelRequested) throw { code: 'CANCELLED', message: '操作已取消' };
-      patchWrite(projectId, token, { task: null });
-      const handle = await start<T>(taskMethod, taskParams, event => {
-        if (event.payload.type === 'progress') patchWrite(projectId, token, { progress: event.payload.phase ?? 'Git 正在处理…' });
-      }, projectId);
-      patchWrite(projectId, token, { task: handle });
-      if (writes.get(projectId)?.cancelRequested) void handle.cancel().catch(() => {});
-      return handle.result;
-    };
     try {
       let result = await execute<MutationResult>(method, { repoId: base.repoId, expectedRepoToken: base.repoToken, ...params });
       const failures = result.perFile?.filter(f => f.state === 'failed');
@@ -281,7 +363,6 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
     return run({ operation: 'stage', fileIds, allowDirtyDisk: diskOnly });
   };
   const stageFile = (file: GitStatusFile, diskOnly = false) => stageFiles([file], diskOnly);
-  stagingAction.current = async (fileId, base) => { const file = snapshotRef.current?.files.find(item => item.file.fileId === fileId); if (!file || busyRef.current || staleRef.current || !enabled) return false; if (base === 'headToIndex' && staged(file)) return run({ operation: 'unstage', fileIds: [fileId] }); if (base === 'indexToWorktree' && unstaged(file)) return stageFile(file); return false; };
   const discard = async (f: GitStatusFile) => {
     if (!snapshot) return;
     if (dirtyFiles(projectId).some(b => b.fileId === f.file.fileId)) { fail(new Error('此文件有未保存内容。请先保存或关闭该文件，再放弃磁盘更改。')); onOpenFile?.(f.file); return; }
@@ -314,23 +395,25 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
     const base = snapshotRef.current; if (!base || refreshing.current) return;
     const version = generation.current, request = ++branchRequest.current; setBranchesLoading(true);
     try {
-      const result = await call<GitBranches>('git_branches', { repoId: base.repoId }, projectId);
+      const combined = refreshedBranches.current;
+      refreshedBranches.current = null;
+      const result = combined?.snapshot === base ? combined.list : await call<GitBranches>('git_branches', { repoId: base.repoId }, projectId);
       if (version !== generation.current || request !== branchRequest.current || snapshotRef.current?.repoToken !== base.repoToken) return;
       if (result.repoToken !== base.repoToken) { setStale(true); fail({ code: 'STALE_VERSION', message: '仓库已变化，请刷新后重新核对分支与同步目标。' }); return; }
       setBranches(result);
       const target = resolveRemoteTarget(base, result.remotes);
       if (!branchEdits.current.remote) setRemote(target?.remote ?? '');
-      if (!branchEdits.current.target) setRemoteBranch(target?.branch ?? '');
+      if (!branchEdits.current.target) setRemoteBranch(target?.branch ?? (!base.upstream ? base.head.name : undefined) ?? '');
       if (!branchEdits.current.compareTarget) setCompareTarget(base.upstream?.name ?? '');
     } catch (e) { if (version === generation.current && request === branchRequest.current) fail(e); }
     finally { if (version === generation.current && request === branchRequest.current) setBranchesLoading(false); }
   };
   useEffect(() => {
-    if (!enabled || !snapshot || busy || tab !== 'history') return;
+    if (!enabled || !sidebarVisible || !snapshot || busy || tab !== 'history') return;
     const head = `${snapshot.repoId}:${snapshot.head.oid ?? ''}`;
     if (historyHead.current !== head && historyPending.current !== head) void loadHistory();
-  }, [tab, enabled, snapshot?.repoId, snapshot?.head.oid, history, busy]);
-  useEffect(() => { if (enabled && snapshot && !busy && tab === 'branches') void loadBranches(); }, [tab, enabled, snapshot, busy]);
+  }, [tab, enabled, sidebarVisible, snapshot?.repoId, snapshot?.head.oid, history, busy]);
+  useEffect(() => { if (enabled && sidebarVisible && snapshot && !busy && tab === 'branches') void loadBranches(); }, [tab, enabled, sidebarVisible, snapshot, busy]);
   const showCompare = async (target: string, source?: string, commit?: GitCommit) => {
     const base = snapshotRef.current;
     if (!base) return;
@@ -503,29 +586,15 @@ export function GitPanel({ projectId, sharedSnapshot, onOpenFile, onOpenDiff, on
       <section className="git-sync"><h3>远端同步</h3>{snapshot.upstream ? <p className="git-hint">{snapshot.upstream.name} · 领先 {snapshot.upstream.ahead ?? '?'} / 落后 {snapshot.upstream.behind ?? '?'}</p> : <p className="git-hint">尚未设置上游。请明确选择远端与目标分支。</p>}<label>远端<select value={remote} onChange={e => { branchEdits.current.remote = true; setRemote(e.target.value); }}><option value="">选择远端</option>{remote && branches && !branches.remotes.includes(remote) ? <option value={remote}>{remote} · 已移除</option> : null}{branches?.remotes.map(r => <option key={r}>{r}</option>)}</select></label><label>目标分支<input value={remoteBranch} onChange={e => { branchEdits.current.target = true; setRemoteBranch(e.target.value); }} /></label>{branches && !branches.remotes.length ? <p className="git-hint">尚未配置远端。可用外部 Git 添加 remote 后刷新。</p> : null}<div className="git-toolbar"><button disabled={busy || stale || !remoteAvailable} onClick={() => void run({ operation: 'fetch', remote })}>获取</button><button disabled={busy || stale || !remoteAvailable || !remoteBranch} onClick={() => void run({ operation: 'pull', remote, branch: remoteBranch, strategy: 'ffOnly' })}>仅快进拉取</button><button disabled={busy || stale || !remoteAvailable || !remoteBranch || snapshot.head.state !== 'branch'} onClick={() => void run({ operation: 'push', remote, sourceRef: snapshot.head.name, targetRef: remoteBranch, setUpstream: !snapshot.upstream })}>推送 {snapshot.head.name ?? 'HEAD'}</button></div><p className="git-hint">目标：{remote || '未选择远端'} / {remoteBranch || '未选择分支'}。推送不强制覆盖历史。</p></section>
       <details><summary>比较两个引用</summary><form onSubmit={e => { e.preventDefault(); void showCompare(compareTarget, compareSource); }}><label>起点<input value={compareSource} onChange={e => setCompareSource(e.target.value)} /></label><label>终点<input value={compareTarget} onChange={e => { branchEdits.current.compareTarget = true; setCompareTarget(e.target.value); }} /></label><button disabled={compareLoading || !compareSource || !compareTarget}>{compareLoading ? '读取差异…' : '比较差异'}</button></form></details>
     </>} </section></GitModal> : null}
-    {snapshot && selection ? <DiffViewer projectId={projectId} selection={selection} snapshot={snapshot} onToggleStage={selection.base === 'commitToParent' ? undefined : () => stagingAction.current(selection.file.fileId, selection.base)} onRefreshSnapshot={acceptSnapshot} onClose={() => setSelection(null)} onOpenFile={onOpenFile ? () => { onOpenFile(selection.file); setSelection(null); } : undefined} /> : null}
+    {snapshot && selection ? <DiffViewer projectId={projectId} selection={selection} snapshot={snapshot} onRefreshSnapshot={acceptSnapshot} onClose={() => setSelection(null)} onOpenFile={onOpenFile ? () => { onOpenFile(selection.file); setSelection(null); } : undefined} /> : null}
     {conflictTarget && conflictContent ? createPortal(conflictContent, conflictTarget) : conflictContent}
     {plan ? <GitModal title="放弃未暂存更改" onClose={() => setPlan(null)} busy={busy} onStop={task ? stop : undefined} stopping={cancelRequested}><p>已跟踪文件恢复到暂存区，已暂存内容保留。未跟踪文件移到废纸篓。</p>{error ? <div className="git-error" role="alert"><ErrorContent error={error} /></div> : null}{busy ? <p className="git-progress" role="status">{progress || '正在处理…'}</p> : null}<ul className="git-discard-files">{plan.files.map(f => <li key={f.fileId}><code>{f.file.displayPath}</code><span>{f.operation === 'trash' ? '未跟踪文件 · 移到废纸篓' : '未暂存更改 · 恢复到暂存区'}</span></li>)}</ul><footer className="git-toolbar"><button autoFocus data-initial-focus disabled={busy} onClick={() => setPlan(null)}>取消</button><button className="git-danger" disabled={busy} onClick={() => void run({ operation: 'discard', planId: plan.planId, planDigest: plan.digest, expectedRepoToken: plan.repoToken }).then(ok => { if (ok) setPlan(null); })}>放弃清单中的未暂存更改</button></footer></GitModal> : null}
-    {dirtyStage ? <GitModal title="文件有未保存内容" onClose={() => setDirtyStage(null)}>
-      <p>{dirtyStage.length === 1 ? dirtyStage[0].file.displayPath : `选中的 ${dirtyStage.length} 个文件中有未保存内容`}。请选择暂存来源。</p>
-      {error ? <div className="git-error" role="alert"><ErrorContent error={error} /></div> : null}
-      <footer className="git-toolbar">
-        <button autoFocus data-initial-focus onClick={() => setDirtyStage(null)}>取消</button>
-        <button onClick={() => { const files = dirtyStage; setDirtyStage(null); void stageFiles(files, true); }}>仅暂存磁盘内容</button>
-        <button className="git-primary" onClick={() => {
-          const files = dirtyStage;
-          const fileIds = files.map(file => file.file.fileId);
-          const version = generation.current;
-          const currentView = () => generation.current === version && currentProject.current === projectId;
-          void Promise.all(dirtyFiles(projectId).filter(buffer => fileIds.includes(buffer.fileId)).map(buffer => editorStore.save(buffer.fileId, projectId))).then(async saved => {
-            if (!currentView() || saved.some(value => !value) || dirtyFiles(projectId).some(buffer => fileIds.includes(buffer.fileId))) return;
-            setDirtyStage(null);
-            await refresh();
-            if (currentView()) await stageFiles(files);
-          }).catch(error => { if (currentView()) fail(error); });
-        }}>保存后暂存</button>
-      </footer>
-    </GitModal> : null}
+    {dirtyStage ? <DirtyStageDialog key={projectId} projectId={projectId} files={dirtyStage} onClose={() => setDirtyStage(null)} onStage={async diskOnly => {
+      const version = generation.current;
+      setDirtyStage(null);
+      if (!diskOnly) await refresh();
+      if (generation.current === version && currentProject.current === projectId) await stageFiles(dirtyStage, diskOnly);
+    }} /> : null}
     {compare ? <GitModal title={compare.source ? '引用比较' : `提交 ${compare.target.slice(0, 9)}`} onClose={() => setCompare(null)}><p className="git-hint">{compare.source?.slice(0, 12) ?? '父提交'} → {compare.target.slice(0, 12)}</p>{compare.items.map(item => <button className="git-history-file" key={item.file.fileId} onClick={() => { openDiff({ file: item.file, base: 'commitToParent', commitOid: compare.target, parentOid: compare.source ?? undefined, originalPath: item.originalPath, commitFiles: compare.items }); setCompare(null); }}>{item.status} {item.file.displayPath}</button>)}{!compare.items.length ? <p className="git-empty">没有文件差异。</p> : null}{compare.truncated ? <p className="git-warning">列表过大，仅显示部分结果。</p> : null}</GitModal> : null}
   </div>;
 }

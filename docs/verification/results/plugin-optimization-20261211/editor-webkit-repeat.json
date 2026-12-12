@@ -1,0 +1,114 @@
+{
+  "browser": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+  "node": "v24.5.0",
+  "platform": "darwin",
+  "osRelease": "25.3.0",
+  "arch": "arm64",
+  "component": "macOS WKWebView, nonpersistent storage, offscreen; message task between samples",
+  "checks": [
+    "Short file starts no worker",
+    "Cross-line comment state",
+    "Rapid edits supersede pending colors",
+    "Undo",
+    "Switching tabs and disposing grammar terminate work"
+  ],
+  "fixture": "One line of sum+=items[i].value; repeated. Synchronous one-character replacement at offset 0; 2 warmups then 9 samples. CodeMirror JS structure enabled in both cases. Completed colors awaited outside dispatch timing.",
+  "samples": [
+    {
+      "chars": 1000,
+      "textmate": false,
+      "ms": [
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "medianMs": 1
+    },
+    {
+      "chars": 1000,
+      "textmate": true,
+      "ms": [
+        4,
+        5,
+        4.999999999999545,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "medianMs": 4
+    },
+    {
+      "chars": 10000,
+      "textmate": true,
+      "ms": [
+        2,
+        2,
+        2,
+        2.0000000000004547,
+        1.0000000000004547,
+        1.0000000000004547,
+        1,
+        2.0000000000004547,
+        1.0000000000004547
+      ],
+      "medianMs": 2
+    },
+    {
+      "chars": 10000,
+      "textmate": false,
+      "ms": [
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0
+      ],
+      "medianMs": 0
+    },
+    {
+      "chars": 50000,
+      "textmate": false,
+      "ms": [
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1
+      ],
+      "medianMs": 0
+    },
+    {
+      "chars": 50000,
+      "textmate": true,
+      "ms": [
+        1,
+        2,
+        2.000000000001819,
+        4.000000000001819,
+        4,
+        4.000000000001819,
+        4,
+        5,
+        1.000000000001819
+      ],
+      "medianMs": 4
+    }
+  ]
+}

@@ -129,6 +129,8 @@ interface ServiceEvent {
   requestId: Id; subscriptionId: Id; scope: Scope; seq: number;
   topic: string; entityId: Id; entityRevision: Revision;
   change: "upsert" | "remove" | "invalidate";
+  // horizon.files.v1 仅内容变化时无需刷新文件树。directoryId 为 null 表示根目录，缺少提示时重新同步已展开目录。
+  fileChange?: { kind: "content" } | { kind: "directory"; directoryId: Id | null };
 }
 ```
 
@@ -160,6 +162,7 @@ interface DiskRevision {
   byteLength: ByteCount;
   modifiedAt: string; // RFC3339；不独立用于写入判定
 }
+type ChunkRevision = Omit<DiskRevision, "contentHash">;
 interface DirectoryEntry {
   entryId: Id; file: FileRef; name: string;
   kind: "file" | "directory" | "symlink" | "other";
@@ -179,7 +182,7 @@ interface DocumentMeta {
 }
 type OpenDocument =
   | { mode: "editor"; meta: DocumentMeta; text: string; simplified: boolean }
-  | { mode: "chunked"; file: FileRef; revision: DiskRevision; cursor: string }
+  | { mode: "chunked"; file: FileRef; revision: ChunkRevision; cursor: string }
   | { mode: "unsupported"; file: FileRef; reason: "binary" | "encoding" };
 interface SaveDocument {
   documentId: Id;
@@ -199,7 +202,7 @@ interface FileRelocationPlan {
   source: FileRef; hasBuffer: boolean; dirty: boolean;
   candidate: {
     displayPath: string; fileId?: Id; // 已登记候选才含 fileId
-    mode: OpenDocument["mode"]; diskRevision: DiskRevision;
+    mode: OpenDocument["mode"]; diskRevision: DiskRevision | ChunkRevision;
     encoding?: DocumentMeta["encoding"]; eol?: DocumentMeta["eol"];
     readOnly: boolean; simplified: boolean; canKeepBuffer: boolean;
     text?: string; previewTruncated: boolean; reason?: "binary" | "encoding";
@@ -233,7 +236,8 @@ interface FileRelocationResult {
 | `directory_list` / explorer | `{directoryId:Id\|null,cursor?:string,limit?:number}` | `DirectoryPage` | STALE_CURSOR/IO_ERROR；B01 |
 | `file_create`* / kernel | `{parentEntryId,name,kind:"file"\|"directory"}` | `DirectoryEntry` | FILE_LOCKED/IO_ERROR；B02 |
 | `file_rename`* / kernel | `{entryId,newName,expectedRevision:DiskRevision}` | `DirectoryEntry` | FILE_CHANGED/FILE_LOCKED；B02 |
-| `file_trash`* / kernel | `{entryId,expectedRevision:DiskRevision,confirmationDigest}` | `{trashed:boolean}` | FILE_CHANGED/IO_ERROR；不降级永久删除 |
+| `file_stat` / kernel | `{fileId}` | `{revision:DiskRevision,kind,displayPath:string\|null,confirmationDigest}` | 删除弹框打开前读取，确认摘要绑定标识、路径和磁盘版本 |
+| `file_trash`* / kernel | `{entryId,expectedRevision:DiskRevision,confirmationDigest}` | `{trashed:boolean}` | FILE_CHANGED/STALE_VERSION/IO_ERROR；内容或路径改变后需重新确认，不降级永久删除 |
 | `document_open` / editor | `{fileId,mode:"auto"\|"simplified"}` | `OpenDocument` | NOT_FOUND/RESOURCE_LIMIT；B01/B09 |
 | `document_mark_dirty` / editor→kernel | `{documentId,editorRevision,dirty:boolean}` | `Ack` | STALE_VERSION；合并元数据不传全文 |
 | `document_checkpoint`* / kernel | `{documentId,editorRevision,baseDiskRevision,text,selection:{anchor,head}}` | `{checkpointId,editorRevision}` | DISK_FULL；最多16 MiB |
@@ -243,16 +247,20 @@ interface FileRelocationResult {
 | `document_relocate_prepare` / editor→kernel | `{fileId,documentId?,expectedEditorRevision?}` | `{plan:FileRelocationPlan\|null}` | 原生选择并预览；取消为 null；STALE_VERSION/RESOURCE_BUSY/NOT_FOUND；G02 |
 | `document_relocate_apply`* / editor→kernel | `{planId,digest,choice:"useSelected"\|"keepBuffer"}` | `FileRelocationResult` | STALE_VERSION/FILE_CHANGED/RESOURCE_BUSY/RESOURCE_LIMIT；显式确认关联，不写候选文件；G02 |
 | `document_close`* / editor | `{documentId,expectedEditorRevision,decision:"saved"\|"discard"}` | `{closed:true}` | STALE_VERSION/RESOURCE_BUSY；B08 |
-| `file_read_chunk` / kernel | `{fileId,cursor,limitBytes?:number}` | `{text,byteStart:ByteCount,byteEnd:ByteCount,nextCursor:null\|string,revision:DiskRevision}` | FILE_CHANGED；默认256 KiB、最大1 MiB |
+| `file_read_chunk` / kernel | `{fileId,cursor,limitBytes?:number}` | `{text,byteStart:ByteCount,byteEnd:ByteCount,nextCursor:null\|string,revision:ChunkRevision}` | FILE_CHANGED；默认256 KiB、最大1 MiB |
 | `settings_get` / kernel | `{projectId?:Id}` | `{revision,global,overrides,effective,sources}` | F01–F14；JSON object 按设置 schema，外观结构变更复用第12节事务 |
 | `settings_patch`* / kernel | `{scope:"global"\|"project",projectId?:Id,expectedRevision,set:Record<string,unknown>,unset:string[]}` | `{revision,effective}` | STALE_VERSION/INVALID_ARGUMENT |
 | `credential_set`* / kernel | `{connectionId,secret:string,persistence:"system"\|"session"}` | `{credentialRef,configured:true}` | CREDENTIAL_UNAVAILABLE；从不返回 secret |
 | `credential_remove`* / kernel | `{credentialRef}` | `{removed:boolean}` | CREDENTIAL_UNAVAILABLE |
-| `recovery_list` / kernel | `{projectId?:Id}` | `{items:{checkpointId,documentId,projectId,editorRevision,updatedAt,byteCount:ByteCount}[]}` | 编辑扩展卸载后仍可列恢复稿 |
+| `recovery_list` / kernel | `{projectId?:Id}` | `{items:{checkpointId,documentId,projectId,file:FileRef,editorRevision,updatedAt,byteCount:ByteCount}[],skippedCount:number}` | 编辑扩展卸载后仍可列恢复稿 |
 | `recovery_export`* / kernel | `{checkpointId,expectedEditorRevision,destinationSelectionToken,name}` | `{exportReceiptId,checkpointId,editorRevision,bytesWritten:ByteCount}` | STALE_VERSION/IO_ERROR；目标存在则拒绝覆盖 |
 | `data_export`*（start） / kernel | `{categories:("settings"\|"diagnostics")[],destinationSelectionToken,name}` | `{exportReceiptId,excludedFields:string[],bytesWritten:ByteCount}` | F09；设置无密钥、正文和机器绝对路径，诊断先脱敏 |
 | `data_clear_prepare` / kernel | `{categories:("cache"\|"agentHistory"\|"recoveryDrafts")[],projectId?:Id,itemIds?:Id[]}` | `{planId,digest,expiresAt,items:{id,category,bytes:ByteCount}[],blockedIds:Id[],externalUntouched:string[]}` | F09；只预览，未选具体恢复稿不允许删除草稿类 |
 | `data_clear_apply`*（start） / kernel | `{planId,digest}` | `{clearedIds:Id[],failed:{id,error:HorizonError}[],externalUntouched:string[]}` | STALE_VERSION/RESOURCE_BUSY；不把部分失败报成全部完成 |
+
+只读分块的 `ChunkRevision` 根据已打开文件的身份、长度、修改时间和状态变化时间生成。打开时只取样本，翻页时读前读后检查句柄和路径，版本变化返回 `FILE_CHANGED`。只读分块不计算全文哈希。保存、重命名和移至废纸篓仍要求含全文哈希的 `DiskRevision`。
+
+`recovery_list` 保留可用的草稿，`skippedCount` 统计无法读取或解析的记录，原始文件保持不动。部分损坏的记录可能无法判断所属项目，计数可能包含其他项目。枚举中因正常保存或撤销而消失的文件不计入警告。
 
 文件定位的两个方法均为 project scope，受编辑服务启用状态和当前 `projectEpoch` 约束。`prepare` 只通过原生文件选择器取得候选、读取并建立比较计划；不接受客户端路径，不更改原关联，不写目标，也不授予候选外部访问权。已有文档须同时传 `documentId` 与 `expectedEditorRevision`；dirty 文档须先完成当前版本的完整恢复稿。候选 `text` 只供预览，最多256 KiB，并以 `previewTruncated` 标明截断；不能用预览正文保存或接替恢复稿。
 
@@ -261,6 +269,8 @@ interface FileRelocationResult {
 `useSelected` 表示载入候选；存在 dirty 内容时必须先比较并明确放弃旧编辑。完整可读的只读文本允许载入，返回 `readOnly:true`；该选择不要求目标可写。dirty 源遇到无法完整读取比较的分块或不支持候选，返回 `RESOURCE_LIMIT` 并保留原关联与恢复稿。候选成功读取且新打开状态已准备好后才移除旧恢复稿；失败保留旧 native 文档。已有文档载入 editor 候选时沿用 `documentId` 与 `editorRevision`，变为 clean；无原文档时生成新 `documentId`。返回的 `file`/`previousFileId` 用于重绑标签与会话；`keepBuffer` 同时迁移原编辑视图以保留 Undo、选择和滚动位置。原 FileRef 仍代表原路径，不把该登记身份改指新路径。
 
 计划 TTL 为5分钟；`apply` 重验 `digest`、项目/epoch、原路径关联、原文档元数据与编辑版本、完整恢复稿摘要和候选 `diskRevision`。计划过期、源版本/恢复稿变化返回 `STALE_VERSION`；候选磁盘变化返回 `FILE_CHANGED`，均须重新选择/比较。候选已被另一 native 文档打开返回 `RESOURCE_BUSY`；若预览含候选 `fileId`，前端同样拒绝与另一个现有缓冲合并。确认外部候选后只授权该文件，不扩展到目录或同级文件。两个 apply 选项均不写原文件或候选文件；`idempotencyKey` 保证已成功调用可安全重试。
+
+`project_activate` 在返回的标签上附加可选的 `displayPath`，从已登记的路径读取，供未加载正文的标签显示。此字段不写入会话。
 
 `ProjectSession` 固定字段：`{schemaVersion:1,revision,tabs:{fileId,pinned,selection,scrollTop}[],activeFileId:string|null,expandedEntryIds:Id[],searchDraft:string,commitDraft:string,layout:LayoutState}`。LayoutState `{panels:Record<string,{visible:boolean,activeViewId:Id|null}>,focusMode:boolean,focusRestore:Record<string,boolean>|null}`；只存临时显隐/选中视图与专注恢复快照。layoutId、首选几何、主题与背景由第12节 AppearancePreferences 持有；位置来自布局插件，窗口钳制结果不写入会话。
 
@@ -307,7 +317,7 @@ interface GitDiff {
 
 | 方法 | params | 返回 / 事件 | 附加错误 |
 | --- | --- | --- | --- |
-| `git_status` | `{refresh:boolean}` | `GitSnapshot` | GIT_NOT_FOUND；无仓库返回 NOT_FOUND 与 notRepository detail |
+| `git_status` | `{refresh:boolean,includeBranches?:boolean}` | `GitSnapshot`，按请求附带 `branches`（与 `git_branches` 同结构） | GIT_NOT_FOUND；无仓库返回 NOT_FOUND 与 notRepository detail |
 | `git_diff` | `{repoId,fileId,base:DiffBase,commitOid?:string,expectedRepoToken?}` | `GitDiff` | STALE_VERSION |
 | `git_conflict_get` | `{repoId,fileId,expectedRepoToken}` | `{repoToken,base:GitBlobRef\|null,ours:GitBlobRef\|null,theirs:GitBlobRef\|null,workingFile:FileRef}` | 缺失 stage 用 null 表达 add/delete 冲突；不伪造空文件 |
 | `git_blob_read` | `{repoId,blob:GitBlobRef,cursor?:string,limitBytes?:number}` | `{text?:string,binary:boolean,nextCursor:string\|null}` | 默认256 KiB、最大1 MiB；binary 无 text |
@@ -411,6 +421,8 @@ interface ExtensionModule {
 | `extension_stop_apply`*（start） | `{planId,digest,decisions:ResourceDecision[],deleteData:boolean}` | `{state:ExtensionState,resourcesReleased,uiReclaim}` |
 | `renderer_reload_prepare` | `{}` | `{planId,digest,canRestoreUndo:boolean,blockers:Id[]}` |
 | `renderer_reload_apply`* | `{planId,digest}` | `{newRendererEpoch}`；owned 进程保持，重绑订阅 |
+
+桌面 WebView 共用一个 `horizon:extension:v1` 原生事件监听器。含 `projectId` 的事件更新对应项目，已打开的插件列表同时刷新共享版本和实例统计。全局事件更新仍被观察或持有租约的作用域。全局安装、恢复、卸载与回退使用 `catalogChanged: true` 通知外观目录重新读取包声明。
 
 ```ts
 interface ExtensionState {
@@ -564,12 +576,12 @@ interface AgentEvent {
 | `agent_transcript_read` | `{sessionId,cursor?:string,limit?:number}` | `Page<{messageId,role,text,state,contentRef?,truncated?}>`；默认50、最多100条；正文摘要最多32 KiB |
 | `agent_message_read` | `{sessionId,messageId,cursor?:string}` | `{text,nextCursor:string\|null,totalBytes:ByteCount}`；按UTF-8边界读取32 KiB全文页 |
 | `review_get` | `{reviewId}` | `{origin:"proposed"\|"taskCopy"\|"observedDisk",files:ReviewFile[]}` |
-| `review_file_read` | `{reviewId,fileId,side:"baseline"\|"after",cursor?:string,limitBytes?:number}` | `{text?:string,binary:boolean,contentHash,nextCursor:string\|null}`；默认256 KiB、最大1 MiB |
-| `review_apply`*（start） | `{reviewId,targets:{fileId,expectedDiskRevision:DiskRevision\|null,expectedEditorRevision?:Revision}[]}` | `{results:FileOutcome[]}`；FILE_CHANGED/STALE_VERSION；null 表示新增目标必须不存在 |
+| `review_file_read` | `{reviewId,fileId,side:"baseline"\|"after",cursor?:string,limitBytes?:number}` | `{text?:string,binary:boolean,contentHash,nextCursor:string\|null}`；默认256 KiB、最大1 MiB。按最近一次 `review_get` 的文件清单读取，内容哈希不匹配返回 STALE_VERSION |
+| `review_apply`*（start） | `{reviewId,targets:{fileId,expectedAfterHash:string\|null,expectedDiskRevision:DiskRevision\|null,expectedEditorRevision?:Revision}[]}` | `{results:FileOutcome[]}`；FILE_CHANGED/STALE_VERSION。新增目标的 expectedDiskRevision 为 null。expectedAfterHash 必传，删除时显式传 null |
 | `review_editor_result`* | `{applicationId,documentId,state:"applied"\|"rejected",editorRevision,contentHash?,reason?}` | `{recorded:boolean}`；只接受被指定的 editor owner；不能由其它扩展代报 |
 | `review_discard`* | `{reviewId,deleteTaskCopy:boolean}` | `{discarded:boolean}`；不重置原项目 |
 
-`ReviewFile` = `{file:FileRef,baselineHash:string|null,afterHash:string|null,expectedDiskRevision:DiskRevision|null,expectedEditorRevision?:Revision,kind:"added"|"modified"|"deleted",canApply:boolean,reason?:string}`。新增的 baselineHash、删除的 afterHash 为 null。完整正文通过 diff/page 读取，列表不带全仓文本。
+`ReviewFile` = `{file:FileRef,baselineHash:string|null,afterHash:string|null,expectedDiskRevision:DiskRevision|null,expectedEditorRevision?:Revision,kind:"added"|"modified"|"deleted",canApply:boolean,reason?:string}`。新增的 baselineHash、删除的 afterHash 为 null。完整正文通过 diff/page 读取，列表不带全仓文本。每次应用应原样传回本轮审查的 afterHash。宿主在应用前重新验证副本版本，写磁盘时核验暂存文件，向编辑器提议时核验实际提议文本。副本更新后需刷新审查并重新确认。
 
 ```ts
 type ContextInput =

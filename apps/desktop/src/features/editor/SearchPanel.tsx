@@ -7,12 +7,12 @@ import { editorCommands } from './commands';
 import { FileKindIcon } from './FileKindIcon';
 type SearchParameters = { query: string; regex: boolean; caseSensitive: boolean; wholeWord: boolean; include: string; exclude: string; includeIgnored: boolean };
 const searchParameters = (state: SearchParameters): SearchParameters => ({ query: state.query, regex: state.regex, caseSensitive: state.caseSensitive, wholeWord: state.wholeWord, include: state.include, exclude: state.exclude, includeIgnored: state.includeIgnored });
-type SearchState = SearchParameters & { resultSnapshot?: { startedAt: number; parameters: SearchParameters }; matches: SearchMatch[]; status: 'idle' | 'loading' | 'cancelling' | 'ready' | 'cancelled' | 'error'; error: string; truncated: boolean; task?: TaskHandle<unknown>; generation: number; lastUsed: number; scrollTop: number; collapsed: Set<string>; focused: number };
+type SearchState = SearchParameters & { resultSnapshot?: { startedAt: number; parameters: SearchParameters }; matches: SearchMatch[]; status: 'idle' | 'loading' | 'cancelling' | 'ready' | 'cancelled' | 'error'; error: string; truncated: boolean; task?: TaskHandle<unknown>; generation: number; lastUsed: number; scrollTop: number; collapsed: Set<string>; focused: number; occurrence: number };
 const searches = new Map<string, SearchState>();
 export async function disposeSearches(projectId?: string) { for (const [id, state] of searches) if (!projectId || id === projectId) { state.generation++; await state.task?.cancel().catch(() => {}); state.task = undefined; searches.delete(id); } }
 export function SearchPanel({ projectId, projectEpoch, focusRequest = 0, onOpenFile, onRevealEditor }: { projectId: string; projectEpoch: number; focusRequest?: number; onOpenFile?: (fileId: string) => void; onRevealEditor?: () => void }) {
   const [revision, render] = useState(0); const [, renderViewport] = useState(0); let cached = searches.get(projectId);
-  if (!cached) { cached = { query: editorStore.getSnapshot().projects.get(projectId)?.searchDraft ?? '', regex: false, caseSensitive: false, wholeWord: false, include: '', exclude: '', includeIgnored: false, matches: [], status: 'idle', error: '', truncated: false, generation: 0, lastUsed: Date.now(), scrollTop: 0, collapsed: new Set(), focused: 0 }; searches.set(projectId, cached); }
+  if (!cached) { cached = { query: editorStore.getSnapshot().projects.get(projectId)?.searchDraft ?? '', regex: false, caseSensitive: false, wholeWord: false, include: '', exclude: '', includeIgnored: false, matches: [], status: 'idle', error: '', truncated: false, generation: 0, lastUsed: Date.now(), scrollTop: 0, collapsed: new Set(), focused: 0, occurrence: 0 }; searches.set(projectId, cached); }
   const state = cached, alive = useRef(true), results = useRef<HTMLDivElement>(null), queryInput = useRef<HTMLInputElement>(null), queryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useLayoutEffect(() => {
     if (!focusRequest) return;
@@ -28,48 +28,150 @@ export function SearchPanel({ projectId, projectEpoch, focusRequest = 0, onOpenF
     const parameters = searchParameters(state);
     const generation = ++state.generation;
     const prior = state.task; state.task = undefined; if (prior) void prior.cancel().catch(() => {});
-    state.status = 'loading'; state.resultSnapshot = { startedAt: Date.now(), parameters }; state.matches = []; state.error = ''; state.truncated = false; state.scrollTop = 0; state.focused = 0; if (results.current) results.current.scrollTop = 0; update();
+    state.status = 'loading'; state.resultSnapshot = { startedAt: Date.now(), parameters }; state.matches = []; state.error = ''; state.truncated = false; state.scrollTop = 0; state.focused = 0; state.occurrence = 0; if (results.current) results.current.scrollTop = 0; update();
     try {
       const task = await start<{ matches: number; files: number; truncated: boolean; elapsedMs: number }>('search_start', { query: parameters.query, regex: parameters.regex, caseSensitive: parameters.caseSensitive, wholeWord: parameters.wholeWord, includeGlobs: parameters.include.split(',').map(s => s.trim()).filter(Boolean), excludeGlobs: parameters.exclude.split(',').map(s => s.trim()).filter(Boolean), includeIgnored: parameters.includeIgnored, maxMatches: 10000 }, event => {
         if (generation !== state.generation) return;
-        if (event.payload.type === 'data' && event.payload.kind === 'search.matches') { const data = event.payload.data as { items?: SearchMatch[] }; state.matches.push(...(data.items ?? [])); update(); }
+        if (event.payload.type === 'data' && event.payload.kind === 'search.matches') {
+          const data = event.payload.data as { items?: SearchMatch[] };
+          for (const match of data.items ?? []) {
+            // The host sends at most 100 ranges per record, even across batch boundaries.
+            const previous = state.matches.at(-1);
+            if (previous && previous.file.fileId === match.file.fileId && previous.line === match.line) {
+              previous.ranges.push(...match.ranges);
+            } else state.matches.push({ ...match, ranges: [...match.ranges] });
+          }
+          update();
+        }
       }, projectId);
       if (generation !== state.generation) { void task.cancel().catch(() => {}); return; }
       state.task = task; update(); const result = await task.result;
       if (generation === state.generation) { state.status = 'ready'; state.truncated = result.truncated; state.task = undefined; update(); }
     } catch (e) { if (generation !== state.generation) return; state.status = (e as { code?: string })?.code === 'CANCELLED' ? 'cancelled' : 'error'; state.error = state.status === 'error' ? errorMessage(e) : ''; state.task = undefined; update(); }
   };
-  const { groups, visible } = useMemo(() => {
-  const groups = new Map<string, SearchMatch[]>(); for (const match of state.matches) { const values = groups.get(match.file.fileId) ?? []; values.push(match); groups.set(match.file.fileId, values); }
-  const visible: { file: FileRef; count?: number; match?: SearchMatch }[] = [];
-  for (const [fileId, matches] of groups) { visible.push({ file: matches[0].file, count: matches.length }); if (!state.collapsed.has(fileId)) for (const match of matches) visible.push({ file: match.file, match }); }
-    return { groups, visible };
+  const { fileCount, hitCount, visible } = useMemo(() => {
+    const groups = new Map<string, { file: FileRef; count: number; lines: SearchMatch[] }>();
+    let hitCount = 0;
+    for (const match of state.matches) {
+      const { file } = match;
+      let group = groups.get(file.fileId);
+      if (!group) {
+        group = { file, count: 0, lines: [] };
+        groups.set(file.fileId, group);
+      }
+      hitCount += match.ranges.length;
+      group.count += match.ranges.length;
+      if (!state.collapsed.has(file.fileId)) group.lines.push(match);
+    }
+    const visible: { file: FileRef; count?: number; match?: SearchMatch }[] = [];
+    for (const { file, count, lines } of groups.values()) {
+      visible.push({ file, count });
+      for (const match of lines) visible.push({ file, match });
+    }
+    return { fileCount: groups.size, hitCount, visible };
   }, [state, revision]);
   const rowHeight = 28, from = Math.max(0, Math.floor(state.scrollTop / rowHeight) - 8), to = Math.min(visible.length, from + Math.ceil((results.current?.clientHeight ?? 600) / rowHeight) + 16);
-  const focusResult = (index: number) => { state.focused = Math.max(0, Math.min(visible.length - 1, index)); const y = state.focused * rowHeight; if (results.current && (y < results.current.scrollTop || y > results.current.scrollTop + results.current.clientHeight - rowHeight)) results.current.scrollTop = Math.max(0, y - results.current.clientHeight / 2); state.scrollTop = results.current?.scrollTop ?? 0; update(); requestAnimationFrame(() => results.current?.querySelector<HTMLButtonElement>(`[data-result-index="${state.focused}"]`)?.focus()); };
+  const focusResult = (index: number) => { state.occurrence = 0; state.focused = Math.max(0, Math.min(visible.length - 1, index)); const y = state.focused * rowHeight; if (results.current && (y < results.current.scrollTop || y > results.current.scrollTop + results.current.clientHeight - rowHeight)) results.current.scrollTop = Math.max(0, y - results.current.clientHeight / 2); state.scrollTop = results.current?.scrollTop ?? 0; renderViewport(n => n + 1); requestAnimationFrame(() => results.current?.querySelector<HTMLButtonElement>(`[data-result-index="${state.focused}"]`)?.focus()); };
   const openResult = (item: (typeof visible)[number]) => {
     onRevealEditor?.();
     if (!item.match && onOpenFile) onOpenFile(item.file.fileId);
     else {
-      const range = item.match?.ranges.find(r => r.unit === 'utf16');
+      const range = item.match?.ranges[state.occurrence];
       void editorStore.openFile(item.file.fileId, { projectId, preview: true, line: item.match?.line, column: range?.unit === 'utf16' ? range.from : 0 });
     }
   };
   const clearRange = () => { state.include = ''; state.exclude = ''; state.includeIgnored = false; update(); queryInput.current?.focus(); void search(); };
   const resultsOutdated = !!state.resultSnapshot && Object.entries(state.resultSnapshot.parameters).some(([key, value]) => state[key as keyof SearchParameters] !== value);
-  return <section className="project-search" aria-label="项目文本搜索"><header className="editor-panel-heading"><span>搜索</span><span className="muted">磁盘内容</span></header><form className="search-form" onSubmit={e => { e.preventDefault(); if (queryTimer.current) clearTimeout(queryTimer.current); void search(); }}><div className="search-input-wrap"><Search size={15} /><input ref={queryInput} aria-label="搜索文本" placeholder="搜索项目内容" value={state.query} onChange={e => { state.query = e.target.value; editorStore.setSearchDraft(projectId, state.query); state.generation++; if (state.task) void state.task.cancel().catch(() => {}); state.task = undefined; state.status = 'idle'; state.matches = []; state.resultSnapshot = undefined; state.error = ''; if (queryTimer.current) clearTimeout(queryTimer.current); if (!(e.nativeEvent as InputEvent).isComposing) queryTimer.current = setTimeout(() => void search(), 150); update(); }} onKeyDown={e => { if (e.nativeEvent.isComposing && e.key === 'Enter') e.preventDefault(); }} /></div><div className="search-options"><label title="区分大小写"><input type="checkbox" checked={state.caseSensitive} onChange={e => { state.caseSensitive = e.target.checked; parametersChanged(); }} />Aa</label><label title="全词匹配"><input type="checkbox" checked={state.wholeWord} onChange={e => { state.wholeWord = e.target.checked; parametersChanged(); }} />全词</label><label title="正则表达式"><input type="checkbox" checked={state.regex} onChange={e => { state.regex = e.target.checked; parametersChanged(); }} />.*</label></div><details><summary>范围{state.include || state.exclude || state.includeIgnored ? ' · 已应用' : ''}</summary><label>包含路径<input value={state.include} placeholder="src/**, *.md" onChange={e => { state.include = e.target.value; parametersChanged(); }} /></label><label>排除路径<input value={state.exclude} placeholder="dist/**" onChange={e => { state.exclude = e.target.value; parametersChanged(); }} /></label><label className="search-check"><input type="checkbox" checked={state.includeIgnored} onChange={e => { state.includeIgnored = e.target.checked; parametersChanged(); }} />包含忽略项</label></details><div className="search-actions"><button type="submit" disabled={!state.query.trim()}>搜索</button>{state.task && <button type="button" disabled={state.status === 'cancelling'} onClick={() => { state.status = 'cancelling'; update(); void state.task?.cancel().catch(e => { state.error = errorMessage(e); update(); }); }}>{state.status === 'cancelling' ? '正在停止…' : '停止'}</button>}</div></form>
-    {state.error && <p className="editor-error" role="alert">{state.error}</p>}<div className="search-summary" aria-live="polite">{state.status === 'loading' ? '正在搜索… ' : state.status === 'cancelled' ? '已取消，保留已有结果。' : state.status === 'idle' ? state.resultSnapshot ? '仅显示此前已接收的部分结果。' : '输入文字，搜索当前项目。' : ''}{state.matches.length > 0 && `${state.matches.length} 处匹配 · ${groups.size} 个文件`}{state.truncated && ' · 已达到上限，请缩小范围。'}{state.resultSnapshot && <span> · 搜索发起于 <time dateTime={new Date(state.resultSnapshot.startedAt).toISOString()}>{new Date(state.resultSnapshot.startedAt).toLocaleString()}</time>{resultsOutdated ? ' · 搜索条件已更改，请重新搜索。' : ' · 结果为该次搜索快照。'}</span>}</div><div className="search-results" ref={results} role="tree" aria-label="搜索结果" onScroll={e => { state.scrollTop = e.currentTarget.scrollTop; renderViewport(n => n + 1); }}>
-      <>{state.status === 'ready' && !state.matches.length && !resultsOutdated && <div className="search-empty-state"><SearchX size={27} /><h3>没有找到结果</h3><p>{state.include || state.exclude || state.includeIgnored ? '试试移除文件范围限制。' : '试试修改搜索文字或匹配选项。'}</p>{state.include || state.exclude || state.includeIgnored ? <><small>{state.include ? `包含 ${state.include}` : '全部文件'}{state.exclude ? ` · 排除 ${state.exclude}` : ''}</small><button onClick={clearRange}>清除范围限制</button></> : null}</div>}<div style={{ height: visible.length * rowHeight, position: 'relative' }}>{visible.slice(from, to).map((item, offset) => { const index = from + offset, isGroup = !item.match, collapsed = state.collapsed.has(item.file.fileId); return <button key={`${item.file.fileId}-${item.match?.line ?? 'group'}-${index}`} role="treeitem" aria-level={isGroup ? 1 : 2} aria-expanded={isGroup ? !collapsed : undefined} aria-selected={state.focused === index} tabIndex={state.focused === index ? 0 : -1} data-result-index={index} className={isGroup ? 'search-file' : 'search-match'} style={{ position: 'absolute', top: index * rowHeight, height: rowHeight, left: 0, right: 0 }} title={item.match?.lineText ?? item.file.displayPath} onClick={() => { state.focused = index; openResult(item); }} onKeyDown={e => { if (e.nativeEvent.isComposing) return; if (e.key === 'ArrowDown') { e.preventDefault(); focusResult(index + 1); } else if (e.key === 'ArrowUp') { e.preventDefault(); focusResult(index - 1); } else if (isGroup && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); if (e.key === 'ArrowLeft') state.collapsed.add(item.file.fileId); else state.collapsed.delete(item.file.fileId); update(); } else if (e.key === 'Home') { e.preventDefault(); focusResult(0); } else if (e.key === 'End') { e.preventDefault(); focusResult(visible.length - 1); } }}>
-        {isGroup ? <><span className="search-collapse" onClick={e => { e.stopPropagation(); if (collapsed) state.collapsed.delete(item.file.fileId); else state.collapsed.add(item.file.fileId); update(); }}>{collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}</span><span className="search-path">{item.file.displayPath}</span><span>{item.count}</span></> : <><span>{item.match!.line + 1}</span><code><MatchText match={item.match!} /></code></>}
-      </button>; })}</div></>
+  return <section className="project-search" aria-label="项目文本搜索"><header className="editor-panel-heading"><span>搜索</span><span className="muted">磁盘内容</span></header><form className="search-form" onSubmit={e => { e.preventDefault(); if (queryTimer.current) clearTimeout(queryTimer.current); void search(); }}><div className="search-input-wrap"><Search size={15} /><input ref={queryInput} aria-label="搜索文本" placeholder="搜索项目内容" value={state.query} onChange={e => { state.query = e.target.value; editorStore.setSearchDraft(projectId, state.query); state.generation++; if (state.task) void state.task.cancel().catch(() => {}); state.task = undefined; state.status = 'idle'; state.matches = []; state.truncated = false; state.resultSnapshot = undefined; state.error = ''; if (queryTimer.current) clearTimeout(queryTimer.current); if (!(e.nativeEvent as InputEvent).isComposing) queryTimer.current = setTimeout(() => void search(), 150); update(); }} onKeyDown={e => { if (e.nativeEvent.isComposing && e.key === 'Enter') e.preventDefault(); }} /></div><div className="search-options"><label title="区分大小写"><input type="checkbox" checked={state.caseSensitive} onChange={e => { state.caseSensitive = e.target.checked; parametersChanged(); }} />Aa</label><label title="全词匹配"><input type="checkbox" checked={state.wholeWord} onChange={e => { state.wholeWord = e.target.checked; parametersChanged(); }} />全词</label><label title="正则表达式"><input type="checkbox" checked={state.regex} onChange={e => { state.regex = e.target.checked; parametersChanged(); }} />.*</label></div><details><summary>范围{state.include || state.exclude || state.includeIgnored ? ' · 已应用' : ''}</summary><label>包含路径<input value={state.include} placeholder="src/**, *.md" onChange={e => { state.include = e.target.value; parametersChanged(); }} /></label><label>排除路径<input value={state.exclude} placeholder="dist/**" onChange={e => { state.exclude = e.target.value; parametersChanged(); }} /></label><label className="search-check"><input type="checkbox" checked={state.includeIgnored} onChange={e => { state.includeIgnored = e.target.checked; parametersChanged(); }} />包含忽略项</label></details><div className="search-actions"><button type="submit" disabled={!state.query.trim()}>搜索</button>{state.task && <button type="button" disabled={state.status === 'cancelling'} onClick={() => { state.status = 'cancelling'; update(); void state.task?.cancel().catch(e => { state.error = errorMessage(e); update(); }); }}>{state.status === 'cancelling' ? '正在停止…' : '停止'}</button>}</div></form>
+    {state.error && <p className="editor-error" role="alert">{state.error}</p>}<div className="search-summary" aria-live="polite">{state.status === 'loading' ? '正在搜索… ' : state.status === 'cancelled' ? '已取消，保留已有结果。' : state.status === 'idle' ? state.resultSnapshot ? '仅显示此前已接收的部分结果。' : '输入文字，搜索当前项目。' : ''}{hitCount > 0 && `${hitCount} 处匹配 · ${fileCount} 个文件`}{state.truncated && ' · 已达到上限，请缩小范围。'}{state.resultSnapshot && <span> · 搜索发起于 <time dateTime={new Date(state.resultSnapshot.startedAt).toISOString()}>{new Date(state.resultSnapshot.startedAt).toLocaleString()}</time>{resultsOutdated ? ' · 搜索条件已更改，请重新搜索。' : ' · 结果为该次搜索快照。'}</span>}</div><div className="search-results" ref={results} role="tree" aria-label="搜索结果" onScroll={e => { state.scrollTop = e.currentTarget.scrollTop; renderViewport(n => n + 1); }}>
+      <>{state.status === 'ready' && !state.matches.length && !resultsOutdated && <div className="search-empty-state"><SearchX size={27} /><h3>没有找到结果</h3><p>{state.include || state.exclude || state.includeIgnored ? '试试移除文件范围限制。' : '试试修改搜索文字或匹配选项。'}</p>{state.include || state.exclude || state.includeIgnored ? <><small>{state.include ? `包含 ${state.include}` : '全部文件'}{state.exclude ? ` · 排除 ${state.exclude}` : ''}</small><button onClick={clearRange}>清除范围限制</button></> : null}</div>}<div style={{ height: visible.length * rowHeight, position: 'relative' }}>{visible.slice(from, to).map((item, offset) => {
+        const index = from + offset, { match, file } = item;
+        const collapsed = state.collapsed.has(file.fileId);
+        const selected = state.focused === index;
+        const occurrence = selected ? state.occurrence : 0;
+        const count = match?.ranges.length ?? 0;
+        const multiple = count > 1;
+        const selectHit = (hit: number) => {
+          state.focused = index;
+          state.occurrence = hit;
+          renderViewport(n => n + 1);
+        };
+        const toggleGroup = (collapse: boolean) => {
+          state.focused = index;
+          state.occurrence = 0;
+          if (collapse) state.collapsed.add(file.fileId); else state.collapsed.delete(file.fileId);
+          update();
+        };
+        return <button key={`${file.fileId}-${match?.line ?? 'group'}`} role="treeitem" aria-level={match ? 2 : 1}
+          aria-expanded={match ? undefined : !collapsed} aria-selected={selected} tabIndex={selected ? 0 : -1}
+          data-result-index={index} className={match ? 'search-match' : 'search-file'}
+          style={{ position: 'absolute', top: index * rowHeight, height: rowHeight, left: 0, right: 0 }}
+          title={match?.lineText ?? file.displayPath}
+          onClick={event => {
+            const hit = (event.target as HTMLElement).dataset.occurrence;
+            selectHit(hit == null ? occurrence : Number(hit));
+            openResult(item);
+          }}
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              focusResult(index + (e.key === 'ArrowDown' ? 1 : -1));
+            } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+              e.preventDefault();
+              if (!match) toggleGroup(e.key === 'ArrowLeft');
+              else if (multiple) selectHit((occurrence + (e.key === 'ArrowLeft' ? -1 : 1) + count) % count);
+            } else if (e.key === 'Home' || e.key === 'End') {
+              e.preventDefault();
+              focusResult(e.key === 'Home' ? 0 : visible.length - 1);
+            }
+          }}>
+          {match ? <>
+            <span>{match.line + 1}</span>
+            <MatchText match={match} occurrence={occurrence} selected={selected} />
+            {multiple && <small className="search-occurrence" data-occurrence={(occurrence + 1) % count}
+              title="点击跳至下一处，或用左右键选择、回车打开"
+              aria-label={`本行第 ${occurrence + 1} 处，共 ${count} 处。左右键选择，回车打开`}>{occurrence + 1}/{count} ›</small>}
+          </> : <>
+            <span className="search-collapse" onClick={e => { e.stopPropagation(); toggleGroup(!collapsed); }}>{collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}</span>
+            <span className="search-path">{file.displayPath}</span><span>{item.count}</span>
+          </>}
+        </button>;
+      })}</div></>
     </div>
   </section>;
 }
-function MatchText({ match }: { match: SearchMatch }) {
-  if (!match.lineText) return <>此匹配使用字节偏移，请在系统中查看文件。</>;
-  const parts: React.ReactNode[] = []; let at = 0;
-  for (const range of match.ranges) { if (range.unit !== 'utf16' || range.from < at) continue; parts.push(match.lineText.slice(at, range.from)); parts.push(<mark key={`${range.from}-${range.to}`}>{match.lineText.slice(range.from, range.to)}</mark>); at = range.to; }
-  parts.push(match.lineText.slice(at)); return <>{parts}</>;
+function MatchText({ match, occurrence, selected }: { match: SearchMatch; occurrence: number; selected: boolean }) {
+  const active = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const mark = active.current, code = mark?.parentElement;
+    if (!mark || !code) return;
+    const offset = mark.offsetLeft - code.offsetLeft;
+    if (offset < code.scrollLeft || offset + mark.offsetWidth > code.scrollLeft + code.clientWidth) {
+      code.scrollLeft = Math.max(0, offset - 12);
+    }
+  }, [match, occurrence]);
+  const target = match.ranges[occurrence];
+  if (!target) return <code>{match.lineText}</code>;
+  if (target.unit === 'byte') return <code>字节偏移 {target.from}，请在系统中查看文件。</code>;
+  if (match.lineText == null) return <code>第 {target.from + 1} 列，行内容过长。</code>;
+  const text = match.lineText, parts: React.ReactNode[] = [];
+  // A single line can contain all 10,000 hits. Keep its preview bounded as well.
+  const from = Math.max(0, occurrence - 12), to = Math.min(match.ranges.length, occurrence + 48);
+  const first = match.ranges[from];
+  let at = from && first.unit === 'utf16' ? first.from : 0;
+  if (at) parts.push('…');
+  for (let i = from; i < to; i++) {
+    const range = match.ranges[i];
+    if (range.unit !== 'utf16' || range.from < at) continue;
+    const current = occurrence === i;
+    parts.push(text.slice(at, range.from));
+    parts.push(<mark key={i} data-occurrence={i} ref={current ? active : undefined}
+      className={selected && current ? 'current-hit' : undefined}>{text.slice(range.from, range.to) || '▏'}</mark>);
+    at = range.to;
+  }
+  parts.push(to < match.ranges.length ? '…' : text.slice(at));
+  return <code>{parts}</code>;
 }
 export type QuickOpenMode = 'files' | 'commands';
 export type QuickOpenProps = { open: boolean; projectId: string; projectEpoch: number; initialMode?: QuickOpenMode; onClose: () => void; onRevealEditor?: () => void; onCommand?: (commandId: string) => void | Promise<unknown>; commands?: { id: string; title: string; shortcut?: string; disabled?: boolean; disabledReason?: string }[] };

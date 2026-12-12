@@ -21,3 +21,22 @@
 .plugin-toolbar select,.plugin-runtime-heading select,.plugin-settings-page .plugin-config-scope select{appearance:none;-webkit-appearance:none;padding-right:28px;background-image:linear-gradient(45deg,transparent 50%,var(--h-muted) 50%),linear-gradient(135deg,var(--h-muted) 50%,transparent 50%);background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}
 .plugin-dialog[data-kind=stop]>.plugin-actions>button.plugin-danger{background:var(--h-accent,#3667a8);border-color:transparent;color:var(--h-on-accent,#fff)}
 .plugin-dialog[data-kind=uninstall]>.plugin-actions>button.plugin-danger{background:var(--h-red,#b83a47);border-color:transparent;color:light-dark(#fff,#3f111c)}
+
+.plugin-scope-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  font-size: 12px;
+  scroll-margin-block: 58px 10px;
+}
+.plugin-scope-notice > span { flex: 1 1 240px; min-width: 0; }
+.plugin-scope-notice button { padding: 5px 9px; font-size: inherit; }
+.plugin-detail > .plugin-scope-notice { margin-top: 12px; }
+.plugin-runtime article:has(> .plugin-scope-notice) { flex-wrap: wrap; }
+.plugin-runtime .plugin-scope-notice { flex: 1 1 100%; }
+@media (max-width: 420px), (max-height: 280px) {
+  .plugin-scope-notice { gap: 4px; padding: 6px; line-height: 1.4; scroll-margin-block: 44px 4px; }
+  .plugin-scope-notice button { min-height: 26px; padding: 4px; }
+}
