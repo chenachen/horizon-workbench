@@ -344,7 +344,7 @@ fn background_ids(background: &Value) -> Vec<&str> {
 fn detach_background(background: &mut Value, id: &str) {
     let remaining: Vec<String> = background_ids(background).into_iter()
         .filter(|item| *item != id).map(str::to_owned).collect();
-    if remaining.len() < 2 {
+    if remaining.is_empty() {
         if let Some(fields) = background.as_object_mut() {
             fields.remove("rotation");
         }
@@ -631,24 +631,15 @@ fn import_image(state: &HostState, path: &Path, request: Option<&str>) -> Result
             "仅支持静态 PNG、JPEG 或 WebP",
         ));
     }
-    let reader = ImageReader::with_format(Cursor::new(&bytes), format);
-    let (w, h) = ImageReader::with_format(Cursor::new(&bytes), format)
-        .into_dimensions()
-        .map_err(|e| HostError::new("IMAGE_DECODE_FAILED", e.to_string()))?;
-    if u64::from(w) * u64::from(h) > 40_000_000 {
-        return Err(HostError::new(
-            "IMAGE_TOO_LARGE",
-            "图片不可超过 4000 万像素",
-        ));
-    }
-    let mut decoder = reader
+    let mut decoder = ImageReader::with_format(Cursor::new(&bytes), format)
         .into_decoder()
-        .map_err(|e| HostError::new("IMAGE_DECODE_FAILED", e.to_string()))?;
-    let orientation = decoder
-        .orientation()
-        .map_err(|e| HostError::new("IMAGE_DECODE_FAILED", e.to_string()))?;
-    let mut image = image::DynamicImage::from_decoder(decoder)
-        .map_err(|e| HostError::new("IMAGE_DECODE_FAILED", e.to_string()))?;
+        .map_err(decode_error)?;
+    // Match ImageReader::decode's allocation checks while retaining access to orientation.
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes()).map_err(decode_error)?;
+    decoder.set_limits(limits).map_err(decode_error)?;
+    let orientation = decoder.orientation().map_err(decode_error)?;
+    let mut image = image::DynamicImage::from_decoder(decoder).map_err(decode_error)?;
     image.apply_orientation(orientation);
     import_progress(state, request, "调整图片尺寸", 45)?;
     let image = if image.width() > 2560 || image.height() > 2560 {
@@ -1318,7 +1309,7 @@ mod tests {
         let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
         bg["assetId"] = json!(a);
         assert_eq!(background_ids(&bg), [a.as_str()]);
-        bg["rotation"] = json!({"mode":"shuffle", "intervalMinutes":15, "assetIds":[a,b,c]});
+        bg["rotation"] = json!({"mode":"shuffle", "intervalMinutes":7, "assetIds":[a,b,c]});
         validate_background(&bg).unwrap();
         for ids in [json!([]), json!([b,c]), json!([a,a]), json!([a,"file.png"])] {
             let mut broken = bg.clone();
@@ -1334,7 +1325,8 @@ mod tests {
         assert_eq!(bg["assetId"], b);
         assert_eq!(background_ids(&bg), [b.as_str(), c.as_str()]);
         detach_background(&mut bg, &c);
-        assert!(bg.get("rotation").is_none());
+        assert_eq!(bg["rotation"], json!({"mode":"shuffle", "intervalMinutes":7, "assetIds":[b]}));
+        validate_background(&bg).unwrap();
         assert_eq!(background_ids(&bg), [b.as_str()]);
         detach_background(&mut bg, &b);
         assert_eq!(bg, background());
@@ -1492,6 +1484,22 @@ mod tests {
         assert_eq!(recovered["effective"]["layoutId"], "horizon.layout.mist");
         assert_eq!(recovered["notices"].as_array().unwrap().len(), 2);
         assert_eq!(recovered["effectiveGeometry"], paused["effectiveGeometry"]);
+    }
+    #[test]
+    fn wallpaper_over_40_megapixels_is_resized_on_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HostState::new(dir.path().join("data")).unwrap();
+        let source = dir.path().join("large.png");
+        image::GrayImage::new(8000, 6000).save(&source).unwrap();
+        assert!(fs::metadata(&source).unwrap().len() < 20 * 1024 * 1024);
+
+        let asset = import_image(&state, &source, None).unwrap();
+        let id = asset["id"].as_str().unwrap();
+        let saved = asset_path(&state, id).unwrap();
+        let preview = saved.with_file_name(format!("{id}-preview.png"));
+        assert_eq!(image::image_dimensions(saved).unwrap(), (2560, 1920));
+        assert_eq!(image::image_dimensions(preview).unwrap(), (480, 360));
+        assert_eq!(image::image_dimensions(source).unwrap(), (8000, 6000));
     }
     #[test]
     fn imported_image_is_resized_deduplicated_and_independent_of_original() {

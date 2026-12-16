@@ -18,6 +18,40 @@ function Thumbnail({ asset }: { asset: BackgroundAsset }) {
   return url ? <img src={url} alt="" /> : <span>{url === '' ? '图片缺失' : '载入中…'}</span>;
 }
 
+function WallpaperInterval({ minutes, disabled, onChange }: {
+  minutes: number;
+  disabled: boolean;
+  onChange(minutes: number): void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const text = draft ?? String(minutes);
+  const value = Number(text);
+  const valid = /^\d+$/.test(text) && value >= 1 && value <= 1440;
+  return <>
+    <label>间隔
+      <input type="number" inputMode="numeric" min={1} max={1440} step={1} aria-label="壁纸切换间隔"
+        disabled={disabled} value={text} aria-invalid={!valid} title="请输入 1–1440 的整数，单位为分钟"
+        onChange={event => setDraft(event.target.value)}
+        onBlur={() => {
+          if (valid && value !== minutes) onChange(value);
+          setDraft(null);
+        }}
+        onKeyDown={event => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            if (valid) event.currentTarget.blur();
+          } else if (event.key === 'Escape') {
+            event.preventDefault();
+            setDraft(null);
+          }
+        }} />
+      分钟
+    </label>
+    {!valid && <p role="alert">请输入 1 到 1440 之间的整数。</p>}
+  </>;
+}
+
 const pageSize = 8;
 type Mode = BackgroundRotation['mode'] | 'manual';
 export function WallpaperGallery({ background, revision, busy, onChange, onImport, onRemove }: {
@@ -100,7 +134,7 @@ export function WallpaperGallery({ background, revision, busy, onChange, onImpor
               {active && <span className="wallpaper-current"><Check size={13} />当前</span>}
             </button>
             <div className="wallpaper-caption">
-              {rotation ? <label><input type="checkbox" checked={included} disabled={busy || (included && ids.length === 1)}
+              {rotation && assets.length > 1 ? <label><input type="checkbox" checked={included} disabled={busy || (included && ids.length === 1)}
                 aria-label={`壁纸 ${number} 参与切换`} onChange={() => toggle(asset.id)} />{included ? `第 ${ids.indexOf(asset.id) + 1} 张` : '未加入'}</label>
                 : <small>{asset.width} × {asset.height}</small>}
               <button disabled={busy} aria-label={`移除壁纸 ${number}`} title="从壁纸库移除" onClick={() => setRemoving(asset)}><Trash2 size={13} /></button>
@@ -119,21 +153,19 @@ export function WallpaperGallery({ background, revision, busy, onChange, onImpor
         <button className="danger" disabled={busy} onClick={() => { onRemove(removing); setRemoving(undefined); }}>确认移除</button>
       </div>}
       <div className="wallpaper-playback">
-        <label>切换方式<select aria-label="壁纸切换方式" value={mode} disabled={busy || assets.length < 2 && !rotation}
+        <label>切换方式<select aria-label="壁纸切换方式" value={mode} disabled={busy}
           onChange={event => changeMode(event.target.value as Mode)}>
           <option value="manual">手动选择</option>
           <option value="startup">每次启动时随机</option>
           <option value="sequence">定时顺序轮换</option>
           <option value="shuffle">定时随机轮换</option>
         </select></label>
-        {rotation && mode !== 'startup' && <label>间隔<select aria-label="壁纸切换间隔" value={rotation.intervalMinutes} disabled={busy}
-          onChange={event => onChange({ ...background, rotation: { ...rotation, intervalMinutes: Number(event.target.value) } })}>
-          {[...new Set([1, 5, 10, 15, 30, 60, 120, 360, 1440, rotation.intervalMinutes])].sort((a,b) => a-b).map(n =>
-            <option key={n} value={n}>{n >= 60 && n % 60 === 0 ? `${n / 60} 小时` : `${n} 分钟`}</option>)}
-        </select></label>}
+        {rotation && mode !== 'startup' && <WallpaperInterval minutes={rotation.intervalMinutes} disabled={busy}
+          onChange={intervalMinutes => onChange({ ...background, rotation: { ...rotation, intervalMinutes } })} />}
       </div>
-      <p>{rotation ? `已选 ${ids.length} 张，勾选图片可调整参与切换的范围。${ids.length === 1 ? '再勾选一张即可切换。' : ''}` :
-        assets.length > 1 ? '点击缩略图切换壁纸，也可以选择自动切换。' : '再添加一张图片即可启用自动切换。'}</p>
+      <p>{assets.length === 1 ? (rotation ? '添加第二张图片后，将按所选方式切换。' : '只有一张图片时也可以预先设置切换方式。') :
+        rotation ? `已选 ${ids.length} 张，勾选图片可调整参与切换的范围。${ids.length === 1 ? '再勾选一张即可切换。' : ''}` :
+        '点击缩略图切换壁纸，也可以选择自动切换。'}</p>
     </>}
   </section>;
 }
