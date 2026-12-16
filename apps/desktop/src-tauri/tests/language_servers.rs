@@ -84,9 +84,9 @@ impl Fixture {
                 }
             },
             "packageDir":self.data.path(), "revision":1, "installed":true,
-            "enabledGlobal":true, "pausedGlobal":false, "projects":{},
+            "enabledGlobal":true, "pausedGlobal":false, "workspaces":{},
             "activations":{}, "stopping":{}, "errors":{}, "grants":["language.server"],
-            "config":{}, "projectConfig":{}, "logs":[]
+            "config":{}, "workspaceConfig":{}, "logs":[]
         });
         fs::write(registry_path, serde_json::to_vec(&registry).unwrap()).unwrap();
     }

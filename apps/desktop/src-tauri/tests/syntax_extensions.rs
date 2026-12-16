@@ -15,6 +15,11 @@ impl Fixture {
     fn new() -> Self {
         let data = tempfile::tempdir().unwrap();
         let state = HostState::new(data.path().into()).unwrap();
+        state.registry.lock().unwrap().projects.extend([
+            json!({"id":"project-a","workspaceId":"workspace-a"}),
+            json!({"id":"project-a2","workspaceId":"workspace-a"}),
+            json!({"id":"project-b","workspaceId":"workspace-b"}),
+        ]);
         extensions::initialize(&state).unwrap();
         let package = data
             .path()
@@ -52,7 +57,7 @@ impl Fixture {
                 "installed": true,
                 "enabledGlobal": true,
                 "pausedGlobal": false,
-                "projects": {},
+                "workspaces": {},
                 "activations": {},
                 "stopping": {},
                 "errors": {},
@@ -103,7 +108,7 @@ fn declared_grammar_returns_raw_json_without_activation() {
 }
 
 #[test]
-fn grammar_reads_follow_global_and_project_plugin_policy() {
+fn grammar_reads_follow_user_and_workspace_plugin_policy() {
     let fixture = Fixture::new();
     for (field, value, expected) in [
         ("enabledGlobal", json!(false), "EXTENSION_DISABLED"),
@@ -117,15 +122,16 @@ fn grammar_reads_follow_global_and_project_plugin_policy() {
         });
     }
     fixture.edit(|registry| {
-        registry["records"][EXTENSION]["projects"]["project-a"] = json!({"policy": "disabled"});
+        registry["records"][EXTENSION]["workspaces"]["workspace-a"] = json!({"policy": "disabled"});
     });
     assert_eq!(
         fixture.read(Some("project-a")).unwrap_err().code,
         "EXTENSION_DISABLED"
     );
+    assert_eq!(fixture.read(Some("project-a2")).unwrap_err().code, "EXTENSION_DISABLED");
     fixture.read(Some("project-b")).unwrap();
     fixture.edit(|registry| {
-        registry["records"][EXTENSION]["projects"]["project-a"] = json!({"paused": true});
+        registry["records"][EXTENSION]["workspaces"]["workspace-a"] = json!({"paused": true});
     });
     assert_eq!(
         fixture.read(Some("project-a")).unwrap_err().code,

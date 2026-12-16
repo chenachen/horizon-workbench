@@ -67,9 +67,10 @@ export interface SettingDefinition { key: string; label: string; type: 'boolean'
 export interface ExtensionState {
   id: string; revision: number; installedVersion: string | null;
   installState: 'absent' | 'installing' | 'installed' | 'updating' | 'uninstalling' | 'failed';
-  pausedGlobal: boolean; pausedProject: boolean; effectivePaused: boolean;
-  enabledGlobal: boolean; projectOverride: 'inherit' | 'enabled' | 'disabled'; effectiveEnabled: boolean;
+  pausedUser: boolean; pausedWorkspace: boolean | null; effectivePaused: boolean;
+  enabledUser: boolean; workspaceOverride: 'inherit' | 'enabled' | 'disabled'; effectiveEnabled: boolean;
   runState: 'stopped' | 'activating' | 'active' | 'sleeping' | 'pausing' | 'paused' | 'failed' | 'cleanupFailed';
+  workspaceId?: string; workspaceName?: string;
   activationId?: string; dependents: string[]; ownedResourceCount: number;
   uiReclaim: 'released' | 'retainedModule' | 'reloadRequired' | 'failed';
   manifest?: PluginManifest; error?: { code: string; message: string };

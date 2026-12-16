@@ -19,6 +19,18 @@ fn inaccessible_project(state:&HostState,project_id:&str,error:std::io::Error)->
 
 pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
     let p=&call.params;
+    // Moving a running project must not leave processes under a workspace that
+    // disables their plugin. The existing close-project flow saves drafts first.
+    if call.method=="project_update" {
+        if let (Some(project),Some(workspace))=(p["projectId"].as_str(),p["workspaceId"].as_str()) {
+            crate::extensions::validate_workspace_move(&state,&[project.to_string()],workspace)?;
+        }
+    } else if call.method=="workspace_remove" {
+        if let (Some(workspace),Some(target))=(p["workspaceId"].as_str(),p["moveToWorkspaceId"].as_str()) {
+            let projects:Vec<String>=state.registry.lock().unwrap().projects.iter().filter(|project|project["workspaceId"]==workspace).filter_map(|project|project["id"].as_str().map(str::to_string)).collect();
+            crate::extensions::validate_workspace_move(&state,&projects,target)?;
+        }
+    }
     match call.method.as_str(){
         "resource_list"=>{allowed(p,&["projectId"])?;if call.scope["kind"]!="app"{return Err(HostError::new("PERMISSION_DENIED","资源概览需应用作用域"));}let project=p["projectId"].as_str();if let Some(project)=project{state.project_root(project)?;}Ok(json!({"items":resources(project)}))}
         "project_reveal"=>{

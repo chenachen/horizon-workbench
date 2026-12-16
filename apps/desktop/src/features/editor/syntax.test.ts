@@ -35,8 +35,8 @@ function extension(): ExtensionState {
   };
   return {
     id: manifest.id, revision: 1, installedVersion: '0.1.0', installState: 'installed',
-    enabledGlobal: true, pausedGlobal: false, pausedProject: false, effectivePaused: false,
-    projectOverride: 'inherit', effectiveEnabled: true, runState: 'active', activationId: 'fixture',
+    enabledUser: true, pausedUser: false, pausedWorkspace: false, effectivePaused: false,
+    workspaceOverride: 'inherit', effectiveEnabled: true, runState: 'active', activationId: 'fixture',
     dependents: [], ownedResourceCount: 0, uiReclaim: 'released', manifest,
   };
 }

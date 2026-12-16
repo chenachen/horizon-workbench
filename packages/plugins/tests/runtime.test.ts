@@ -4,7 +4,7 @@ import { PluginRuntime } from '../src/runtime';
 import { builtinLayouts, builtinPackages, builtinThemes } from '../src/builtins';
 import { validateLayout, validateManifest } from '../src/validation';
 import type { ExtensionState, PluginManifest } from '../src/types';
-const active = (id: string, activationId: string, manifest?: PluginManifest): ExtensionState => ({ id, revision: 1, installedVersion: '0.1.0', installState: 'installed', pausedGlobal: false, pausedProject: false, effectivePaused: false, enabledGlobal: true, projectOverride: 'inherit', effectiveEnabled: true, runState: 'active', activationId, dependents: [], ownedResourceCount: 1, uiReclaim: 'released', manifest });
+const active = (id: string, activationId: string, manifest?: PluginManifest): ExtensionState => ({ id, revision: 1, installedVersion: '0.1.0', installState: 'installed', pausedUser: false, pausedWorkspace: false, effectivePaused: false, enabledUser: true, workspaceOverride: 'inherit', effectiveEnabled: true, runState: 'active', activationId, dependents: [], ownedResourceCount: 1, uiReclaim: 'released', manifest });
 
 test('eight independent layout topologies and themes validate', () => {
   assert.equal(builtinLayouts.length, 8); assert.equal(builtinThemes.length, 8);

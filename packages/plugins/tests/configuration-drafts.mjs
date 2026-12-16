@@ -11,7 +11,7 @@ const bundled = await build({
     builder.onResolve({ filter: /^(\.\.\/\.\.\/bridge|\.\/service|\.\/PluginSlot)$/ }, args => ({ path: args.path, namespace: 'fixture' }));
     builder.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path.endsWith('bridge')
       ? 'export const call = (...args) => window.fixtureBridge.call(...args); export const errorMessage = error => error.message;'
-      : args.path.endsWith('service') ? 'export const refreshPlugins = async () => {};' : 'export const PluginSlot = () => null;' }));
+      : args.path.endsWith('service') ? 'export const refreshAllPlugins = async () => {};' : 'export const PluginSlot = () => null;' }));
   } }],
   stdin: { resolveDir: repository, contents: `
     import React from 'react';
@@ -20,16 +20,17 @@ const bundled = await build({
     const root = createRoot(document.getElementById('root'));
     const configs = new Map(), requests = [], pending = [];
     let saveMode = 'normal';
-    const config = (extensionId, projectId) => {
-      const key = JSON.stringify([extensionId, projectId]);
-      if (!configs.has(key)) configs.set(key, { revision: 1, global: { path: '/saved/server', options: '{}' }, project: {}, schema: [
+    const config = (extensionId, workspaceId) => {
+      const key = JSON.stringify([extensionId, workspaceId]);
+      if (!configs.has(key)) configs.set(key, { revision: 1, user: { path: '/saved/server', options: '{}' }, workspace: {}, schema: [
         { key: 'path', label: '程序路径', type: 'path' }, { key: 'options', label: '启动 JSON', type: 'string' },
       ] });
       return configs.get(key);
     };
-    window.fixtureBridge = { call: async (method, params, projectId) => {
-      requests.push({ method, params: structuredClone(params), projectId });
-      const current = config(params.extensionId, projectId);
+    window.fixtureBridge = { call: async (method, params) => {
+      const { workspaceId } = params;
+      requests.push({ method, params: structuredClone(params), workspaceId });
+      const current = config(params.extensionId, workspaceId);
       if (method === 'extension_config_get') return structuredClone(current);
       if (method !== 'extension_config_set') throw new Error('Unexpected method: ' + method);
       const mode = saveMode; saveMode = 'normal';
@@ -42,14 +43,14 @@ const bundled = await build({
     const noop = () => {};
     window.configurationHarness = {
       requests,
-      open(projectId = 'A', extensionId = 'local.fixture') {
-        const state = { id: extensionId, installState: 'installed', installedVersion: '1.0.0', enabledGlobal: true,
-          effectiveEnabled: true, effectivePaused: false, runState: 'stopped', projectOverride: 'inherit', ownedResourceCount: 0,
+      open(workspaceId = 'A', extensionId = 'local.fixture') {
+        const state = { id: extensionId, installState: 'installed', installedVersion: '1.0.0', enabledUser: true,
+          effectiveEnabled: true, effectivePaused: false, runState: 'stopped', workspaceOverride: 'inherit', ownedResourceCount: 0,
           manifest: { id: extensionId, name: '配置测试', version: '1.0.0', author: 'Fixture', description: '',
             runtime: { kind: 'declarative' }, contributes: {}, activation: [], engines: { horizon: '*' }, capabilities: [] } };
-        root.render(React.createElement(PluginDetails, { key: extensionId + ':' + projectId, state, projectId,
-          busy: false, logs: null, status: '待激活', actionScope: 'project', initialTab: 'settings',
-          onBack: noop, onToggle: noop, onUninstall: noop, onInherit: noop, onLogs: noop, onUpdate: noop, onRollback: noop, onActivate: noop }));
+        root.render(React.createElement(PluginDetails, { key: extensionId + ':' + workspaceId, state, workspaceId,
+          busy: false, logs: null, status: '待激活', workspaceName: workspaceId, initialTab: 'settings',
+          onBack: noop, onPolicy: noop, onUninstall: noop, onLogs: noop, onUpdate: noop, onRollback: noop, onActivate: noop }));
       },
       close: () => root.render(null), failSave: () => { saveMode = 'fail'; },
       holdSave: () => { saveMode = 'hold'; }, finishSave: () => pending.shift()(),
@@ -80,50 +81,50 @@ async function enabled(button, expected) {
   await button.waitFor({ state: 'visible' });
   await page.waitForFunction(({ label, expected }) => [...document.querySelectorAll('button')].some(button => button.getAttribute('aria-label') === label && !button.disabled === expected), { label: await button.getAttribute('aria-label'), expected });
 }
-async function reopen(projectId = 'A', extensionId = 'local.fixture') {
+async function reopen(workspaceId = 'A', extensionId = 'local.fixture') {
   await page.evaluate(() => window.configurationHarness.close());
   await pathInput.waitFor({ state: 'detached' });
-  await page.evaluate(({ projectId, extensionId }) => window.configurationHarness.open(projectId, extensionId), { projectId, extensionId });
+  await page.evaluate(({ workspaceId, extensionId }) => window.configurationHarness.open(workspaceId, extensionId), { workspaceId, extensionId });
   await pathInput.waitFor({ state: 'visible' });
 }
 
 try {
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await value('程序路径', '/saved/server');
-  await pathInput.fill('/draft/project-server');
+  await pathInput.fill('/draft/workspace-server');
   await jsonInput.fill('{"args":["--draft"]}');
   await page.getByRole('status').filter({ hasText: '未保存' }).waitFor();
   assert.equal(await page.evaluate(() => window.configurationHarness.requests.filter(request => request.method === 'extension_config_set').length), 0);
   phases.push('input stays unsaved');
 
-  await scope.selectOption('global'); await value('程序路径', '/saved/server');
-  await pathInput.fill('/draft/global-server');
-  await scope.selectOption('project'); await value('程序路径', '/draft/project-server');
+  await scope.selectOption('user'); await value('程序路径', '/saved/server');
+  await pathInput.fill('/draft/user-server');
+  await scope.selectOption('workspace'); await value('程序路径', '/draft/workspace-server');
   await value('启动 JSON', '{"args":["--draft"]}');
-  await scope.selectOption('global'); await value('程序路径', '/draft/global-server');
+  await scope.selectOption('user'); await value('程序路径', '/draft/user-server');
   phases.push('scope drafts remain separate');
 
   await page.getByRole('button', { name: '返回 配置测试', exact: true }).click();
   await pathInput.waitFor({ state: 'detached' });
   await page.getByRole('button', { name: '插件设置', exact: true }).click();
-  await value('程序路径', '/draft/global-server');
-  await reopen(); await value('程序路径', '/draft/global-server');
-  assert.equal(await scope.inputValue(), 'global');
+  await value('程序路径', '/draft/user-server');
+  await reopen(); await value('程序路径', '/draft/user-server');
+  assert.equal(await scope.inputValue(), 'user');
   phases.push('overview return and parent unmount retain draft and scope');
 
   await reopen('B'); await value('程序路径', '/saved/server');
-  await pathInput.fill('/draft/project-b');
+  await pathInput.fill('/draft/workspace-b');
   await reopen('A', 'local.other'); await value('程序路径', '/saved/server');
-  await reopen(); await value('程序路径', '/draft/global-server');
-  await scope.selectOption('project'); await value('程序路径', '/draft/project-server');
-  phases.push('project and extension drafts remain separate');
+  await reopen(); await value('程序路径', '/draft/user-server');
+  await scope.selectOption('workspace'); await value('程序路径', '/draft/workspace-server');
+  phases.push('workspace and extension drafts remain separate');
 
   await savePath.click(); await enabled(savePath, false); await enabled(saveJson, true);
-  await value('程序路径', '/draft/project-server');
+  await value('程序路径', '/draft/workspace-server');
   await value('启动 JSON', '{"args":["--draft"]}');
   const saved = await page.evaluate(() => window.configurationHarness.requests.filter(request => request.method === 'extension_config_set'));
   assert.equal(saved.length, 1);
-  assert.deepEqual(saved[0], { method: 'extension_config_set', params: { extensionId: 'local.fixture', expectedRevision: 1, scope: 'project', key: 'path', value: '/draft/project-server' }, projectId: 'A' });
+  assert.deepEqual(saved[0], { method: 'extension_config_set', params: { extensionId: 'local.fixture', expectedRevision: 1, scope: 'workspace', workspaceId: 'A', key: 'path', value: '/draft/workspace-server' }, workspaceId: 'A' });
   phases.push('saving one field preserves other drafts');
 
   await page.evaluate(() => window.configurationHarness.failSave());
@@ -141,10 +142,10 @@ try {
 
   await page.getByRole('button', { name: '放弃此范围草稿', exact: true }).click();
   await value('启动 JSON', '{"args":["--draft"]}'); await enabled(saveJson, false);
-  await scope.selectOption('global'); await value('程序路径', '/draft/global-server');
+  await scope.selectOption('user'); await value('程序路径', '/draft/user-server');
   await page.getByRole('button', { name: '放弃此范围草稿', exact: true }).click();
   await value('程序路径', '/saved/server');
-  await reopen('B'); await value('程序路径', '/draft/project-b');
+  await reopen('B'); await value('程序路径', '/draft/workspace-b');
   phases.push('explicit discard clears only current scope');
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ passed: true, phases }));

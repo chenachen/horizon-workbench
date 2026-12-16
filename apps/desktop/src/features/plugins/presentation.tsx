@@ -53,4 +53,4 @@ const capabilityLabels: Record<string, string> = {
 };
 export const pluginUsesProcess = (manifest?: PluginManifest) => !!manifest && (manifest.runtime.kind !== 'declarative' || !!manifest.contributes.languageServers?.length);
 export const capabilityLabel = (capability: string) => capabilityLabels[capability] ?? capability;
-export const pluginScope = (state: ExtensionState) => state.projectOverride && state.projectOverride !== 'inherit' ? '项目覆盖' : '全局默认';
+export const pluginScope = (state: ExtensionState) => state.workspaceOverride === 'enabled' ? '此工作区已启用' : state.workspaceOverride === 'disabled' ? '此工作区已禁用' : state.enabledUser ? '已启用' : '已禁用';

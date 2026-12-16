@@ -19,6 +19,8 @@ export interface ImpactResource {
   requiresExtensions?: string[];
 }
 export interface PluginImpactPlan {
+  scope: 'user' | 'workspace'; workspaceId?: string; workspaceName?: string;
+  groups: { projectId: string; extensionIds: string[] }[];
   projectId?: string;
   extensionIds: string[];
   extensionNames: Record<string, string>;

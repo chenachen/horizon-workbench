@@ -11,6 +11,13 @@ impl Fixture {
     fn new() -> Self {
         let data = tempfile::tempdir().unwrap();
         let state = HostState::new(data.path().into()).unwrap();
+        {
+            let mut registry = state.registry.lock().unwrap();
+            registry.default_workspace_id = "workspace-a".into();
+            registry.workspaces = vec![json!({"id":"workspace-a","name":"A","projectIds":["project-a","project-a2"],"revision":1}), json!({"id":"workspace-b","name":"B","projectIds":["project-b"],"revision":1})];
+            registry.projects = vec![json!({"id":"project-a","workspaceId":"workspace-a"}),json!({"id":"project-a2","workspaceId":"workspace-a"}),json!({"id":"project-b","workspaceId":"workspace-b"})];
+        }
+        state.persist().unwrap();
         extensions::initialize(&state).unwrap();
         Self { data, state }
     }
@@ -32,33 +39,30 @@ impl Fixture {
     fn add(&self, id: &str, requires: Value) {
         self.edit(|registry|registry["records"][id]=json!({
             "manifest":{"id":id,"version":"1.0.0","runtime":{"kind":"declarative"},"requires":requires,"capabilities":[],"contributes":{}},
-            "revision":1,"installed":true,"enabledGlobal":true,"pausedGlobal":false,"projects":{},"activations":{},"stopping":{},"errors":{},"grants":[],"logs":[]
+            "revision":1,"installed":true,"enabledGlobal":true,"pausedGlobal":false,"workspaces":{},"activations":{},"stopping":{},"errors":{},"grants":[],"logs":[]
         }));
     }
 }
 
 #[test]
-fn project_override_cannot_enable_globally_disabled_extension() {
+fn workspace_override_enables_user_disabled_extension_for_all_members() {
     let fixture = Fixture::new();
     fixture.edit(|registry| {
         let record = &mut registry["records"]["horizon.git"];
         record["enabledGlobal"] = json!(false);
-        record["projects"]["project-a"] = json!({"policy":"enabled"});
+        record["workspaces"]["workspace-a"] = json!({"policy":"enabled"});
     });
-    assert_eq!(
-        extensions::extension_gate(&fixture.state, "horizon.git", Some("project-a"))
-            .unwrap_err()
-            .code,
-        "EXTENSION_DISABLED"
-    );
+    extensions::extension_gate(&fixture.state, "horizon.git", Some("project-a")).unwrap();
+    extensions::extension_gate(&fixture.state, "horizon.git", Some("project-a2")).unwrap();
+    assert_eq!(extensions::extension_gate(&fixture.state, "horizon.git", Some("project-b")).unwrap_err().code, "EXTENSION_DISABLED");
 }
 
 #[test]
-fn pause_survives_restart_and_does_not_pause_another_project() {
+fn workspace_pause_survives_restart_and_does_not_pause_another_workspace() {
     let fixture = Fixture::new();
     fixture.edit(|registry| {
         let record = &mut registry["records"]["horizon.git"];
-        record["projects"]["project-a"] = json!({"paused":true});
+        record["workspaces"]["workspace-a"] = json!({"paused":true});
         record["activations"] = json!({"project-a":"lease-a","project-b":"lease-b"});
     });
     assert_eq!(
@@ -86,19 +90,15 @@ fn pause_survives_restart_and_does_not_pause_another_project() {
 }
 
 #[test]
-fn global_pause_cannot_be_cleared_by_project_enabled_override() {
+fn workspace_resume_overrides_user_pause() {
     let fixture = Fixture::new();
     fixture.edit(|registry| {
         let record = &mut registry["records"]["horizon.git"];
         record["pausedGlobal"] = json!(true);
-        record["projects"]["project-a"] = json!({"paused":false,"policy":"enabled"});
+        record["workspaces"]["workspace-a"] = json!({"paused":false,"policy":"enabled"});
     });
-    assert_eq!(
-        extensions::extension_gate(&fixture.state, "horizon.git", Some("project-a"))
-            .unwrap_err()
-            .code,
-        "RESOURCE_BUSY"
-    );
+    extensions::extension_gate(&fixture.state, "horizon.git", Some("project-a")).unwrap();
+    assert_eq!(extensions::extension_gate(&fixture.state, "horizon.git", Some("project-b")).unwrap_err().code, "RESOURCE_BUSY");
 }
 
 #[test]
@@ -109,7 +109,7 @@ fn project_cleanup_failure_does_not_block_another_project() {
     });
     assert_eq!(extensions::extension_gate(&fixture.state, "horizon.git", Some("project-a")).unwrap_err().code, "RESOURCE_BUSY");
     extensions::extension_gate(&fixture.state, "horizon.git", Some("project-b")).unwrap();
-    fixture.edit(|registry| { registry["records"]["horizon.git"]["cleanupErrors"]["@app"] = json!("global cleanup failed"); });
+    fixture.edit(|registry| { registry["records"]["horizon.git"]["cleanupErrors"]["@all"] = json!("global cleanup failed"); });
     assert_eq!(extensions::extension_gate(&fixture.state, "horizon.git", Some("project-b")).unwrap_err().code, "RESOURCE_BUSY");
 }
 
@@ -129,11 +129,11 @@ fn missing_grant_is_rejected_before_activation() {
 }
 
 #[test]
-fn dependency_pause_blocks_consumer_in_only_the_same_project() {
+fn dependency_pause_blocks_consumer_in_only_the_same_workspace() {
     let fixture = Fixture::new();
     fixture.add("local.reader", json!({"horizon.git":"^0.1.0"}));
     fixture.edit(|registry| {
-        registry["records"]["horizon.git"]["projects"]["project-a"] = json!({"paused":true})
+        registry["records"]["horizon.git"]["workspaces"]["workspace-a"] = json!({"paused":true})
     });
     assert_eq!(
         extensions::extension_gate(&fixture.state, "local.reader", Some("project-a"))
@@ -223,9 +223,9 @@ fn startup_syncs_installed_builtin_theme_declarations_and_preserves_user_state()
             record["manifest"]["contributes"]["themes"][0]["light"]["background"] = json!("#abcdef");
             record["enabledGlobal"] = json!(false);
             record["pausedGlobal"] = json!(true);
-            record["projects"] = json!({"project-a":{"policy":"disabled","paused":true}});
+            record["workspaces"] = json!({"project-a":{"policy":"disabled","paused":true}});
             record["config"] = json!({"choice":"retained"});
-            record["projectConfig"] = json!({"project-a":{"choice":"project-retained"}});
+            record["workspaceConfig"] = json!({"project-a":{"choice":"project-retained"}});
             record["grants"] = json!(["preserved-grant"]);
         }
     });
@@ -234,7 +234,7 @@ fn startup_syncs_installed_builtin_theme_declarations_and_preserves_user_state()
     let after = fixture.registry();
     for id in &themes {
         assert_eq!(after["records"][id]["manifest"]["contributes"]["themes"], original["records"][id]["manifest"]["contributes"]["themes"]);
-        for field in ["enabledGlobal", "pausedGlobal", "projects", "config", "projectConfig", "grants", "installed", "builtin"] { assert_eq!(after["records"][id][field], before["records"][id][field], "{id} {field}"); }
+        for field in ["enabledGlobal", "pausedGlobal", "workspaces", "config", "workspaceConfig", "grants", "installed", "builtin"] { assert_eq!(after["records"][id][field], before["records"][id][field], "{id} {field}"); }
         let installed: Value = serde_json::from_slice(&fs::read(std::path::Path::new(after["records"][id]["packageDir"].as_str().unwrap()).join("manifest.json")).unwrap()).unwrap();
         assert_eq!(installed, after["records"][id]["manifest"]);
     }
@@ -245,7 +245,7 @@ fn startup_syncs_installed_builtin_theme_declarations_and_preserves_user_state()
 }
 
 #[test]
-fn startup_syncs_builtin_descriptions_without_replacing_capabilities_or_user_policy() {
+fn startup_syncs_builtin_presentation_without_replacing_capabilities_or_user_policy() {
     let fixture = Fixture::new();
     let original = fixture.registry();
     let ids: Vec<String> = original["records"].as_object().unwrap().keys().cloned().collect();
@@ -254,13 +254,14 @@ fn startup_syncs_builtin_descriptions_without_replacing_capabilities_or_user_pol
         for id in &ids {
             let record = &mut registry["records"][id];
             record["manifest"]["description"] = json!("旧内置说明");
-            record["manifest"]["name"] = json!("保留其他元数据");
+            record["manifest"]["name"] = json!("旧内置名称");
+            record["manifest"]["author"] = json!("保留其他元数据");
             record["manifest"]["capabilities"] = json!(["preserved-capability"]);
             record["enabledGlobal"] = json!(false);
             record["pausedGlobal"] = json!(true);
-            record["projects"] = json!({"project-a":{"policy":"disabled","paused":true}});
+            record["workspaces"] = json!({"project-a":{"policy":"disabled","paused":true}});
             record["config"] = json!({"choice":"retained"});
-            record["projectConfig"] = json!({"project-a":{"choice":"retained"}});
+            record["workspaceConfig"] = json!({"project-a":{"choice":"retained"}});
             record["grants"] = json!(["preserved-grant"]);
         }
     });
@@ -272,7 +273,7 @@ fn startup_syncs_builtin_descriptions_without_replacing_capabilities_or_user_pol
         expected_manifest["description"] = original["records"][id]["manifest"]["description"].clone();
         expected_manifest["name"] = original["records"][id]["manifest"]["name"].clone();
         assert_eq!(after["records"][id]["manifest"], expected_manifest, "{id}");
-        for field in ["enabledGlobal", "pausedGlobal", "projects", "config", "projectConfig", "grants", "installed", "builtin"] { assert_eq!(after["records"][id][field], before["records"][id][field], "{id} {field}"); }
+        for field in ["enabledGlobal", "pausedGlobal", "workspaces", "config", "workspaceConfig", "grants", "installed", "builtin"] { assert_eq!(after["records"][id][field], before["records"][id][field], "{id} {field}"); }
         let installed: Value = serde_json::from_slice(&fs::read(std::path::Path::new(after["records"][id]["packageDir"].as_str().unwrap()).join("manifest.json")).unwrap()).unwrap();
         assert_eq!(installed, expected_manifest);
     }

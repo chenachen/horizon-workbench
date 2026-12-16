@@ -410,14 +410,14 @@ interface ExtensionModule {
 
 | 方法 | params | data / 语义 |
 | --- | --- | --- |
-| `extension_list` | `{projectId?:Id}` | `{items:ExtensionState[]}` |
+| `extension_list` | `{projectId?:Id,workspaceId?:Id,scope?:"user"\|"workspace"}` | `{items:ExtensionState[],migration?:{conflicts:unknown[]}}` |
 | `extension_install_prepare` | `{packageSelectionToken}` | `{planId,digest,manifest,dependencies,permissions,downloadBytes:ByteCount}`；只校验 |
 | `extension_install_apply`*（start） | `{planId,digest,grantIds:string[]}` | progress；`ExtensionState`；失败保留旧版 |
-| `extension_enable`* | `{extensionId,scope:"global"\|"project",projectId?:Id,expectedRevision,enabled:boolean}` | `{status:"applied",state:ExtensionState}` 或 `{status:"needsStop",plan:ResourceStopPlan}`；needsStop 尚未改变启用意图 |
-| `extension_project_override`* | `{extensionId,projectId,expectedRevision,policy:"inherit"\|"enabled"\|"disabled"}` | 与 extension_enable 同返回；inherit 删除覆盖，不能复制当前全局值 |
-| `extension_resume`* | `{extensionId,scope:"global"\|"project",projectId?:Id,expectedRevision}` | `ExtensionState`；仅清除指定范围手动暂停标记，不重放任务或进程 |
+| `extension_enable`* | `{extensionId,scope:"user"\|"workspace",workspaceId?:Id,expectedRevision,enabled:boolean}` | `{status:"applied",state:ExtensionState}` 或 `{status:"needsStop",plan:ResourceStopPlan}`；needsStop 尚未改变启用意图 |
+| `extension_workspace_override`* | `{extensionId,scope:"workspace",workspaceId,expectedRevision,policy:"inherit"\|"enabled"\|"disabled"}` | 与 extension_enable 同返回；inherit 删除覆盖，不能复制当前用户值 |
+| `extension_resume`* | `{extensionId,scope:"user"\|"workspace",workspaceId?:Id,expectedRevision}` | `ExtensionState`；仅清除指定范围手动暂停标记，不重放任务或进程 |
 | `extension_activate`*（start） | `{extensionId,reason:{kind:"command"\|"view"\|"language"\|"launch",id:string}}` | `ExtensionState`；按依赖拓扑激活 |
-| `extension_stop_prepare` | `{extensionId,action:"pause"\|"disable"\|"uninstall",scope:"global"\|"project",projectId?:Id}` | `ResourceStopPlan` |
+| `extension_stop_prepare` | `{extensionId,action:"pause"\|"disable"\|"sleep"\|"uninstall"\|"inherit",scope:"user"\|"workspace",workspaceId?:Id}` | `ResourceStopPlan` |
 | `extension_stop_apply`*（start） | `{planId,digest,decisions:ResourceDecision[],deleteData:boolean}` | `{state:ExtensionState,resourcesReleased,uiReclaim}` |
 | `renderer_reload_prepare` | `{}` | `{planId,digest,canRestoreUndo:boolean,blockers:Id[]}` |
 | `renderer_reload_apply`* | `{planId,digest}` | `{newRendererEpoch}`；owned 进程保持，重绑订阅 |
@@ -428,8 +428,8 @@ interface ExtensionModule {
 interface ExtensionState {
   id: Id; revision: Revision; installedVersion: string | null;
   installState: "absent" | "installing" | "installed" | "updating" | "uninstalling" | "failed";
-  pausedGlobal: boolean; pausedProject: boolean; effectivePaused: boolean;
-  enabledGlobal: boolean; projectOverride: "inherit" | "enabled" | "disabled";
+  pausedUser: boolean; pausedWorkspace: boolean | null; effectivePaused: boolean;
+  enabledUser: boolean; workspaceId?: Id; workspaceName?: string; workspaceOverride: "inherit" | "enabled" | "disabled";
   effectiveEnabled: boolean;
   runState: "stopped" | "activating" | "active" | "sleeping" | "pausing" | "paused" | "failed" | "cleanupFailed";
   activationId?: Id; dependents: Id[]; ownedResourceCount: number;
@@ -438,9 +438,9 @@ interface ExtensionState {
 }
 ```
 
-暂停标记按全局/项目范围持久化，重启不清除；effectivePaused 由两者合成，extension_activate 遇有效暂停返回 RESOURCE_BUSY，遇禁用返回 EXTENSION_DISABLED。extension_resume 不改变禁用策略；解除项目暂停也不能绕过全局暂停。恢复后视图/命令可重新触发普通激活，但不自动重放用户任务。启动方案临时恢复经计划批准并持有租约，结束后按计划与期间用户修改记录恢复原状态。卸载的 scope 必须 global；项目覆盖的 expectedRevision 防止旧页面改写新策略。sleeping 是可按需唤醒状态，stopped+无暂停表示未激活。
+暂停标记按用户/工作区持久化，工作区显式值优先，缺省继承用户值。`extension_resume` 返回 `ExtensionState`，只恢复所选范围，不重放任务或进程。卸载 scope 必须 user，并停止所有工作区实例。用户启停携带 workspaceId 时，原子地清除该工作区启用和暂停覆盖，其他工作区覆盖保留；未携带时只修改用户默认值。inherit 接口也可删除工作区覆盖；expectedRevision 防止旧页面改写新策略。sleeping 可按需唤醒，stopped 且未暂停表示未激活。
 
-列表在指定项目下返回 effectiveEnabled；全局视图聚合实例并展示各项目状态，不能用单一 active 值抹掉多项目租约。全局禁用时 projectOverride=enabled 也不能激活。E02/E12 的停用不宣称内存零；native/QuickJS 进程退出与共享 WebView 模块回收分别验收。停用/卸载失败进入 cleanupFailed；安装记录只在停止成功后移除。
+列表按项目所属工作区（或显式 workspaceId、当前工作区）返回 effectiveEnabled；scope:user 返回用户默认值。工作区明确启用优先于用户停用。同一工作区策略相同，运行实例和租约仍按项目隔离。ResourceStopPlan 包含 scope、workspaceId、workspaceName 与 groups；每组列出 projectId 和 extensionIds（@app 仅表示应用实例），只停止实际受影响组。计划校验同时检查插件修订号、工作区成员、活动工作区、资源与文档变化。失败进入 cleanupFailed，保留原策略用于重试。
 
 ### 6.3 扩展宿主与策略桥的进程协议
 

@@ -11,15 +11,17 @@ use std::{
 };
 use tauri::{ipc::Channel, AppHandle, Emitter};
 mod presets;
+mod scope;
 mod syntax;
 mod language_servers;
 pub use syntax::read_grammar;
 pub use language_servers::{language_server_for_file, language_id_for_file};
 pub(crate) use language_servers::language_server_for_file_at_revision;
 include!(concat!(env!("OUT_DIR"), "/builtin_languages.rs"));
+use scope::{PolicyScope, workspace_for_project, workspace_name};
 
 pub fn resource_profile(state: &HostState, project: Option<&str>) -> Result<Value, HostError> {
-    presets::current(&read_registry(state)?, project)
+    presets::current(&read_registry(state)?, workspace_for_project(state, project).as_deref())
 }
 
 fn err(code: &str, message: impl Into<String>) -> HostError {
@@ -170,7 +172,7 @@ fn initial_record(manifest: Value, builtin: bool) -> Value {
         ]
         .contains(&id)
         || id.ends_with(".mist");
-    json!({"manifest":manifest,"revision":1,"installed":true,"enabledGlobal":enabled,"pausedGlobal":false,"projects":{},"activations":{},"errors":{},"grants":manifest["capabilities"],"builtin":builtin,"config":{},"projectConfig":{},"logs":[]})
+    json!({"manifest":manifest,"revision":1,"installed":true,"enabledGlobal":enabled,"pausedGlobal":false,"workspaces":{},"activations":{},"errors":{},"grants":manifest["capabilities"],"builtin":builtin,"config":{},"workspaceConfig":{},"logs":[]})
 }
 fn stored_registry(state: &HostState) -> Result<Option<Value>, HostError> {
     match fs::read(registry_path(state)) {
@@ -188,7 +190,7 @@ fn read_registry(state: &HostState) -> Result<Value, HostError> {
         r["packageDir"] = json!(package_dir);
         records.insert(manifest["id"].as_str().unwrap().to_string(), r);
     }
-    let registry = json!({"schemaVersion":1,"records":records});
+    let registry = json!({"schemaVersion":2,"records":records});
     write_registry(state, &registry)?;
     Ok(registry)
 }
@@ -223,8 +225,8 @@ fn sync_builtin_file(path: &Path, expected: &[u8]) -> Result<(), HostError> {
 }
 pub fn initialize(state: &HostState) -> Result<(), HostError> {
     let _guard = lock().lock().unwrap();
-    let mut registry = stored_registry(state)?.unwrap_or_else(|| json!({"schemaVersion":1,"records":{}}));
-    let mut changed = false;
+    let mut registry = stored_registry(state)?.unwrap_or_else(|| json!({"schemaVersion":2,"records":{}}));
+    let mut changed = scope::migrate(state, &mut registry)?;
     for embedded in builtin_manifests() {
         let id = str_param(&embedded, "id")?;
         let version = str_param(&embedded, "version")?;
@@ -348,14 +350,17 @@ fn current_scope<'a>(call: &'a Call) -> Option<&'a str> {
 fn key(project: Option<&str>) -> &str {
     project.unwrap_or("@app")
 }
+fn stop_key(project: Option<&str>) -> &str {
+    project.unwrap_or("@all")
+}
 fn cleanup_error<'a>(record: &'a Value, project: Option<&str>) -> Option<&'a str> {
     record["cleanupError"].as_str()
-        .or(record["cleanupErrors"]["@app"].as_str())
+        .or(record["cleanupErrors"]["@all"].as_str())
         .or(record["cleanupErrors"][key(project)].as_str())
 }
 fn set_cleanup_error(record: &mut Value, project: Option<&str>, message: Option<&str>) {
     if !record["cleanupErrors"].is_object() { record["cleanupErrors"] = json!({}); }
-    if let Some(message) = message { record["cleanupErrors"][key(project)] = json!(message); }
+    if let Some(message) = message { record["cleanupErrors"][stop_key(project)] = json!(message); }
     else if let Some(project) = project { record["cleanupErrors"].as_object_mut().unwrap().remove(project); }
     else { record["cleanupErrors"] = json!({}); record["cleanupError"] = Value::Null; }
 }
@@ -372,40 +377,44 @@ fn expected(r: &Value, params: &Value) -> Result<(), HostError> {
     }
     Ok(())
 }
-fn state_value(registry: &Value, id: &str, project: Option<&str>) -> Result<Value, HostError> {
+fn state_value(state: &HostState, registry: &Value, id: &str, project: Option<&str>) -> Result<Value, HostError> {
+    state_value_in(state, registry, id, project, workspace_for_project(state, project).as_deref())
+}
+fn state_value_in(state: &HostState, registry: &Value, id: &str, project: Option<&str>, workspace: Option<&str>) -> Result<Value, HostError> {
     let r = record(registry, id)?;
-    let p = project.and_then(|p| r["projects"].get(p));
+    let p = workspace.and_then(|id| r["workspaces"].get(id));
     let policy = p.and_then(|p| p["policy"].as_str()).unwrap_or("inherit");
     let paused_global = r["pausedGlobal"].as_bool().unwrap_or(false);
-    let paused_project = p.and_then(|p| p["paused"].as_bool()).unwrap_or(false);
-    let enabled = r["enabledGlobal"].as_bool().unwrap_or(false) && policy != "disabled";
+    let paused_project = p.and_then(|p| p["paused"].as_bool());
+    let (enabled, paused) = scope::policy(r, workspace);
     let activation = &r["activations"][key(project)];
     let installed = r["installed"].as_bool().unwrap_or(false);
     let dependents = dependents_of(registry, id);
-    let stopping = r["stopping"]["@app"] == true || r["stopping"][key(project)] == true;
+    let stopping = r["stopping"]["@all"] == true || r["stopping"][key(project)] == true;
     let runtime_error = cleanup_error(r, project).map(|message| json!({"code":"CLEANUP_FAILED","message":message})).unwrap_or_else(|| r["errors"]
         .get(key(project))
         .cloned()
         .unwrap_or(Value::Null));
-    let active_count = if project.is_some() {
-        usize::from(activation.is_string())
-    } else {
-        r["activations"].as_object().map(|a| a.len()).unwrap_or(0)
-    };
     let has_language_servers = r["manifest"]["contributes"]["languageServers"].as_array().is_some_and(|servers| !servers.is_empty());
-    let language_resources = crate::language_servers::resource_count(id, project);
-    let instances:Vec<Value>=r["activations"].as_object().into_iter().flatten().map(|(project,activation)|json!({"projectId":if project=="@app"{None}else{Some(project)},"activationId":activation,"runState":if has_language_servers && crate::language_servers::resource_count(id, (project != "@app").then_some(project.as_str())) == 0 { "stopped" } else { "active" }})).collect();
+    let instances: Vec<Value> = r["activations"].as_object().into_iter().flatten()
+        .filter(|(owner, _)| project.is_none_or(|id| id == owner.as_str())
+            && workspace.is_none_or(|id| workspace_for_project(state, Some(owner)).as_deref() == Some(id)))
+        .map(|(owner, activation)| json!({"projectId":if owner=="@app"{None}else{Some(owner)},"activationId":activation,"runState":if has_language_servers && crate::language_servers::resource_count(id, Some(owner)) == 0 {"stopped"} else {"active"}})).collect();
+    let active_count = instances.len();
+    let ready_count: usize = instances.iter().map(|instance| crate::extension_host::ready_count(id, Some(instance["projectId"].as_str().unwrap_or("@app")))).sum();
+    let resource_count: usize = instances.iter().map(|instance| crate::extension_host::resource_count(id, Some(instance["projectId"].as_str().unwrap_or("@app")))).sum();
+    let language_resources: usize = if has_language_servers { instances.iter().map(|instance| crate::language_servers::resource_count(id, Some(instance["projectId"].as_str().unwrap_or("@app")))).sum() } else { 0 };
     let run_state = if cleanup_error(r, project).is_some() {
         "cleanupFailed"
     } else if stopping {
         "pausing"
     } else if runtime_error.is_object() {
         "failed"
-    } else if paused_global || paused_project {
+    } else if paused {
         "paused"
     } else if active_count > 0
         && r["manifest"]["runtime"]["kind"] == "quickjs"
-        && crate::extension_host::ready_count(id, project) == 0
+        && ready_count == 0
     {
         "activating"
     } else if active_count > 0 && (!has_language_servers || language_resources > 0) {
@@ -416,7 +425,7 @@ fn state_value(registry: &Value, id: &str, project: Option<&str>) -> Result<Valu
         "stopped"
     };
     Ok(
-        json!({"id":id,"revision":r["revision"],"installedVersion":if installed {r["manifest"]["version"].clone()} else {Value::Null},"installState":if installed {"installed"} else {"absent"},"pausedGlobal":paused_global,"pausedProject":paused_project,"effectivePaused":paused_global||paused_project,"enabledGlobal":r["enabledGlobal"],"projectOverride":policy,"effectiveEnabled":enabled && installed,"runState":run_state,"activationId":activation,"dependents":dependents,"ownedResourceCount":if has_language_servers { language_resources } else if r["manifest"]["runtime"]["kind"]=="quickjs" { crate::extension_host::resource_count(id,project) } else { active_count },"instances":instances,"uiReclaim":if installed && r["manifest"]["runtime"]["kind"]=="trusted-main" {"retainedModule"} else {"released"},"manifest":r["manifest"],"error":runtime_error,"source":r["source"],"development":r["development"],"previousVersion":r["previous"]["manifest"]["version"]}),
+        json!({"id":id,"revision":r["revision"],"installedVersion":if installed {r["manifest"]["version"].clone()} else {Value::Null},"installState":if installed {"installed"} else {"absent"},"pausedUser":paused_global,"pausedWorkspace":paused_project,"effectivePaused":paused,"enabledUser":r["enabledGlobal"],"workspaceOverride":policy,"workspaceId":workspace,"workspaceName":workspace_name(state, workspace),"effectiveEnabled":enabled && installed,"runState":run_state,"activationId":activation,"dependents":dependents,"ownedResourceCount":if has_language_servers {language_resources} else if r["manifest"]["runtime"]["kind"]=="quickjs"{resource_count}else{active_count},"instances":instances,"uiReclaim":if installed && r["manifest"]["runtime"]["kind"]=="trusted-main" {"retainedModule"} else {"released"},"manifest":r["manifest"],"error":runtime_error,"source":r["source"],"development":r["development"],"previousVersion":r["previous"]["manifest"]["version"]}),
     )
 }
 pub fn manifest(state: &HostState, extension_id: &str) -> Result<Value, HostError> {
@@ -435,14 +444,14 @@ pub fn contribution_owner(state: &HostState, kind: &str, id: &str) -> Result<Str
 }
 
 /// One registry revision shared by queries in a single host request.
-pub(crate) struct RegistrySnapshot(Value);
-impl RegistrySnapshot {
-    pub(crate) fn read(state: &HostState) -> Result<Self, HostError> {
-        read_registry(state).map(Self)
+pub(crate) struct RegistrySnapshot<'a>(Value, &'a HostState);
+impl<'a> RegistrySnapshot<'a> {
+    pub(crate) fn read(state: &'a HostState) -> Result<Self, HostError> {
+        Ok(Self(read_registry(state)?, state))
     }
 
     pub(crate) fn gate(&self, id: &str, project: Option<&str>) -> Result<(), HostError> {
-        check_gate(&self.0, id, project, &mut BTreeSet::new())
+        check_gate(self.1, &self.0, id, project, &mut BTreeSet::new())
     }
 
     pub(crate) fn contribution(&self, kind: &str, id: &str) -> Result<(&str, &Value), HostError> {
@@ -459,15 +468,19 @@ impl RegistrySnapshot {
     }
 }
 fn check_gate(
+    state: &HostState,
     registry: &Value,
     id: &str,
     project: Option<&str>,
     visiting: &mut BTreeSet<String>,
 ) -> Result<(), HostError> {
+    check_gate_in(state, registry, id, project, workspace_for_project(state, project).as_deref(), visiting)
+}
+fn check_gate_in(state: &HostState, registry: &Value, id: &str, project: Option<&str>, workspace: Option<&str>, visiting: &mut BTreeSet<String>) -> Result<(), HostError> {
     if !visiting.insert(id.to_string()) {
         return Err(err("DEPENDENCY_UNAVAILABLE", "扩展依赖形成环"));
     }
-    let s = state_value(registry, id, project)?;
+    let s = state_value_in(state, registry, id, project, workspace)?;
     if s["runState"] == "cleanupFailed" {
         return Err(err(
             "RESOURCE_BUSY",
@@ -484,7 +497,7 @@ fn check_gate(
         return Err(err("RESOURCE_BUSY", format!("{id} 已暂停，请显式恢复")));
     }
     let r = record(registry, id)?;
-    if r["stopping"]["@app"] == true || r["stopping"][key(project)] == true {
+    if r["stopping"]["@all"] == true || r["stopping"][key(project)] == true {
         return Err(err("RESOURCE_BUSY", format!("{id} 正在停止")));
     }
     for cap in r["manifest"]["capabilities"]
@@ -510,7 +523,7 @@ fn check_gate(
                     format!("{id} 的依赖 {dep} 版本不满足 {range}"),
                 ));
             }
-            check_gate(registry, dep, project, visiting)?;
+            check_gate_in(state, registry, dep, project, workspace, visiting)?;
         }
     }
     visiting.remove(id);
@@ -523,13 +536,30 @@ pub fn extension_gate(
 ) -> Result<(), HostError> {
     RegistrySnapshot::read(state)?.gate(extension_id, project_id)
 }
+pub fn validate_workspace_move(state: &HostState, projects: &[String], workspace: &str) -> Result<(), HostError> {
+    let registry = read_registry(state)?;
+    for project in projects {
+        if workspace_for_project(state, Some(project)).as_deref() == Some(workspace) { continue; }
+        let resources = crate::projects::resources(Some(project));
+        for (id, record) in registry["records"].as_object().into_iter().flatten() {
+            if record["stopping"]["@all"] == true || record["stopping"][project] == true {
+                return Err(err("RESOURCE_BUSY", "插件正在停止或更新，请完成后再移动项目"));
+            }
+            let running = record["activations"][project].is_string() || resources.iter().any(|resource| resource["ownerExtensionId"] == *id);
+            if running && check_gate_in(state, &registry, id, Some(project), Some(workspace), &mut BTreeSet::new()).is_err() {
+                return Err(err("RESOURCE_BUSY", format!("目标工作区未启用运行中的 {}，请先休眠此项目再移动", record["manifest"]["name"].as_str().unwrap_or(id))));
+            }
+        }
+    }
+    Ok(())
+}
 pub fn activation_id(
     state: &HostState,
     id: &str,
     project: Option<&str>,
 ) -> Result<String, HostError> {
     let registry = read_registry(state)?;
-    check_gate(&registry, id, project, &mut BTreeSet::new())?;
+    check_gate(&state, &registry, id, project, &mut BTreeSet::new())?;
     record(&registry, id)?["activations"][key(project)]
         .as_str()
         .map(str::to_string)
@@ -546,6 +576,7 @@ pub fn acquire_launch_requirements(
     let mut ordered = Vec::new();
     let mut seen = BTreeSet::new();
     fn visit(
+        state: &HostState,
         registry: &Value,
         id: &str,
         project: &str,
@@ -555,19 +586,19 @@ pub fn acquire_launch_requirements(
         if !seen.insert(id.to_string()) {
             return Ok(());
         }
-        check_gate(registry, id, Some(project), &mut BTreeSet::new())?;
+        check_gate(state, registry, id, Some(project), &mut BTreeSet::new())?;
         for (dep, _) in record(registry, id)?["manifest"]["requires"]
             .as_object()
             .into_iter()
             .flatten()
         {
-            visit(registry, dep, project, seen, ordered)?;
+            visit(state, registry, dep, project, seen, ordered)?;
         }
         ordered.push(id.to_string());
         Ok(())
     }
     for id in ids {
-        visit(&registry, id, project, &mut seen, &mut ordered)?;
+        visit(state, &registry, id, project, &mut seen, &mut ordered)?;
     }
     let mut leases = Vec::new();
     for id in ordered {
@@ -627,7 +658,7 @@ pub async fn release_launch_requirements(
                 && r["directActivations"][project] != r["activations"][project]
                 && r["launchOrigins"][project]["policyRevision"].as_u64()
                     == Some(r["policyRevision"].as_u64().unwrap_or(0))
-                && r["stopping"]["@app"] != true
+                && r["stopping"]["@all"] != true
                 && r["stopping"][project] != true
             {
                 candidates.push((id.clone(), r["activations"][project].clone()));
@@ -1332,7 +1363,8 @@ fn transition(
     let mut registry = read_registry(state)?;
     let r = record_mut(&mut registry, id)?;
     if stopping
-        && (r["stopping"]["@app"] == true || r["stopping"][key(project)] == true)
+        && (r["stopping"]["@all"] == true || r["stopping"][key(project)] == true
+            || project.is_none() && r["stopping"].as_object().is_some_and(|scopes|scopes.values().any(|value|value==true)))
         && cleanup_error(r, project).is_none()
     {
         return Err(err("RESOURCE_BUSY", "扩展正在执行另一个停止或更新操作"));
@@ -1340,7 +1372,7 @@ fn transition(
     if !r["stopping"].is_object() {
         r["stopping"] = json!({});
     }
-    r["stopping"][key(project)] = json!(stopping);
+    r["stopping"][stop_key(project)] = json!(stopping);
     write_registry(state, &registry)?;
     changed(app, id, project);
     Ok(())
@@ -1425,7 +1457,7 @@ async fn stop_resources(id: &str, project: Option<&str>) -> Result<(), HostError
         .unwrap()
         .iter()
         .filter(|(_, owner)| {
-            owner.extension_id == id && (project.is_none() || owner.project_id.as_deref() == project)
+            owner.extension_id == id && project.is_none_or(|project| owner.project_id.as_deref().unwrap_or("@app") == project)
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -1450,7 +1482,7 @@ async fn stop_resources(id: &str, project: Option<&str>) -> Result<(), HostError
 fn stop_impact(state: &HostState, registry: &Value, ids: &[String], project: Option<&str>) -> Value {
     let documents = if ids.iter().any(|id| id == "horizon.editor") { state.dirty_documents(project) } else { vec![] };
     let requests: BTreeMap<String, String> = sdk_requests().lock().unwrap().iter()
-        .filter(|(_, request)| ids.contains(&request.extension_id) && project.is_none_or(|project| request.project_id.as_deref() == Some(project)))
+        .filter(|(_, request)| ids.contains(&request.extension_id) && project.is_none_or(|project| request.project_id.as_deref().unwrap_or("@app") == project))
         .map(|(request, owner)| (request.clone(), owner.extension_id.clone())).collect();
     let mut seen = BTreeSet::new();
     let resources: Vec<Value> = crate::projects::resources(project).into_iter().filter_map(|mut resource| {
@@ -1498,25 +1530,31 @@ fn validate_impact(state: &HostState, registry: &Value, plan: &Value, decisions:
     }
     Ok(())
 }
-fn begin_stop_targets<R: tauri::Runtime>(state: &HostState, app: &AppHandle<R>, ids: &[String], project: Option<&str>) -> Result<(), HostError> {
-    let _guard = lock().lock().unwrap();
-    let mut registry = read_registry(state)?;
+fn mark_stop_targets(registry: &mut Value, ids: &[String], project: Option<&str>) -> Result<(), HostError> {
     for id in ids {
-        let record = record(&registry, id)?;
-        if (record["stopping"]["@app"] == true || record["stopping"][key(project)] == true) && cleanup_error(record, project).is_none() {
+        let record = record(registry, id)?;
+        if (record["stopping"]["@all"] == true || record["stopping"][key(project)] == true
+            || project.is_none() && record["stopping"].as_object().is_some_and(|scopes|scopes.values().any(|value|value==true))) && cleanup_error(record, project).is_none() {
             return Err(err("RESOURCE_BUSY", "扩展正在执行另一个停止或更新操作"));
         }
     }
     for id in ids {
-        let record = record_mut(&mut registry, id)?;
+        let record = record_mut(registry, id)?;
         if !record["stopping"].is_object() { record["stopping"] = json!({}); }
-        record["stopping"][key(project)] = json!(true);
+        record["stopping"][stop_key(project)] = json!(true);
         if record["manifest"]["contributes"]["languageServers"].as_array().is_some_and(|servers| !servers.is_empty()) {
             // Captured prewarm requests queued behind this lifecycle operation
             // must not reactivate the just-stopped server when the lock opens.
             record["languageServerLifecycleRevision"] = json!(record["revision"].as_u64().unwrap_or(0) + 1);
         }
     }
+    Ok(())
+}
+#[cfg(all(test, unix))]
+fn begin_stop_targets<R: tauri::Runtime>(state: &HostState, app: &AppHandle<R>, ids: &[String], project: Option<&str>) -> Result<(), HostError> {
+    let _guard = lock().lock().unwrap();
+    let mut registry = read_registry(state)?;
+    mark_stop_targets(&mut registry, ids, project)?;
     write_registry(state, &registry)?;
     for id in ids { changed(app, id, project); }
     Ok(())
@@ -1548,15 +1586,65 @@ fn finish_document_stop(state: &HostState, app: &AppHandle, ids: &[String], plan
     for id in ids { state.release_extension_resources(id, plan["projectId"].as_str()); }
     Ok(())
 }
-fn prepare_stop(state: &HostState, registry: &Value, id: &str, action: &str, scope: &str, project: Option<&str>) -> Result<Value, HostError> {
+fn prepare_stop(state: &HostState, registry: &Value, id: &str, action: &str, target: &PolicyScope) -> Result<Value, HostError> {
     let record = record(registry, id)?;
-    if !["pause", "disable", "uninstall", "sleep"].contains(&action) { return Err(err("INVALID_ARGUMENT", "停止动作无效")); }
-    if action == "uninstall" && project.is_some() { return Err(err("INVALID_ARGUMENT", "卸载仅支持全局作用域")); }
+    if !["pause", "disable", "uninstall", "sleep", "inherit"].contains(&action) { return Err(err("INVALID_ARGUMENT", "停止动作无效")); }
+    if action == "uninstall" && target.workspace().is_some() { return Err(err("INVALID_ARGUMENT", "卸载会从用户的所有工作区移除插件")); }
+    if action == "inherit" && target.workspace().is_none() { return Err(err("INVALID_ARGUMENT", "使用用户设置仅适用于工作区")); }
     let dependents = dependents_of(registry, id);
     let ids: Vec<String> = dependents.iter().cloned().chain(std::iter::once(id.to_string())).collect();
-    let mut plan = stop_impact(state, registry, &ids, project);
-    for (field, value) in json!({"kind":"stop","extensionId":id,"action":action,"scope":scope,"projectId":project,"revision":record["revision"],"dependents":dependents}).as_object().unwrap() { plan[field] = value.clone(); }
+    let mut candidate = registry.clone();
+    for extension in &ids {
+        if action == "inherit" && extension != id { continue; }
+        scope::set_policy(record_mut(&mut candidate, extension)?, target, match action { "disable" | "uninstall" => "disabled", other => other });
+    }
+    let groups = scope::stop_groups(state, registry, &candidate, &ids, target, action == "sleep" || action == "uninstall");
+    let mut plan = scope::scoped_impact(state, registry, &ids, groups);
+    for (field, value) in target.fields(state).as_object().unwrap() { plan[field] = value.clone(); }
+    for (field, value) in json!({"kind":"stop","extensionId":id,"action":action,"revision":record["revision"],"dependents":dependents}).as_object().unwrap() { plan[field] = value.clone(); }
     Ok(save_plan(plan))
+}
+
+pub(super) fn validate_scoped_impact(state: &HostState, registry: &Value, plan: &Value, decisions: &[Value]) -> Result<(), HostError> {
+    PolicyScope::parse(state, plan)?;
+    if scope::membership(state) != plan["membership"] { return Err(err("STALE_VERSION", "工作区项目已变化，请重新检查影响")); }
+    for (id, revision) in plan["revisions"].as_object().into_iter().flatten() {
+        if record(registry, id)?["revision"] != *revision { return Err(err("STALE_VERSION", "扩展状态已变化，请重新检查影响")); }
+    }
+    for group in plan["groups"].as_array().into_iter().flatten() {
+        let selected: Vec<Value> = decisions.iter().filter(|decision|group["documents"].as_array().is_some_and(|documents|documents.iter().any(|doc|doc["documentId"]==decision["resourceId"]))).cloned().collect();
+        validate_impact(state, registry, group, &selected)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn execute_scoped_stop(state: &HostState, app: &AppHandle, plan: &Value, decisions: &[Value]) -> Result<(), HostError> {
+    let groups = plan["groups"].as_array().ok_or_else(||err("INVALID_ARGUMENT","缺少停止范围"))?;
+    {
+        let _guard = lock().lock().unwrap();
+        let mut registry = read_registry(state)?;
+        validate_scoped_impact(state, &registry, plan, decisions)?;
+        for group in groups {
+            let ids: Vec<String> = group["extensionIds"].as_array().unwrap().iter()
+                .filter_map(Value::as_str).map(str::to_owned).collect();
+            mark_stop_targets(&mut registry, &ids, group["projectId"].as_str())?;
+        }
+        write_registry(state, &registry)?;
+    }
+    for id in plan["extensionIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        changed(app, id, None);
+    }
+    let result: Result<(), HostError> = async { for group in groups {
+        let ids: Vec<String> = group["extensionIds"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect();
+        stop_targets(state, app, &ids, group["projectId"].as_str()).await?;
+        let selected: Vec<Value> = decisions.iter().filter(|decision|group["documents"].as_array().is_some_and(|documents|documents.iter().any(|doc|doc["documentId"]==decision["resourceId"]))).cloned().collect();
+        finish_document_stop(state, app, &ids, group, &selected)?;
+    } Ok(()) }.await;
+    if let Err(error) = &result { for group in groups {
+        let ids: Vec<String> = group["extensionIds"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect();
+        cleanup_failed(state, app, &ids, group["projectId"].as_str(), error)?;
+    } }
+    result
 }
 
 pub async fn dispatch(
@@ -1569,8 +1657,8 @@ pub async fn dispatch(
     let project = current_scope(&call);
     let id = p["extensionId"].as_str().unwrap_or("");
     let allowed_fields: &[&str] = match call.method.as_str() {
-        "extension_list" | "extension_preset_state" => &["projectId"],
-        "extension_preset_prepare" => &["profile", "scope", "projectId", "selectedIds"],
+        "extension_list" | "extension_preset_state" => &["projectId", "workspaceId", "scope"],
+        "extension_preset_prepare" => &["profile", "scope", "workspaceId", "selectedIds"],
         "extension_preset_apply" => &["planId", "digest", "decisions"],
         "extension_pick_package" | "extension_dev_pick" | "extension_developer_state" => &[],
         "extension_developer_mode" => &["enabled"],
@@ -1578,19 +1666,19 @@ pub async fn dispatch(
         "extension_install_apply" => &["planId", "digest", "grantIds"],
         "extension_restore"
         | "extension_dev_reload_prepare"
-        | "extension_config_get"
         | "extension_logs" => &["extensionId"],
+        "extension_config_get" => &["extensionId", "workspaceId"],
         "extension_enable" => &[
             "extensionId",
             "scope",
-            "projectId",
+            "workspaceId",
             "expectedRevision",
             "enabled",
         ],
-        "extension_project_override" => &["extensionId", "projectId", "expectedRevision", "policy"],
-        "extension_resume" => &["extensionId", "scope", "projectId", "expectedRevision"],
+        "extension_workspace_override" => &["extensionId", "scope", "workspaceId", "expectedRevision", "policy"],
+        "extension_resume" => &["extensionId", "scope", "workspaceId", "expectedRevision"],
         "extension_activate" => &["extensionId", "reason"],
-        "extension_stop_prepare" => &["extensionId", "action", "scope", "projectId"],
+        "extension_stop_prepare" => &["extensionId", "action", "scope", "workspaceId"],
         "extension_stop_apply" => &[
             "planId",
             "digest",
@@ -1602,13 +1690,13 @@ pub async fn dispatch(
         "extension_read_grammar" => &["extensionId", "scopeName"],
         "extension_sdk_call" => &["extensionId", "activationId", "method", "params"],
         "extension_report_error" => &["extensionId", "activationId", "message"],
-        "extension_config_set" => &["extensionId", "expectedRevision", "key", "value", "scope"],
+        "extension_config_set" => &["extensionId", "expectedRevision", "key", "value", "scope", "workspaceId"],
         "extension_rollback" => &["extensionId", "expectedRevision"],
         _ => return Err(err("NOT_FOUND", format!("未知扩展方法 {}", call.method))),
     };
     crate::protocol::allowed(p, allowed_fields)?;
     match call.method.as_str() {
-        "extension_preset_state" => presets::state(&state, p["projectId"].as_str().or(project)),
+        "extension_preset_state" => presets::state(&state, &PolicyScope::parse(&state, p)?),
         "extension_preset_prepare" => presets::prepare(&state, &call),
         "extension_preset_apply" => presets::apply(state.clone(), app.clone(), &call).await,
         "extension_developer_state" => {
@@ -1629,13 +1717,16 @@ pub async fn dispatch(
             let _guard = lock().lock().unwrap();
             let registry = read_registry(&state)?;
             let project = p["projectId"].as_str().or(project);
+            let workspace = if p["scope"] == "user" { None } else if let Some(id)=p["workspaceId"].as_str() {
+                if workspace_name(&state,Some(id)).is_none() { return Err(err("NOT_FOUND","工作区不存在")); } Some(id.to_string())
+            } else { workspace_for_project(&state,project) };
             let items: Result<Vec<_>, _> = registry["records"]
                 .as_object()
                 .unwrap()
                 .keys()
-                .map(|id| state_value(&registry, id, project))
+                .map(|id| state_value_in(&state, &registry, id, project, workspace.as_deref()))
                 .collect();
-            Ok(json!({"items":items?}))
+            Ok(json!({"items":items?,"migration":registry["scopeMigration"]}))
         }
         "extension_pick_package" => {
             let path = crate::picker::pick(&app, &call, crate::picker::Request::file()
@@ -1798,7 +1889,7 @@ pub async fn dispatch(
                 bump(&mut record);
                 registry["records"][id] = record;
                 write_registry(&state, &registry)?;
-                state_value(&registry, id, project)
+                state_value(&state, &registry, id, project)
             })();
             if result.is_err() {
                 let _ = fs::remove_dir_all(&staging);
@@ -1826,7 +1917,7 @@ pub async fn dispatch(
             let _guard = lock().lock().unwrap();
             let mut registry = read_registry(&state)?;
             if registry["records"][id]["installed"] == true {
-                return state_value(&registry, id, project);
+                return state_value(&state, &registry, id, project);
             }
             let m = builtin_manifests()
                 .into_iter()
@@ -1848,77 +1939,32 @@ pub async fn dispatch(
             registry["records"][id] = r;
             write_registry(&state, &registry)?;
             catalog_changed(&app, id);
-            state_value(&registry, id, project)
+            state_value(&state, &registry, id, project)
         }
-        "extension_enable" | "extension_project_override" | "extension_resume" => {
-            let target_project =
-                if call.method == "extension_project_override" || p["scope"] == "project" {
-                    Some(str_param(p, "projectId")?)
-                } else {
-                    None
-                };
-            if (call.method == "extension_enable" && p["enabled"] == false)
-                || (call.method == "extension_project_override" && p["policy"] == "disabled")
-            {
-                let registry = read_registry(&state)?;
-                expected(record(&registry, id)?, p)?;
-                return Ok(
-                    json!({"status":"needsStop","plan":prepare_stop(&state,&registry,id,"disable",if target_project.is_some(){"project"}else{"global"},target_project)?}),
-                );
-            }
+        "extension_enable" | "extension_workspace_override" | "extension_resume" => {
+            let target = PolicyScope::parse(&state, p)?;
+            let choice = if call.method == "extension_resume" { "resume" }
+                else if call.method == "extension_workspace_override" {
+                    if target.workspace().is_none() { return Err(err("INVALID_ARGUMENT","请选择工作区")); }
+                    let policy = str_param(p,"policy")?;
+                    if !["inherit","enabled","disabled"].contains(&policy) { return Err(err("INVALID_ARGUMENT","覆盖策略无效")); } policy
+                } else if p["enabled"] == true { "enabled" } else if p["enabled"] == false { "disabled" }
+                else { return Err(err("INVALID_ARGUMENT","enabled 须为布尔值")); };
             let _guard = lock().lock().unwrap();
             let mut registry = read_registry(&state)?;
-            let r = record_mut(&mut registry, id)?;
-            expected(r, p)?;
-            if r["stopping"]
-                .as_object()
-                .is_some_and(|scopes| scopes.values().any(|value| value == true))
-            {
-                return Err(err("RESOURCE_BUSY", "扩展正在停止或更新"));
+            expected(record(&registry,id)?,p)?;
+            if choice == "disabled" || choice == "inherit" {
+                return Ok(json!({"status":"needsStop","plan":prepare_stop(&state,&registry,id,if choice=="disabled" {"disable"} else {"inherit"},&target)?}));
             }
-            if r["installed"] != true {
-                return Err(err("EXTENSION_MISSING", "扩展已卸载"));
-            }
-            if let Some(project) = target_project {
-                if r["projects"].get(project).is_none() {
-                    r["projects"][project] = json!({});
-                }
-            }
-            if call.method == "extension_resume" {
-                if let Some(project) = target_project {
-                    r["projects"][project]["paused"] = json!(false);
-                } else {
-                    r["pausedGlobal"] = json!(false);
-                }
-            } else if call.method == "extension_project_override" {
-                let policy = str_param(p, "policy")?;
-                if !["inherit", "enabled", "disabled"].contains(&policy) {
-                    return Err(err("INVALID_ARGUMENT", "覆盖策略无效"));
-                }
-                if policy == "inherit" {
-                    r["projects"][target_project.unwrap()]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("policy");
-                } else {
-                    r["projects"][target_project.unwrap()]["policy"] = json!(policy);
-                }
-            } else if let Some(project) = target_project {
-                r["projects"][project]["policy"] = json!("enabled");
-            } else {
-                r["enabledGlobal"] = json!(true);
-            }
-            if !r["errors"].is_object() {
-                r["errors"] = json!({});
-            }
-            r["errors"]
-                .as_object_mut()
-                .unwrap()
-                .remove(key(target_project));
+            let r = record_mut(&mut registry,id)?;
+            if r["stopping"].as_object().is_some_and(|scopes|scopes.values().any(|value|value==true)) { return Err(err("RESOURCE_BUSY","扩展正在停止或更新")); }
+            if r["installed"] != true { return Err(err("EXTENSION_MISSING","扩展已卸载")); }
+            scope::set_policy(r,&target,choice);
+            if let Some(errors) = r["errors"].as_object_mut() { errors.retain(|project,_| !target.contains(&state,Some(project))); }
             bump_policy(r);
             write_registry(&state, &registry)?;
-            changed(&app, id, target_project);
-            let s = state_value(&registry, id, project)?;
+            changed(&app, id, None);
+            let s = state_value_in(&state, &registry, id, project, target.workspace())?;
             if call.method == "extension_resume" {
                 Ok(s)
             } else {
@@ -1928,7 +1974,7 @@ pub async fn dispatch(
         "extension_activate" => {
             let _guard = lock().lock().unwrap();
             let mut registry = read_registry(&state)?;
-            check_gate(&registry, id, project, &mut BTreeSet::new())?;
+            check_gate(&state, &registry, id, project, &mut BTreeSet::new())?;
             crate::protocol::allowed(&p["reason"], &["kind", "id"])?;
             let activation_event = format!(
                 "on{}:{}",
@@ -1997,117 +2043,49 @@ pub async fn dispatch(
                 r["directActivations"][key(project)] = r["activations"][key(project)].clone();
                 write_registry(&state, &registry)?;
             }
-            state_value(&registry, id, project)
+            state_value(&state, &registry, id, project)
         }
         "extension_stop_prepare" => {
-            let registry = read_registry(&state)?;
-            let target = if p["scope"] == "project" {
-                Some(str_param(p, "projectId")?)
-            } else {
-                None
-            };
-            prepare_stop(
-                &state,
-                &registry,
-                id,
-                str_param(p, "action")?,
-                p["scope"].as_str().unwrap_or("global"),
-                target,
-            )
+            let target=PolicyScope::parse(&state,p)?;
+            prepare_stop(&state,&read_registry(&state)?,id,str_param(p,"action")?,&target)
         }
         "extension_stop_apply" => {
-            let plan = get_plan(p, "stop")?;
-            let _plan_guard = PlanGuard::claim(&plan)?;
-            let id = str_param(&plan, "extensionId")?;
-            let target_project = plan["projectId"].as_str();
-            let registry = read_registry(&state)?;
-            let decisions = p["decisions"].as_array().ok_or_else(|| err("INVALID_ARGUMENT", "decisions 必须为数组"))?;
-            let dependents = plan["dependents"].as_array().cloned().unwrap_or_default();
-            if !dependents.is_empty() && p["stopDependents"] != true {
-                return Err(err("DEPENDENCY_UNAVAILABLE", "存在依赖扩展，需一并停止或取消"));
+            let plan=get_plan(p,"stop")?; let _plan_guard=PlanGuard::claim(&plan)?;
+            let target=PolicyScope::parse(&state,&plan)?;
+            let id=str_param(&plan,"extensionId")?;
+            let registry=read_registry(&state)?;
+            let decisions=p["decisions"].as_array().ok_or_else(||err("INVALID_ARGUMENT","decisions 必须为数组"))?;
+            if plan["dependents"].as_array().is_some_and(|ids|!ids.is_empty()) && p["stopDependents"]!=true { return Err(err("DEPENDENCY_UNAVAILABLE","存在依赖扩展，需一并停止或取消")); }
+            if json!(dependents_of(&registry,id))!=plan["dependents"] { return Err(err("STALE_VERSION","依赖关系已变化，请重新检查影响")); }
+            validate_scoped_impact(&state,&registry,&plan,decisions)?;
+            execute_scoped_stop(&state,&app,&plan,decisions).await?;
+            let _guard=lock().lock().unwrap(); let mut registry=read_registry(&state)?;
+            scope::clear_stopped(&mut registry,&plan,plan["action"]=="sleep");
+            for extension in plan["extensionIds"].as_array().unwrap().iter().filter_map(Value::as_str) {
+                let r=record_mut(&mut registry,extension)?;
+                if plan["action"]!="inherit" || extension==id {
+                    scope::set_policy(r,&target,match plan["action"].as_str().unwrap() { "disable"|"uninstall"=>"disabled", other=>other });
+                }
+                if extension==id && plan["action"]=="uninstall" {
+                    let packages=state.data_dir().join("extensions/packages").join(id);
+                    if packages.exists(){fs::remove_dir_all(packages).map_err(io)?;}
+                    r["installed"]=json!(false);
+                    if p["deleteData"]==true {
+                        r["config"]=json!({}); r["workspaceConfig"]=json!({});
+                        let storage=state.data_dir().join("extensions/storage").join(id);
+                        if storage.exists(){fs::remove_dir_all(storage).map_err(io)?;}
+                    }
+                }
+                append_log(r,&format!("{} ({})",plan["action"].as_str().unwrap(),target.kind()));
+                if plan["action"]=="sleep" {bump(r);} else {bump_policy(r);}
             }
-            if json!(dependents_of(&registry, id)) != plan["dependents"] { return Err(err("STALE_VERSION", "依赖关系已变化，请重新检查影响")); }
-            validate_impact(&state, &registry, &plan, decisions)?;
-            let ids: Vec<String> = plan["extensionIds"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect();
-            begin_stop_targets(&state, &app, &ids, target_project)?;
-            stop_targets(&state, &app, &ids, target_project).await?;
-            finish_document_stop(&state, &app, &ids, &plan, decisions)?;
-            let _guard = lock().lock().unwrap();
-            let mut registry = read_registry(&state)?;
-            for extension in &ids {
-                let r = record_mut(&mut registry, extension)?;
-                if let Some(project) = target_project {
-                    r["activations"].as_object_mut().unwrap().remove(project);
-                    if r["projects"].get(project).is_none() {
-                        r["projects"][project] = json!({});
-                    }
-                    if plan["action"] == "pause" {
-                        r["projects"][project]["paused"] = json!(true);
-                    } else if plan["action"] != "sleep" {
-                        r["projects"][project]["policy"] = json!("disabled");
-                    }
-                } else {
-                    r["activations"] = json!({});
-                    if plan["action"] == "pause" {
-                        r["pausedGlobal"] = json!(true);
-                    } else if plan["action"] != "sleep" {
-                        r["enabledGlobal"] = json!(false);
-                    }
-                }
-                if target_project.is_none() {
-                    r["sleeping"] = json!({"@app":plan["action"] == "sleep"});
-                } else if !r["sleeping"].is_object() {
-                    r["sleeping"] = json!({});
-                }
-                r["sleeping"][key(target_project)] = json!(plan["action"] == "sleep");
-                if extension == id && plan["action"] == "uninstall" {
-                    let packages = state.data_dir().join("extensions/packages").join(id);
-                    if packages.exists() {
-                        fs::remove_dir_all(packages).map_err(io)?;
-                    }
-                    r["installed"] = json!(false);
-                    if p["deleteData"] == true {
-                        r["config"] = json!({});
-                        r["projectConfig"] = json!({});
-                        let storage = state.data_dir().join("extensions/storage").join(id);
-                        if storage.exists() {
-                            fs::remove_dir_all(storage).map_err(io)?;
-                        }
-                    }
-                }
-                r["stopping"][key(target_project)] = json!(false);
-                if let Some(project) = target_project {
-                    for field in ["runLeases", "launchOrigins", "directActivations"] {
-                        if let Some(map) = r[field].as_object_mut() {
-                            map.remove(project);
-                        }
-                    }
-                } else {
-                    r["runLeases"] = json!({});
-                    r["launchOrigins"] = json!({});
-                    r["directActivations"] = json!({});
-                }
-                set_cleanup_error(r, target_project, None);
-                append_log(r, plan["action"].as_str().unwrap_or("stop"));
-                if plan["action"] == "sleep" {
-                    bump(r);
-                } else {
-                    bump_policy(r);
-                }
-            }
-            write_registry(&state, &registry)?;
-            consume_plan(&plan);
-            for extension in &ids {
-                if extension == id && plan["action"] == "uninstall" { catalog_changed(&app, id); }
-                else { changed(&app, extension, target_project); }
-            }
-            Ok(
-                json!({"state":state_value(&registry,id,project)?,"resourcesReleased":true,"uiReclaim":"retainedModule"}),
-            )
+            write_registry(&state,&registry)?; consume_plan(&plan);
+            for extension in plan["extensionIds"].as_array().unwrap().iter().filter_map(Value::as_str) { if extension == id && plan["action"] == "uninstall" { catalog_changed(&app, id); } else { changed(&app, extension, None); } }
+            Ok(json!({"state":state_value(&state,&registry,id,project)?,"resourcesReleased":true,"uiReclaim":"retainedModule"}))
         }
         "extension_entry" => {
             let registry = read_registry(&state)?;
-            check_gate(&registry, id, project, &mut BTreeSet::new())?;
+            check_gate(&state, &registry, id, project, &mut BTreeSet::new())?;
             let r = record(&registry, id)?;
             if r["activations"][key(project)] != p["activationId"] || !p["activationId"].is_string()
             {
@@ -2197,7 +2175,7 @@ pub async fn dispatch(
             bump(r);
             write_registry(&state, &registry)?;
             catalog_changed(&app, id);
-            state_value(&registry, id, project)
+            state_value(&state, &registry, id, project)
         }
         "extension_sdk_call" => sdk_call(state.clone(), app.clone(), &call).await,
         "extension_report_error" => {
@@ -2214,12 +2192,15 @@ pub async fn dispatch(
         "extension_config_get" => {
             let registry = read_registry(&state)?;
             let r = record(&registry, id)?;
+            let workspace=p["workspaceId"].as_str().map(str::to_string).or_else(||workspace_for_project(&state,project));
+            if workspace.is_some() && workspace_name(&state,workspace.as_deref()).is_none() {return Err(err("NOT_FOUND","工作区不存在"));}
             Ok(
-                json!({"revision":r["revision"],"global":r["config"],"project":project.and_then(|p|r["projectConfig"].get(p)),"schema":r["manifest"]["contributes"]["settings"]}),
+                json!({"revision":r["revision"],"user":r["config"],"workspace":workspace.as_deref().and_then(|id|r["workspaceConfig"].get(id)),"schema":r["manifest"]["contributes"]["settings"]}),
             )
         }
         "extension_config_set" => {
-            let target_project = {
+            let scope = PolicyScope::parse(&state, p)?;
+            {
                 let _guard = lock().lock().unwrap();
                 let mut registry = read_registry(&state)?;
                 let r = record_mut(&mut registry, id)?;
@@ -2243,15 +2224,11 @@ pub async fn dispatch(
                     return Err(err("INVALID_ARGUMENT", "设置值类型无效"));
                 }
                 language_servers::validate_setting(&r["manifest"], config_key, value)?;
-                let target = if p["scope"] == "project" {
-                    let project = project.ok_or_else(|| err("INVALID_ARGUMENT", "未选择项目"))?;
-                    if r["projectConfig"].get(project).is_none() {
-                        r["projectConfig"][project] = json!({});
-                    }
-                    &mut r["projectConfig"][project]
-                } else {
-                    &mut r["config"]
-                };
+                let target = if let Some(workspace)=scope.workspace() {
+                    if !r["workspaceConfig"].is_object() {r["workspaceConfig"]=json!({});}
+                    if !r["workspaceConfig"][workspace].is_object() {r["workspaceConfig"][workspace]=json!({});}
+                    &mut r["workspaceConfig"][workspace]
+                } else { &mut r["config"] };
                 if value.is_null() {
                     target.as_object_mut().unwrap().remove(config_key);
                 } else {
@@ -2262,10 +2239,18 @@ pub async fn dispatch(
                     r["languageServerLifecycleRevision"] = r["revision"].clone();
                 }
                 write_registry(&state, &registry)?;
-                (p["scope"] == "project").then(|| project.unwrap().to_owned())
-            };
-            crate::language_servers::stop_extension(id, target_project.as_deref()).await?;
-            changed(&app, id, target_project.as_deref());
+            }
+            if let Some(workspace) = scope.workspace() {
+                let projects: Vec<String> = state.registry.lock().unwrap().projects.iter()
+                    .filter(|p| p["workspaceId"] == workspace)
+                    .filter_map(|p| p["id"].as_str().map(str::to_owned)).collect();
+                for project in projects {
+                    crate::language_servers::stop_extension(id, Some(&project)).await?;
+                }
+            } else {
+                crate::language_servers::stop_extension(id, None).await?;
+            }
+            changed(&app, id, None);
             Ok(json!({"saved":true}))
         }
         "extension_logs" => {
@@ -2282,7 +2267,7 @@ async fn sdk_call(state: Arc<HostState>, app: AppHandle, call: &Call) -> Result<
     let id = str_param(p, "extensionId")?;
     let project = current_scope(call);
     let registry = read_registry(&state)?;
-    check_gate(&registry, id, project, &mut BTreeSet::new())?;
+    check_gate(&state, &registry, id, project, &mut BTreeSet::new())?;
     let r = record(&registry, id)?;
     if r["activations"][key(project)] != p["activationId"] || !p["activationId"].is_string() {
         return Err(err("STALE_SCOPE", "扩展租约已撤销"));
@@ -2305,8 +2290,8 @@ async fn sdk_call(state: Arc<HostState>, app: AppHandle, call: &Call) -> Result<
                 .as_array()
                 .and_then(|defs| defs.iter().find(|d| d["key"] == config_key))
                 .ok_or_else(|| err("INVALID_ARGUMENT", "设置未声明"))?;
-            Ok(project
-                .and_then(|project| r["projectConfig"][project].get(config_key))
+            Ok(workspace_for_project(&state, project).as_deref()
+                .and_then(|workspace| r["workspaceConfig"][workspace].get(config_key))
                 .or(r["config"].get(config_key))
                 .cloned()
                 .unwrap_or_else(|| definition["default"].clone()))
@@ -2489,8 +2474,8 @@ mod cleanup_failure_tests {
     use tauri::Listener;
 
     fn policy_snapshot(record: &Value) -> Value {
-        let fields = ["installed", "enabledGlobal", "pausedGlobal", "projects", "activations",
-            "policyRevision", "manifest", "grants", "config", "projectConfig"];
+        let fields = ["installed", "enabledGlobal", "pausedGlobal", "workspaces", "activations",
+            "policyRevision", "manifest", "grants", "config", "workspaceConfig"];
         Value::Object(fields.into_iter().map(|field| (field.to_string(), record[field].clone())).collect())
     }
 
@@ -2511,9 +2496,9 @@ mod cleanup_failure_tests {
         let mut registry = read_registry(&state).unwrap();
         let mut record = initial_record(manifest.clone(), false);
         record["activations"] = json!({project:activation,"cleanup-test-project-b":"other-activation"});
-        record["projects"] = json!({project:{"policy":"inherit","paused":false},"cleanup-test-project-b":{"policy":"disabled","paused":true}});
+        record["workspaces"] = json!({"workspace-a":{"policy":"inherit","paused":false},"workspace-b":{"policy":"disabled","paused":true}});
         record["config"] = json!({"retained":"global"});
-        record["projectConfig"] = json!({project:{"retained":"project"}});
+        record["workspaceConfig"] = json!({"workspace-a":{"retained":"workspace"}});
         record["policyRevision"] = json!(7);
         let original_policy = policy_snapshot(&record);
         registry["records"][&id] = record;
@@ -2521,7 +2506,7 @@ mod cleanup_failure_tests {
         let worker = StalledDeactivateSession::start(&id, &activation, project, manifest).unwrap();
         let pid = worker.pid();
         let ids = vec![id.clone()];
-        let before = state_value(&read_registry(&state).unwrap(), &id, Some(project)).unwrap();
+        let before = state_value(&state, &read_registry(&state).unwrap(), &id, Some(project)).unwrap();
         assert_eq!(before["runState"], "active");
         assert_eq!(before["activationId"], activation);
         assert_eq!(before["ownedResourceCount"], 1);
@@ -2530,7 +2515,7 @@ mod cleanup_failure_tests {
         worker.fail_next_terminate();
         begin_stop_targets(&state, handle, &ids, Some(project)).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), json!({"extensionId":id,"projectId":project}));
-        let pausing = state_value(&read_registry(&state).unwrap(), &id, Some(project)).unwrap();
+        let pausing = state_value(&state, &read_registry(&state).unwrap(), &id, Some(project)).unwrap();
         assert_eq!(pausing["runState"], "pausing");
         assert_eq!(pausing["activationId"], activation);
         assert_eq!(pausing["ownedResourceCount"], 1);
@@ -2540,7 +2525,7 @@ mod cleanup_failure_tests {
         assert_eq!(failure.code, "CLEANUP_FAILED");
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), json!({"extensionId":id,"projectId":project}));
         let failed_registry = read_registry(&state).unwrap();
-        let failed = state_value(&failed_registry, &id, Some(project)).unwrap();
+        let failed = state_value(&state, &failed_registry, &id, Some(project)).unwrap();
         assert_eq!(failed["runState"], "cleanupFailed");
         assert_eq!(failed["error"]["code"], "CLEANUP_FAILED");
         assert_eq!(failed["activationId"], activation);
@@ -2585,7 +2570,7 @@ mod failure_privacy_tests {
         let mut record = initial_record(json!({"id":"local.failure-test","version":"0.1.0","runtime":{"kind":kind},"capabilities":[],"contributes":{}}), false);
         record["activations"] = json!({"project-a":"lease-a","project-b":"lease-b"});
         record["config"] = json!({"retained":true});
-        record["projectConfig"] = json!({"project-b":{"retained":true}});
+        record["workspaceConfig"] = json!({"project-b":{"retained":true}});
         registry["records"]["local.failure-test"] = record;
         write_registry(&state, &registry).unwrap();
         (directory, state)
@@ -2637,7 +2622,7 @@ mod failure_privacy_tests {
         let record = &mut registry["records"]["local.failure-test"];
         record["enabledGlobal"] = json!(false);
         record["pausedGlobal"] = json!(true);
-        record["projects"] = json!({"project-a":{"policy":"disabled","paused":true}});
+        record["workspaces"] = json!({"project-a":{"policy":"disabled","paused":true}});
         record["grants"] = json!(["storage"]);
         record["errors"] = json!({"project-a":{"code":"EXTENSION_FAILED","message":PRIVATE_ERROR}});
         record["logs"] = json!([
@@ -2651,7 +2636,7 @@ mod failure_privacy_tests {
         let registry = read_registry(&state).unwrap();
         let after = &registry["records"]["local.failure-test"];
         assert_private_error_absent(&after.to_string());
-        for field in ["enabledGlobal", "pausedGlobal", "projects", "grants", "config", "projectConfig", "manifest", "installed"] {
+        for field in ["enabledGlobal", "pausedGlobal", "workspaces", "grants", "config", "workspaceConfig", "manifest", "installed"] {
             assert_eq!(after[field], before[field], "migration changed {field}");
         }
         assert_eq!(after["logs"][0]["message"], "实例按需激活");

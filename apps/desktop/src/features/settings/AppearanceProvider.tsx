@@ -23,7 +23,7 @@ const builtinAppearanceChange = appearancePackageChanges(builtinPackages);
 export const appearanceTarget = (): AppearanceTarget => ({ kind: 'global' });
 export const windowGeometry = () => ({ width: window.innerWidth, height: window.innerHeight, scale: window.devicePixelRatio });
 const readAppearance = () => call<AppearanceSnapshot>('appearance_get', { target: appearanceTarget(), windowGeometry: windowGeometry() });
-export function AppearanceProvider({ onError, children }: { onError?: (error: unknown) => void; children: ReactNode }) {
+export function AppearanceProvider({ workspaceId, onError, children }: { workspaceId?: string; onError?: (error: unknown) => void; children: ReactNode }) {
   const { settings } = useSettings();
   const [snapshot, setSnapshot] = useState<AppearanceSnapshot | null>(null);
   const [extensions, setExtensions] = useState<ExtensionState[]>([]);
@@ -40,7 +40,7 @@ export function AppearanceProvider({ onError, children }: { onError?: (error: un
     const next = await readAppearance();
     if (current !== generation.current) return;
     setSnapshot(next);
-  }, []);
+  }, [workspaceId]);
   const setGeometry = useCallback((key: GeometryKey, value: number) => {
     const pending = geometryQueue.current.then(async () => {
       try {
@@ -72,7 +72,7 @@ export function AppearanceProvider({ onError, children }: { onError?: (error: un
     const unsubscribe = nativeAvailable() ? subscribePluginChanges((event, refreshScope) => {
       if (affectsAppearance(event)) void refreshPackages(refreshScope).catch(reportError);
     }) : undefined;
-    if (nativeAvailable()) void refreshPackages(refreshPlugins).catch(reportError);
+    if (nativeAvailable()) void refreshPackages(() => refreshPlugins(undefined, true)).catch(reportError);
     let timer: ReturnType<typeof setTimeout>;
     const resized = () => { clearTimeout(timer); timer = setTimeout(() => void refresh().catch(error => errorRef.current?.(error)), 100); };
     window.addEventListener('resize', resized);

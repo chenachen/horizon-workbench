@@ -21,22 +21,22 @@
 .plugin-toolbar select,.plugin-runtime-heading select,.plugin-settings-page .plugin-config-scope select{appearance:none;-webkit-appearance:none;padding-right:28px;background-image:linear-gradient(45deg,transparent 50%,var(--h-muted) 50%),linear-gradient(135deg,var(--h-muted) 50%,transparent 50%);background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}
 .plugin-dialog[data-kind=stop]>.plugin-actions>button.plugin-danger{background:var(--h-accent,#3667a8);border-color:transparent;color:var(--h-on-accent,#fff)}
 .plugin-dialog[data-kind=uninstall]>.plugin-actions>button.plugin-danger{background:var(--h-red,#b83a47);border-color:transparent;color:light-dark(#fff,#3f111c)}
-
-.plugin-scope-notice {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 10px 12px;
-  font-size: 12px;
-  scroll-margin-block: 58px 10px;
-}
-.plugin-scope-notice > span { flex: 1 1 240px; min-width: 0; }
-.plugin-scope-notice button { padding: 5px 9px; font-size: inherit; }
-.plugin-detail > .plugin-scope-notice { margin-top: 12px; }
-.plugin-runtime article:has(> .plugin-scope-notice) { flex-wrap: wrap; }
-.plugin-runtime .plugin-scope-notice { flex: 1 1 100%; }
-@media (max-width: 420px), (max-height: 280px) {
-  .plugin-scope-notice { gap: 4px; padding: 6px; line-height: 1.4; scroll-margin-block: 44px 4px; }
-  .plugin-scope-notice button { min-height: 26px; padding: 4px; }
-}
+.plugin-center .plugin-title-link { display: inline; min-height: 0; padding: 0; border: 0; border-radius: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.plugin-center .plugin-title-link:hover { color: var(--h-accent); text-decoration: underline; text-underline-offset: 3px; }
+.plugin-policy-actions { display: inline-flex; align-items: stretch; flex-shrink: 0; }
+.plugin-center .plugin-policy-actions > button { display: inline-flex; align-items: center; justify-content: center; height: 26px; min-height: 26px; padding: 0 8px; border: 0; border-radius: 4px; font-size: 11px; line-height: 1; cursor: pointer; }
+.plugin-center .plugin-policy-actions > .plugin-manage { width: 26px; padding: 0; background: transparent; color: var(--h-muted); }
+.plugin-center .plugin-policy-actions > .plugin-manage:hover,.plugin-center .plugin-policy-actions > .plugin-manage[aria-expanded=true] { background: var(--h-high,var(--h-low)); color: var(--h-ink); }
+.plugin-center .plugin-enable-split { border-radius: 4px; background: var(--h-accent); }
+.plugin-center .plugin-enable-split > button { background: transparent; color: var(--h-on-accent,#fff); border-radius: 0; }
+.plugin-center .plugin-enable-split > .plugin-enable-main { border-radius: 4px 0 0 4px; padding: 0 9px; }
+.plugin-center .plugin-enable-split > .plugin-manage { width: 23px; border-left: 1px solid #ffffff45; border-radius: 0 4px 4px 0; background: transparent; color: var(--h-on-accent,#fff); }
+.plugin-center .plugin-enable-split > button:hover,.plugin-center .plugin-enable-split > .plugin-manage[aria-expanded=true] { background: #ffffff1f; color: var(--h-on-accent,#fff); }
+.plugin-policy-options { position: fixed; z-index: 1000; width: 172px; max-width: calc(100vw - 16px); box-sizing: border-box; padding: 4px; border: 1px solid var(--h-line); border-radius: 5px; background: var(--h-surface); color: var(--h-ink); box-shadow: 0 5px 18px #0002; }
+.plugin-policy-options > button { display: block; width: 100%; min-height: 28px; padding: 5px 8px; border: 0; border-radius: 3px; background: transparent; color: inherit; font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.plugin-policy-options > button:hover,.plugin-policy-options > button:focus-visible { background: var(--h-high,var(--h-low)); outline: none; }
+.plugin-policy-options > button:disabled { opacity: .4; cursor: default; background: transparent; }
+.plugin-scope-description { font-size: 12px; color: var(--h-muted); line-height: 1.5; }
+.plugin-scope-description strong { color: var(--h-ink); font-weight: 500; }
+.plugin-workspace-context { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--h-muted); }
+.plugin-card-foot { flex-wrap: wrap; gap: 8px; }

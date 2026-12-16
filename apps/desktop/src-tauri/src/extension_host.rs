@@ -520,7 +520,7 @@ pub async fn stop(id: &str, project: Option<&str>) -> Result<(), HostError> {
         .values()
         .filter(|session| {
             session.extension_id == id
-                && project.is_none_or(|project| session.project_id.as_deref() == Some(project))
+                && project.is_none_or(|project| session.project_id.as_deref().unwrap_or("@app") == project)
         })
         .cloned()
         .collect();
@@ -535,7 +535,7 @@ pub async fn stop_project(project: &str) -> Result<(), HostError> {
         .lock()
         .unwrap()
         .values()
-        .filter(|session| session.project_id.as_deref() == Some(project))
+        .filter(|session| session.project_id.as_deref().unwrap_or("@app") == project)
         .cloned()
         .collect();
     stop_sessions(targets).await
@@ -547,7 +547,7 @@ pub fn resource_count(id: &str, project: Option<&str>) -> usize {
         .values()
         .filter(|session| {
             session.extension_id == id
-                && project.is_none_or(|project| session.project_id.as_deref() == Some(project))
+                && project.is_none_or(|project| session.project_id.as_deref().unwrap_or("@app") == project)
                 && !session.closed.load(Ordering::Acquire)
         })
         .count()
@@ -559,7 +559,7 @@ pub fn ready_count(id: &str, project: Option<&str>) -> usize {
         .values()
         .filter(|session| {
             session.extension_id == id
-                && project.is_none_or(|project| session.project_id.as_deref() == Some(project))
+                && project.is_none_or(|project| session.project_id.as_deref().unwrap_or("@app") == project)
                 && session.ready.load(Ordering::Acquire)
                 && !session.stopping.load(Ordering::Acquire)
                 && !session.closed.load(Ordering::Acquire)
@@ -567,7 +567,7 @@ pub fn ready_count(id: &str, project: Option<&str>) -> usize {
         .count()
 }
 pub fn resources(project: Option<&str>) -> Vec<Value> {
-    sessions().lock().unwrap().values().filter(|session|project.is_none_or(|project|session.project_id.as_deref()==Some(project))&&!session.closed.load(Ordering::Acquire)).map(|session|json!({"resourceId":format!("extension-runtime:{}",session.activation_id),"ownerExtensionId":session.extension_id,"activationId":session.activation_id,"projectId":session.project_id,"kind":"extensionRuntime","state":if session.stopping.load(Ordering::Acquire){"stopping"}else{"running"},"pid":session.child.lock().unwrap().id(),"actions":["stop"],"label":format!("{} · QuickJS",session.extension_id)})).collect()
+    sessions().lock().unwrap().values().filter(|session|project.is_none_or(|project|session.project_id.as_deref().unwrap_or("@app")==project)&&!session.closed.load(Ordering::Acquire)).map(|session|json!({"resourceId":format!("extension-runtime:{}",session.activation_id),"ownerExtensionId":session.extension_id,"activationId":session.activation_id,"projectId":session.project_id,"kind":"extensionRuntime","state":if session.stopping.load(Ordering::Acquire){"stopping"}else{"running"},"pid":session.child.lock().unwrap().id(),"actions":["stop"],"label":format!("{} · QuickJS",session.extension_id)})).collect()
 }
 
 async fn stop_activation(call: &Call) -> Response {

@@ -113,13 +113,13 @@ pub(super) fn validate_contributions(manifest: &Value) -> Result<(), HostError> 
     Ok(())
 }
 
-fn language_for_path(registry: &Value, project: &str, path: &Path) -> Option<String> {
+fn language_for_path(state: &HostState, registry: &Value, project: &str, path: &Path) -> Option<String> {
     let filename = path.file_name()?.to_str()?;
     let lower = filename.to_lowercase();
     let mut matched = None;
     let mut match_length = 0;
     for (id, package) in registry["records"].as_object().into_iter().flatten() {
-        if check_gate(registry, id, Some(project), &mut BTreeSet::new()).is_err() {
+        if check_gate(state, registry, id, Some(project), &mut BTreeSet::new()).is_err() {
             continue;
         }
         for language in package["manifest"]["contributes"]["languages"]
@@ -154,12 +154,11 @@ pub fn language_id_for_file(
     project: &str,
     path: &Path,
 ) -> Result<Option<String>, HostError> {
-    Ok(language_for_path(&read_registry(state)?, project, path))
+    Ok(language_for_path(state, &read_registry(state)?, project, path))
 }
 
-fn setting<'a>(package: &'a Value, project: &str, name: &str) -> Option<&'a Value> {
-    package["projectConfig"][project]
-        .get(name)
+fn setting<'a>(package: &'a Value, workspace: Option<&str>, name: &str) -> Option<&'a Value> {
+    workspace.and_then(|id| package["workspaceConfig"][id].get(name))
         .filter(|value| !value.is_null())
         .or_else(|| package["config"].get(name).filter(|value| !value.is_null()))
         .or_else(|| {
@@ -170,9 +169,9 @@ fn setting<'a>(package: &'a Value, project: &str, name: &str) -> Option<&'a Valu
         })
 }
 
-fn configure(package: &Value, project: &str, mut server: Value) -> Result<Value, HostError> {
+fn configure(package: &Value, workspace: Option<&str>, mut server: Value) -> Result<Value, HostError> {
     let id = str_param(&server, "id")?.to_owned();
-    if let Some(value) = setting(package, project, &format!("server.{id}.command")) {
+    if let Some(value) = setting(package, workspace, &format!("server.{id}.command")) {
         let command = value
             .as_str()
             .ok_or_else(|| err("INVALID_ARGUMENT", "语言服务器程序设置必须是字符串"))?;
@@ -183,7 +182,7 @@ fn configure(package: &Value, project: &str, mut server: Value) -> Result<Value,
             server["command"] = json!(command);
         }
     }
-    if let Some(value) = setting(package, project, &format!("server.{id}.args")) {
+    if let Some(value) = setting(package, workspace, &format!("server.{id}.args")) {
         let text = value
             .as_str()
             .ok_or_else(|| err("INVALID_ARGUMENT", "语言服务器参数设置必须是 JSON 数组文本"))?;
@@ -319,7 +318,7 @@ pub(crate) fn language_server_for_file_at_revision(
 ) -> Result<Value, HostError> {
     let _guard = lock().lock().unwrap();
     let mut registry = read_registry(state)?;
-    let language = language_for_path(&registry, project, path)
+    let language = language_for_path(state, &registry, project, path)
         .ok_or_else(|| err("LANGUAGE_SERVER_UNAVAILABLE", "此文件没有已启用的语言声明"))?;
     let mut chosen = None;
     for (id, package) in registry["records"].as_object().into_iter().flatten() {
@@ -335,7 +334,7 @@ pub(crate) fn language_server_for_file_at_revision(
             {
                 continue;
             }
-            match check_gate(&registry, id, Some(project), &mut BTreeSet::new()) {
+            match check_gate(state, &registry, id, Some(project), &mut BTreeSet::new()) {
                 Ok(()) => {}
                 Err(error) if server_id.is_some() => return Err(error),
                 Err(_) => continue,
@@ -351,7 +350,7 @@ pub(crate) fn language_server_for_file_at_revision(
             }
             chosen = Some((
                 id.clone(),
-                configure(package, project, declaration.clone())?,
+                configure(package, super::workspace_for_project(state, Some(project)).as_deref(), declaration.clone())?,
             ));
             break;
         }
@@ -450,13 +449,18 @@ mod tests {
     }
 
     #[test]
-    fn resolution_applies_project_config_and_preserves_one_activation_per_project() {
+    fn resolution_applies_workspace_config_and_preserves_one_activation_per_project() {
         let data = tempfile::tempdir().unwrap();
         let state = HostState::new(data.path().into()).unwrap();
         let mut package = super::super::initial_record(manifest(), false);
         package["config"] =
             json!({"server.example.command":"global-lsp", "server.example.args":"[\"--global\"]"});
-        package["projectConfig"] = json!({"project-a":{"server.example.command":"project-lsp", "server.example.args":"[\"--project\",\"中文\"]"}});
+        state.registry.lock().unwrap().projects.extend([
+            json!({"id":"project-a","workspaceId":"workspace-a"}),
+            json!({"id":"sibling","workspaceId":"workspace-a"}),
+            json!({"id":"project-b","workspaceId":"workspace-b"}),
+        ]);
+        package["workspaceConfig"] = json!({"workspace-a":{"server.example.command":"project-lsp", "server.example.args":"[\"--project\",\"中文\"]"}});
         write_registry(&state, &json!({"records":{"local.semantic":package}})).unwrap();
         let path = Path::new("/project/main.example");
         let first = language_server_for_file(&state, "project-a", path, None).unwrap();
@@ -464,18 +468,24 @@ mod tests {
         let other = language_server_for_file(&state, "project-b", path, None).unwrap();
         assert_eq!(first["server"]["command"], "project-lsp");
         assert_eq!(first["server"]["args"], json!(["--project", "中文"]));
+        let sibling = language_server_for_file(&state, "sibling", path, None).unwrap();
+        assert_eq!(sibling["server"], first["server"]);
+        assert_ne!(sibling["activationId"], first["activationId"]);
         assert_eq!(first["activationId"], again["activationId"]);
         assert_ne!(first["activationId"], other["activationId"]);
         assert_eq!(other["server"]["command"], "global-lsp");
         let mut registry = read_registry(&state).unwrap();
-        registry["records"]["local.semantic"]["projects"]["project-a"] = json!({"paused":true});
+        registry["records"]["local.semantic"]["workspaces"]["workspace-a"] = json!({"paused":true});
         write_registry(&state, &registry).unwrap();
         assert!(language_server_for_file(&state, "project-a", path, None).is_err());
+        assert!(language_server_for_file(&state, "sibling", path, None).is_err());
         language_server_for_file(&state, "project-b", path, None).unwrap();
     }
 
     #[test]
     fn language_resolution_uses_exact_filename_then_longest_suffix() {
+        let data = tempfile::tempdir().unwrap();
+        let state = HostState::new(data.path().into()).unwrap();
         let mut package = super::super::initial_record(manifest(), false);
         package["manifest"]["contributes"]["languages"] = json!([
             {"id":"example","extensions":[".example"]},
@@ -484,11 +494,11 @@ mod tests {
         ]);
         let registry = json!({"records":{"local.semantic":package}});
         assert_eq!(
-            language_for_path(&registry, "p", Path::new("main.D.EXAMPLE")).as_deref(),
+            language_for_path(&state, &registry, "p", Path::new("main.D.EXAMPLE")).as_deref(),
             Some("definition")
         );
         assert_eq!(
-            language_for_path(&registry, "p", Path::new("Config.example")).as_deref(),
+            language_for_path(&state, &registry, "p", Path::new("Config.example")).as_deref(),
             Some("config")
         );
     }
@@ -558,22 +568,24 @@ mod tests {
 
     #[test]
     fn global_sleep_is_visible_in_project_state_until_that_project_wakes() {
+        let data = tempfile::tempdir().unwrap();
+        let state = HostState::new(data.path().into()).unwrap();
         let mut package = super::super::initial_record(manifest(), false);
         package["sleeping"] = json!({"@app":true});
         let mut registry = json!({"records":{"local.semantic":package}});
         assert_eq!(
-            super::super::state_value(&registry, "local.semantic", Some("project-a")).unwrap()
+            super::super::state_value(&state, &registry, "local.semantic", Some("project-a")).unwrap()
                 ["runState"],
             "sleeping"
         );
         registry["records"]["local.semantic"]["sleeping"]["project-a"] = json!(false);
         assert_eq!(
-            super::super::state_value(&registry, "local.semantic", Some("project-a")).unwrap()
+            super::super::state_value(&state, &registry, "local.semantic", Some("project-a")).unwrap()
                 ["runState"],
             "stopped"
         );
         assert_eq!(
-            super::super::state_value(&registry, "local.semantic", Some("project-b")).unwrap()
+            super::super::state_value(&state, &registry, "local.semantic", Some("project-b")).unwrap()
                 ["runState"],
             "sleeping"
         );
@@ -624,8 +636,7 @@ mod tests {
             &registry,
             &extension,
             "sleep",
-            "project",
-            Some(&project),
+            &super::PolicyScope::Workspace(super::workspace_for_project(&state, Some(&project)).unwrap()),
         )
         .unwrap();
         assert_eq!(plan["resources"].as_array().unwrap().len(), 1);

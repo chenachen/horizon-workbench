@@ -40,7 +40,7 @@ fn lock_repo(key: &str) -> Arc<AsyncMutex<()>> {
         .clone()
 }
 pub fn resource_snapshot(project_id: Option<&str>) -> Vec<Value> {
-    processes().lock().unwrap().values().filter(|p|project_id.is_none()||p.project_id.as_deref()==project_id).map(|p|json!({"resourceId":format!("git-process-{}",p.pid),"ownerExtensionId":"horizon.git","kind":"git","state":"running","pid":p.pid,"projectId":p.project_id,"requestId":p.request_id,"method":p.method,"actions":["stop"]})).collect()
+    processes().lock().unwrap().values().filter(|p|project_id.is_none_or(|project|p.project_id.as_deref().unwrap_or("@app")==project)).map(|p|json!({"resourceId":format!("git-process-{}",p.pid),"ownerExtensionId":"horizon.git","kind":"git","state":"running","pid":p.pid,"projectId":p.project_id,"requestId":p.request_id,"method":p.method,"actions":["stop"]})).collect()
 }
 #[cfg(unix)]
 fn signal(pid: u32, signal: i32) {
@@ -53,7 +53,7 @@ pub async fn stop_resources(project_id: Option<&str>) -> Result<(), HostError> {
         .lock()
         .unwrap()
         .values()
-        .filter(|p| project_id.is_none() || p.project_id.as_deref() == project_id)
+        .filter(|p| project_id.is_none_or(|project| p.project_id.as_deref().unwrap_or("@app") == project))
         .map(|p| p.pid)
         .collect::<Vec<_>>();
     stop_pids(ids).await

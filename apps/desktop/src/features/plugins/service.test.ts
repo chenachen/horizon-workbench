@@ -14,8 +14,8 @@ function deferred<T>() {
 }
 const active = (activationId: string): ExtensionState => ({
   id: 'horizon.editor', revision: 1, installedVersion: '0.1.0', installState: 'installed',
-  pausedGlobal: false, pausedProject: false, effectivePaused: false, enabledGlobal: true,
-  projectOverride: 'inherit', effectiveEnabled: true, runState: 'active', activationId,
+  pausedUser: false, pausedWorkspace: false, effectivePaused: false, enabledUser: true,
+  workspaceOverride: 'inherit', effectiveEnabled: true, runState: 'active', activationId,
   dependents: [], ownedResourceCount: 0, uiReclaim: 'retainedModule', manifest: builtinById.get('horizon.editor'),
 });
 const revision = { token: 'fixture-revision', contentHash: 'fixture-hash', byteLength: '104857601', modifiedAt: '2026-11-01T00:00:00Z' };
@@ -37,6 +37,24 @@ beforeEach(async () => {
 afterEach(async () => { store?.hostClosedProject(); store = undefined; await service.pluginRuntime.dispose(); });
 
 describe('native activation refresh ordering', () => {
+  it('refreshes both workspace members after a policy change while keeping another workspace active', async () => {
+    const disposed: string[] = [];
+    let workspaceDisabled = false;
+    bridge.call.mockImplementation(async (method: string, params: { projectId?: string }) => {
+      if (method !== 'extension_list') return {};
+      const disabled = workspaceDisabled && params.projectId !== 'B';
+      return { items: [{ ...active(`lease-${params.projectId}`), workspaceId: params.projectId === 'B' ? 'other' : 'shared', workspaceOverride: disabled ? 'disabled' : 'inherit', effectiveEnabled: !disabled, runState: disabled ? 'stopped' : 'active', activationId: disabled ? undefined : `lease-${params.projectId}` }] };
+    });
+    service.registerPluginLifecycle('horizon.editor', { dispose: ({ projectId }) => { disposed.push(projectId!); } });
+    await Promise.all(['A1', 'A2', 'B'].map(project => service.refreshPlugins(project)));
+    workspaceDisabled = true;
+    await service.refreshAllPlugins('A1');
+    expect(disposed.sort()).toEqual(['A1', 'A2']);
+    expect(service.pluginRuntime.isEnabled('horizon.editor', 'A1')).toBe(false);
+    expect(service.pluginRuntime.isEnabled('horizon.editor', 'A2')).toBe(false);
+    expect(service.pluginRuntime.getSnapshot('B')[0].activationId).toBe('lease-B');
+  });
+
   it('drains a stale refresh and old disposal before waking the editor with a fresh activation', async () => {
     let native = active('old-activation');
     let listCount = 0;
@@ -113,7 +131,7 @@ describe('native activation refresh ordering', () => {
     let state = active('before-pause');
     bridge.call.mockImplementation(async () => ({ items: [state] }));
     await service.refreshPlugins('A');
-    state = { ...state, pausedGlobal: true, effectivePaused: true, runState: 'paused', activationId: undefined };
+    state = { ...state, pausedUser: true, effectivePaused: true, runState: 'paused', activationId: undefined };
     await service.activatePlugin('horizon.editor', 'A', 'view');
     expect(bridge.start).not.toHaveBeenCalled();
     expect(service.pluginRuntime.getSnapshot('A')[0]).toMatchObject({ effectivePaused: true, runState: 'paused' });

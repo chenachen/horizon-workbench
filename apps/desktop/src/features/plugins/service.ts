@@ -13,6 +13,8 @@ let connection: Promise<() => void> | undefined;
 
 const pendingRefresh = new Set<string>();
 let lastError = '';
+let migrationNotice = '';
+export const usePluginMigration = () => useSyncExternalStore(listener => { errorListeners.add(listener); return () => errorListeners.delete(listener); }, () => migrationNotice);
 const errorListeners = new Set<() => void>();
 const report = (error: unknown) => { lastError = error instanceof Error ? error.message : String(error); errorListeners.forEach(listener => listener()); };
 pluginRuntime.onActivationError((state, projectId, error) => {
@@ -32,7 +34,9 @@ export async function refreshPlugins(projectId?: string, fresh = false): Promise
     return refreshes.get(key) ?? refreshPlugins(projectId);
   }
   if (!promise) {
-    promise = call<{ items: ExtensionState[] }>('extension_list', { projectId }).then(async ({ items }) => {
+    promise = call<{ items: ExtensionState[]; migration?: { conflicts: unknown[] } }>('extension_list', { projectId }).then(async ({ items, migration }) => {
+      const notice = migration?.conflicts.length ? '同一工作区内有项目的插件设置不一致，已改用用户默认值。旧配置已备份到 registry-v1.backup.json。' : '';
+      if (notice !== migrationNotice) { migrationNotice = notice; errorListeners.forEach(listener => listener()); }
       if (items.some(item => item.manifest?.runtime.kind === 'quickjs')) {
         const { registerWorkerPackage } = await import('./workerHost');
         for (const item of items) if (item.manifest) registerWorkerPackage(item.manifest);
@@ -157,3 +161,7 @@ export function usePluginEnabled(id: string, projectId?: string) {
 }
 export function useSlot(slot: UiSlotId) { return useSyncExternalStore(pluginRuntime.subscribe, useCallback(() => pluginRuntime.getSlotSnapshot(slot), [slot])); }
 export function registerPluginLifecycle(id: string, hooks: PluginLifecycle) { return pluginRuntime.registerLifecycle(id, hooks); }
+
+export async function refreshAllPlugins(projectId?: string) {
+  await Promise.all([...new Set([...scopes.keys(), projectId])].map(project => refreshPlugins(project, true)));
+}

@@ -279,7 +279,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
     const result = await call<{ items: ExtensionState[] }>('extension_list', {});
     const extension = extensionForResource(result.items, id);
     if (!extension || extension.installState !== 'installed') throw new Error(`${id} 未安装，请在插件中心恢复或安装。`);
-    if (!extension.enabledGlobal) await call('extension_enable', { extensionId: extension.id, scope: 'global', expectedRevision: extension.revision, enabled: true });
+    if (!extension.effectiveEnabled) await call('extension_enable', { extensionId: extension.id, scope: extension.workspaceOverride === 'disabled' ? 'workspace' : 'user', workspaceId: extension.workspaceOverride === 'disabled' ? extension.workspaceId : undefined, expectedRevision: extension.revision, enabled: true });
     if (extension.effectivePaused) throw new Error(`${extension.manifest?.name ?? id} 已暂停，请在插件中心恢复。`);
   };
   const selectLayout = (id: string | null) => {

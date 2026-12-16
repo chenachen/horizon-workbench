@@ -169,7 +169,7 @@ pub fn read_grammar(
     project: Option<&str>,
 ) -> Result<Value, HostError> {
     let registry = read_registry(state)?;
-    check_gate(&registry, extension_id, project, &mut BTreeSet::new())?;
+    check_gate(state, &registry, extension_id, project, &mut BTreeSet::new())?;
     let package = record(&registry, extension_id)?;
     let declaration = array_field(&package["manifest"]["contributes"], "grammars")?
         .iter()
