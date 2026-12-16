@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, Check, ChevronDown, CloudUpload, Download, GitBranch, History, Plus, RefreshCw, X } from 'lucide-react';
 import { call, errorMessage, start, subscribe, type TaskHandle } from '../../bridge';
 import { usePluginEnabled } from '../plugins/service';
+import { PluginFileIcon } from '../editor/FileKindIcon';
 import { DirtyStageDialog, dirtyFiles } from './DirtyStageDialog';
 import { beginWrite, patchWrite, publishWrite, releaseWrite, stopWrite, useGitWrite, writeError, writes, type GitWrite } from './write';
 import { ConflictViewer } from './ConflictViewer';
@@ -479,7 +480,9 @@ export function GitPanel({ projectId, sidebarVisible = true, reviewVisible = fal
       </h3>
       {items.slice(page * 100, (page + 1) * 100).map(file => <div className="git-file-row" key={`${key}-${file.file.fileId}`}>
         <button className="git-file-name" title={file.originalPath ? `${file.originalPath} → ${file.file.displayPath}` : file.file.displayPath} onClick={() => openDiff({ file: file.file, base: index ? 'headToIndex' : 'indexToWorktree', originalPath: file.originalPath })}>
-          <span className="git-file-type">{file.file.displayPath.endsWith('.ts') || file.file.displayPath.endsWith('.tsx') ? 'TS' : file.file.displayPath.endsWith('.css') ? '#' : '·'}</span>
+          <PluginFileIcon path={file.file.displayPath} projectId={projectId}>
+            <span className="git-file-type">{file.file.displayPath.endsWith('.ts') || file.file.displayPath.endsWith('.tsx') ? 'TS' : file.file.displayPath.endsWith('.css') ? '#' : '·'}</span>
+          </PluginFileIcon>
           <span className="git-file-label">{file.file.displayPath.split('/').at(-1)}<small>{file.file.displayPath.includes('/') ? file.file.displayPath.slice(0, file.file.displayPath.lastIndexOf('/')) : ''}</small></span>
           <span className="git-status-code">{file.kind === 'untracked' ? '?' : index ? file.index : file.worktree}</span>
         </button>

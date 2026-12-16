@@ -6,6 +6,7 @@ import { EmptyState, Loading, Modal } from './components/Modal';
 import { ProjectMenu } from './components/ProjectMenu';
 import { ResizeHandle } from './components/ResizeHandle';
 import { ErrorNotice } from './components/ErrorNotice';
+import { WindowControls } from './components/WindowControls';
 import { useDiscardConfirmation } from './components/UnsavedChanges';
 import { SleepingProjectPage, type SleepingProjectSnapshot } from './components/SleepingProjectPage';
 import type { Bootstrap, Project, ProjectSession, StopPlan, Workspace } from './workspace';
@@ -17,7 +18,7 @@ import { restorePanelLayout, usePanelLayout, type Panel } from './usePanelLayout
 import { useProjectActivity } from './useProjectActivity';
 import { AppearanceProvider, useAppearance, useSettings } from './features/settings/AppearanceProvider';
 import { defaultShortcuts, shortcutDisplay, shortcutFromEvent } from './features/settings/shortcuts';
-import { platformLabel } from './platform';
+import { platform, platformLabel } from './platform';
 import type { GeometryKey } from '../../../packages/appearance/src';
 import type { DiffSelection, GitSnapshot } from './features/git';
 
@@ -176,6 +177,7 @@ function DesktopShell(props: ShellProps) {
   const [stopBusy, setStopBusy] = useState(false);
   const [wasAI, setWasAI] = useState(false);
   const [wasTerminal, setWasTerminal] = useState(false);
+  const [createTerminalFor, setCreateTerminalFor] = useState<string>();
   const [drawerExpanded, setDrawerExpanded] = useState(false);
   const activeProjectButton = useRef<HTMLButtonElement>(null);
   const [reviews, setReviews] = useState<Record<string, { projectId: string; selection: DiffSelection; snapshot: GitSnapshot; onRefreshSnapshot?: (snapshot: GitSnapshot) => void }>>({});
@@ -279,14 +281,29 @@ function DesktopShell(props: ShellProps) {
   }, [updatePanels]);
   const toggleSidebar = useCallback(() => { setMainPage(null); updatePanels({ sidebar: !sidebarVisible }); }, [sidebarVisible, updatePanels]);
   const toggleAI = useCallback(() => { setMainPage(null); setWasAI(true); updatePanels({ ai: !aiVisible }); }, [aiVisible, updatePanels]);
-  const toggleTerminal = useCallback(() => { dismissDrawer(); setMainPage(null); setWasTerminal(true); updatePanels({ terminal: !terminalVisible, focus: false }); }, [dismissDrawer, terminalVisible, updatePanels]);
+  const hideTerminal = useCallback(() => {
+    setCreateTerminalFor(undefined);
+    updatePanels({ terminal: false });
+    requestAnimationFrame(() => {
+      const editors = [...document.querySelectorAll<HTMLElement>('.editor-region .cm-content')];
+      const editor = editors.find(element => element.getClientRects().length);
+      (editor ?? document.querySelector<HTMLElement>('.topbar .terminal-entry'))?.focus();
+    });
+  }, [updatePanels]);
+  const showTerminal = useCallback(() => {
+    dismissDrawer();
+    setMainPage(null);
+    setWasTerminal(true);
+    updatePanels({ terminal: true, focus: false });
+  }, [dismissDrawer, updatePanels]);
+  const toggleTerminal = terminalVisible ? hideTerminal : showTerminal;
   const diffOpen = Boolean(projectId && gitEnabled && reviews[projectId]);
   const editorVisible = Boolean(projectId && editorEnabled && !fullPageOpen && !drawerVisible && !diffOpen && !conflictOpen);
   const commandEnabled = useCallback((id: string) => {
     if (id === 'file.open') return Boolean(projectId && filesEnabled);
     if (id.startsWith('file.') || id.startsWith('editor.')) return editorVisible;
     if (id === 'view.sidebar' || id === 'view.focus') return Boolean(projectId && !fullPageOpen);
-    const features: Record<string, boolean> = { 'view.files': filesEnabled, 'view.search': searchEnabled, 'view.git': gitEnabled, 'view.ai': agentEnabled, 'view.terminal': terminalEnabled, 'project.launch': launchEnabled };
+    const features: Record<string, boolean> = { 'view.files': filesEnabled, 'view.search': searchEnabled, 'view.git': gitEnabled, 'view.ai': agentEnabled, 'view.terminal': terminalEnabled, 'terminal.new': terminalEnabled, 'project.launch': launchEnabled };
     return id in features ? Boolean(projectId && features[id]) : true;
   }, [projectId, fullPageOpen, filesEnabled, editorVisible, searchEnabled, gitEnabled, agentEnabled, terminalEnabled, launchEnabled]);
   const configuredShortcuts = { ...defaultShortcuts, ...(settings?.effective.shortcuts as Record<string, string> ?? {}) };
@@ -297,11 +314,11 @@ function DesktopShell(props: ShellProps) {
       void confirmLeavingSettings().then(allowed => {
         if (!allowed) return;
         if (detail.projectId !== projectId) void activate(detail.projectId);
-        setWasTerminal(true); updatePanels({ terminal: true }); setModal(null);
+        showTerminal(); setModal(null);
       });
     };
     window.addEventListener('horizon:open-terminal', openTerminal); return () => window.removeEventListener('horizon:open-terminal', openTerminal);
-  }, [activate, projectId, updatePanels, confirmLeavingSettings]);
+  }, [activate, projectId, showTerminal, confirmLeavingSettings]);
   const executeCommand = useCallback((id: string) => {
     if (!commandEnabled(id)) return;
     // An agent review uses a portal over the editor, which stays mounted.
@@ -318,6 +335,7 @@ function DesktopShell(props: ShellProps) {
       case 'view.git': chooseSidebar('git'); break;
       case 'view.ai': toggleAI(); break;
       case 'view.terminal': toggleTerminal(); break;
+      case 'terminal.new': setCreateTerminalFor(projectId); showTerminal(); break;
       case 'view.sidebar': toggleSidebar(); break;
       case 'view.focus': updatePanels({ focus: !panels.focus }); break;
       case 'app.settings': openSettings(); break;
@@ -327,7 +345,7 @@ function DesktopShell(props: ShellProps) {
       case 'project.overview': openOverview(); break;
       case 'project.launch': openSettings('launch'); break;
     }
-  }, [chooseSidebar, openSettings, openOverview, openPlugins, openRecovery, toggleSidebar, panels.focus, reportError, toggleAI, toggleTerminal, updatePanels, commandEnabled, openQuickFiles, revealCurrentEditor]);
+  }, [chooseSidebar, openSettings, openOverview, openPlugins, openRecovery, toggleSidebar, panels.focus, reportError, toggleAI, toggleTerminal, showTerminal, projectId, updatePanels, commandEnabled, openQuickFiles, revealCurrentEditor]);
   useEffect(() => {
     const keys = (event: KeyboardEvent) => {
       if (event.isComposing || event.defaultPrevented || document.querySelector('dialog[open],[aria-modal="true"],[role="menu"]')) return;
@@ -335,7 +353,10 @@ function DesktopShell(props: ShellProps) {
       const combo = shortcutFromEvent(event);
       const action = Object.entries(configured).find(([, shortcut]) => shortcut && shortcut === combo)?.[0];
       const aliases: Record<string, string> = { 'sidebar.toggle': 'view.sidebar', 'agent.toggle': 'view.ai', 'settings.open': 'app.settings', 'terminal.toggle': 'view.terminal', 'focus.toggle': 'view.focus', 'search.open': 'view.search' };
+      const terminalInput = (event.target as HTMLElement)?.closest?.('.process-xterm');
+      if (terminalInput && action?.startsWith('file.') && !event.metaKey && !event.shiftKey) return;
       if (action) {
+        if (action === 'terminal.new' && event.repeat) { event.preventDefault(); return; }
         event.preventDefault(); event.stopPropagation();
         if (action === 'file.close' && fullPageOpen) setMainPage(null);
         else if (action === 'file.close' && drawer) closeDrawer();
@@ -344,6 +365,7 @@ function DesktopShell(props: ShellProps) {
         else executeCommand(aliases[action] ?? action);
         return;
       }
+      if (event.key === 'F6' && !event.shiftKey && (event.target as HTMLElement)?.closest?.('.terminal-panel')) return;
       if (event.key === 'F6') {
         const regions = [...document.querySelectorAll<HTMLElement>('[data-focus-region]:not([inert])')].filter(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible');
         const current = regions.findIndex(e => e.contains(document.activeElement));
@@ -426,7 +448,7 @@ function DesktopShell(props: ShellProps) {
 
   return <div className={`horizon-app ${fullPageOpen ? 'full-page-open' : !projectId && !sleepingProject ? 'welcome-open' : ''} ${panels.focus ? 'focus-mode' : ''} ${panels.sidebar ? 'sidebar-open' : 'sidebar-closed'} ${panels.ai ? 'ai-open' : ''} ${panels.terminal ? 'terminal-open' : ''}`}>
     <header className="topbar" data-tauri-drag-region data-focus-region="toolbar">
-      <div className="brand" data-tauri-drag-region><Orbit size={25} strokeWidth={1.6} /><span>Horizon</span></div>
+      <div className="brand" data-tauri-drag-region="deep"><Orbit size={25} strokeWidth={1.6} /><span>Horizon</span></div>
       <label className="workspace-switch"><span className="sr-only">工作区</span><select aria-label="切换工作区" value={workspaceId} onChange={e => { setSleepingSnapshot(undefined); void selectWorkspace(e.target.value); }}>{workspaces.map(w => <option value={w.id} key={w.id}>{w.name}</option>)}{!workspaces.length ? <option>工作区</option> : null}</select><ChevronDown size={13} /></label>
       <div className="topbar-space" data-tauri-drag-region />
       <button className="quick-open-button" aria-label="搜索文件或命令" onClick={() => { if (projectId && filesEnabled) openQuickFiles(); else setModal('commands'); }}><Search size={15} /><span>搜索文件或命令</span><kbd>{shortcutDisplay(configuredShortcuts[projectId && filesEnabled ? 'file.open' : 'command.open'])}</kbd></button>
@@ -436,6 +458,7 @@ function DesktopShell(props: ShellProps) {
       <button className={`icon-button plugin-entry ${pluginsOpen ? 'selected' : ''}`} aria-label="插件中心" title="插件中心" onClick={() => openPlugins()}><Puzzle size={18} /><span>插件</span></button>
       <button className="icon-button" aria-label="设置" title={`设置 ${shortcutDisplay(configuredShortcuts['settings.open'])}`} onClick={() => openSettings()}><Settings2 size={18} /></button>
       {panels.focus ? <button className="focus-exit" onClick={() => updatePanels({ focus: false })}><Minimize size={14} />退出专注</button> : null}
+      {platform === 'windows' && nativeAvailable() && <WindowControls integrated={appearance.workbenchBackground} onError={reportError} />}
     </header>
 
     <nav className={`project-navigation ${drawerExpanded ? 'drawer-expanded' : ''}`} aria-label="项目" data-focus-region="projects" inert={drawerVisible}>
@@ -484,13 +507,19 @@ function DesktopShell(props: ShellProps) {
 
     <aside className="auxiliary-panel" hidden={!aiVisible} aria-label="AI 助手" data-focus-region="ai"><header className="panel-heading"><Sparkles size={16} /><strong>AI 助手</strong><span className="spacer" /><button className="icon-button" aria-label="AI 连接设置" onClick={() => openSettings('agent')}><Settings2 size={15} /></button><button className="icon-button" aria-label="隐藏 AI 面板" onClick={drawer ? closeDrawer : () => updatePanels({ ai: false })}><X size={16} /></button></header>{wasAI && projectId ? agentEnabled ? lazyPanel('AI 助手', <AgentPanel projectId={projectId} projectName={project?.displayName ?? '项目名称暂不可用'} onError={reportError} onRevealEditor={revealCurrentEditor} />) : featureMissing('Pi 助手') : <EmptyState title="先选择项目">对话与任务分别保留在各自项目中。</EmptyState>}<ResizeHandle label="AI 面板宽度" variable="--auxiliary-width" currentValue={appearance.snapshot?.effectiveGeometry.auxiliaryWidth ?? 320} min={240} max={560} defaultValue={320} reverse onCommit={v => saveGeometry('auxiliaryWidth', v)} /></aside>
 
-    <section className="bottom-panel" hidden={!terminalVisible} aria-label="终端" data-focus-region="terminal" inert={drawerVisible}><ResizeHandle label="终端高度" variable="--bottom-height" currentValue={appearance.snapshot?.effectiveGeometry.bottomHeight ?? 220} direction="vertical" min={120} max={480} defaultValue={220} reverse onCommit={v => saveGeometry('bottomHeight', v)} />{!(wasTerminal && projectId && terminalEnabled) ? <header className="panel-heading"><Terminal size={15} /><strong>终端</strong><span className="panel-project">{project?.displayName}</span><span className="spacer" /><button className="text-button" onClick={() => openSettings('launch')}>启动方案</button><button className="icon-button" aria-label="隐藏终端面板" onClick={() => updatePanels({ terminal: false })}><X size={15} /></button></header> : null}{wasTerminal && projectId ? terminalEnabled ? lazyPanel('终端', <TerminalPanel projectId={projectId} onError={reportError} onOpenLauncher={() => openSettings('launch')} onClose={() => updatePanels({ terminal: false })} />) : featureMissing('终端', '在插件中心启用“集成终端”，或选择包含终端的“项目开发”能力预设。') : <EmptyState title="先选择项目" />}</section>
+    <section className="bottom-panel" hidden={!terminalVisible} aria-label="终端" data-focus-region="terminal" inert={drawerVisible}><ResizeHandle label="终端高度" variable="--bottom-height" currentValue={appearance.snapshot?.effectiveGeometry.bottomHeight ?? 220} direction="vertical" min={120} max={480} defaultValue={220} reverse onCommit={v => saveGeometry('bottomHeight', v)} />{!(wasTerminal && projectId && terminalEnabled) ? <header className="panel-heading"><Terminal size={15} /><strong>终端</strong><span className="panel-project">{project?.displayName}</span><span className="spacer" /><button className="text-button" onClick={() => openSettings('launch')}>启动方案</button><button className="icon-button" aria-label="隐藏终端面板" onClick={() => updatePanels({ terminal: false })}><X size={15} /></button></header> : null}{wasTerminal && projectId ? terminalEnabled ? lazyPanel('终端', <TerminalPanel
+      key={projectId} projectId={projectId} projectName={project?.displayName} visible={terminalVisible}
+      createRequested={createTerminalFor === projectId} onCreated={() => setCreateTerminalFor(undefined)}
+      settings={settings} onTerminalSettings={() => openSettings('terminal')}
+      newShortcut={shortcutDisplay(configuredShortcuts['terminal.new'])}
+      onError={reportError} onOpenLauncher={() => openSettings('launch')} onClose={hideTerminal}
+    />) : featureMissing('终端', '在插件中心启用“集成终端”，或选择包含终端的“项目开发”能力预设。') : <EmptyState title="先选择项目" />}</section>
 
     <footer className="statusbar" data-focus-region="status"><button className="status-button" disabled={!projectId} title={projectHint('查看 Git 更改')} onClick={() => chooseSidebar('git')}><GitBranch size={14} /><span>{gitSnapshot?.head.name ?? project?.displayName ?? '本地工作台'}</span>{gitSnapshot?.files.length ? <span>{gitSnapshot.files.length}{gitSnapshot.truncated ? '+' : ''} 个更改</span> : null}</button><div className="status-spacer" /><div id="editor-status-slot" className="editor-status-slot" hidden={fullPageOpen || conflictOpen || !projectId || !editorEnabled || Boolean(gitEnabled && projectId && reviews[projectId])} />{projectId && !fullPageOpen && launchEnabled ? lazyPanel('项目启动', <LauncherToolbar projectId={projectId} onError={reportError} />) : null}<button className={`status-button ${terminalVisible ? 'selected' : ''}`} disabled={!projectId} aria-pressed={terminalVisible} title={projectHint('显示或隐藏终端')} onClick={toggleTerminal} aria-label="切换终端"><Terminal size={13} /><span>终端</span></button><button className="status-button" onClick={() => openPlugins()}><Puzzle size={13} /><span>扩展</span></button><span className="status-platform">{platformLabel} · 0.1.0</span></footer>
 
     {error ? <ErrorNotice message={error} onClose={props.clearError} /> : null}
     {inaccessibleProject && props.projectAccessError ? <ProjectAccessDialog project={inaccessibleProject} failure={props.projectAccessError} onClose={props.clearProjectAccessError} open={activate} refresh={refresh} /> : null}
-    {modal === 'settings' ? <Modal title="设置" wide onClose={closeModal} className="settings-modal">{lazyPanel('设置', <SettingsPanel formStatus={launcherForm.busy ? '正在保存启动方案…' : launcherForm.dirty ? '启动方案尚未保存，请先点击“保存方案”' : connectionForm.dirty ? 'AI 连接尚未保存' : undefined} onClose={closeModal} onDirtyChange={settingsDirtyChanged} onManageRecovery={openRecovery} projectId={projectId} projectName={project?.displayName} projects={orderedProjects} resourceActivity={projectActivity} onSelectProject={selectSettingsProject} onManagePlugins={() => void openPlugins()} onError={reportError} initialSection={settingsTab === 'agent' ? 'ai' : settingsTab === 'launch' || settingsTab === 'projects' ? 'projects' : 'appearance'} agentSettings={lazyPanel('AI 设置', <AgentSettings projectId={projectId} onError={reportError} onDirtyChange={connectionDirtyChanged} />)} projectSettings={projectId ? launchEnabled ? lazyPanel('启动方案', <LauncherPanel key={projectId} projectId={projectId} onError={reportError} onDirtyChange={launcherDirtyChanged} />) : <EmptyState title="项目启动方案尚未启用" action={<button onClick={() => void openPlugins()}><Puzzle size={15} />打开插件中心</button>}>在插件中心启用“项目启动器”，或选择包含项目启动器的“项目开发”能力预设，再配置和保存方案。</EmptyState> : <EmptyState title="先选择项目">启动方案属于具体项目。</EmptyState>} />)}</Modal> : null}
+    {modal === 'settings' ? <Modal title="设置" wide onClose={closeModal} className="settings-modal">{lazyPanel('设置', <SettingsPanel formStatus={launcherForm.busy ? '正在保存启动方案…' : launcherForm.dirty ? '启动方案尚未保存，请先点击“保存方案”' : connectionForm.dirty ? 'AI 连接尚未保存' : undefined} onClose={closeModal} onDirtyChange={settingsDirtyChanged} onManageRecovery={openRecovery} projectId={projectId} projectName={project?.displayName} projects={orderedProjects} resourceActivity={projectActivity} onSelectProject={selectSettingsProject} onManagePlugins={() => void openPlugins()} onError={reportError} initialSection={settingsTab === 'terminal' ? 'terminal' : settingsTab === 'agent' ? 'ai' : settingsTab === 'launch' || settingsTab === 'projects' ? 'projects' : 'appearance'} agentSettings={lazyPanel('AI 设置', <AgentSettings projectId={projectId} onError={reportError} onDirtyChange={connectionDirtyChanged} />)} projectSettings={projectId ? launchEnabled ? lazyPanel('启动方案', <LauncherPanel key={projectId} projectId={projectId} onError={reportError} onDirtyChange={launcherDirtyChanged} />) : <EmptyState title="项目启动方案尚未启用" action={<button onClick={() => void openPlugins()}><Puzzle size={15} />打开插件中心</button>}>在插件中心启用“项目启动器”，或选择包含项目启动器的“项目开发”能力预设，再配置和保存方案。</EmptyState> : <EmptyState title="先选择项目">启动方案属于具体项目。</EmptyState>} />)}</Modal> : null}
     {modal === 'recovery' ? <Modal title="恢复草稿" wide onClose={closeModal}>{lazyPanel('恢复草稿', <RecoveryPanel projects={projects} onRestore={async (checkpointId, id) => { await activate(id); await activatePlugin('horizon.editor', id, 'view'); revealEditor(id); await (await getEditor()).restoreDraft(checkpointId, id); setModal(null); }} />)}</Modal> : null}
     {modal === 'workspace' ? <Modal title={editWorkspace ? '管理工作区' : '创建工作区'} className="project-setup-modal" onClose={closeModal}><WorkspaceForm onCancel={closeModal} workspace={editWorkspace} defaultWorkspace={workspaces[0]} onSaved={async id => { await refresh(); await selectWorkspace(id); openOverview(); }} onError={reportError} /></Modal> : null}
     {modal === 'add' ? <Modal title="添加本地项目" className="project-setup-modal" onClose={closeModal}><AddProjectForm onCancel={closeModal} workspaces={workspaces} workspaceId={workspaceId} onAdded={addFinished} onError={reportError} /></Modal> : null}
@@ -597,7 +626,7 @@ const commandItems = [
   ['file.open', '快速打开文件', '⌘P'], ['file.save', '保存当前文件', '⌘S'], ['file.saveAll', '保存全部文件', '⌘⌥S'], ['file.close', '关闭当前文件', '⌘W'],
   ['editor.definition', '跳转到定义', 'F12'],
   ['view.files', '显示文件树', ''], ['view.search', '项目内搜索', '⌘⇧F'], ['view.git', '查看 Git 更改', ''], ['view.sidebar', '切换侧栏', '⌘B'], ['view.focus', '切换专注模式', ''],
-  ['view.ai', '切换 AI 助手', ''], ['view.terminal', '切换终端', ''], ['project.launch', '配置项目启动方案', ''], ['app.settings', '打开设置', '⌘,'], ['app.plugins', '打开插件中心', ''], ['app.recovery', '查看恢复草稿', ''], ['project.add', '添加本地项目', ''], ['project.overview', '项目与工作区', ''],
+  ['view.ai', '切换 AI 助手', ''], ['view.terminal', '切换终端', ''], ['terminal.new', '新建终端', ''], ['project.launch', '配置项目启动方案', ''], ['app.settings', '打开设置', '⌘,'], ['app.plugins', '打开插件中心', ''], ['app.recovery', '查看恢复草稿', ''], ['project.add', '添加本地项目', ''], ['project.overview', '项目与工作区', ''],
 ];
 function CommandList({ items, execute }: { items: { id: string; title: string; shortcut: string; disabled: boolean }[]; execute: (id: string) => void }) {
   const [query, setQuery] = useState('');

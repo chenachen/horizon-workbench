@@ -27,6 +27,7 @@ const bundled = await build({
         resolveDir: repository,
         loader: 'tsx',
         contents: fixture === 'bridge' ? `
+          export const nativeAvailable = () => true;
           export const call = (...args) => window.focusHarness.request(...args);
           export const subscribe = async () => ({ close: async () => {} });
           export const start = async () => ({
@@ -222,6 +223,8 @@ try {
   }
   assert.equal(await namedTab(names[0]).locator('.tab-directory').count(), 0);
   phase('duplicate filenames receive shortest directory hints and full accessible paths until unique again');
+  await page.evaluate(() => window.focusHarness.open('src/Card.vue'));
+  await namedTab('src/Card.vue').locator('svg.file-kind-vue').waitFor();
   assert.deepEqual(errors, []);
   evidence.passed = true;
 } catch (error) {

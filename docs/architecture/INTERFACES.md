@@ -733,7 +733,8 @@ Windows 的 npm.cmd 需要平台 launcher 处理；不能将任意 .cmd 直接�
 | `launch_restart`*（start） | `{launchRunId,replacementPlanId,planDigest,approved:boolean}` | 先校验已 prepare/批准的新计划，再 stop；完成后新 `{launchRunId}`；不复用旧 ID |
 | `process_list` / kernel | `{projectId?:Id}` | `{items:ProcessInstance[]}`；最小宿主资源页也可用 |
 | `process_stop`*（start） / kernel | `{processInstanceId,mode:"graceful"\|"force"}` | `{exited:boolean,forced:boolean,exitCode?:number}`；attached 返回 PERMISSION_DENIED |
-| `terminal_create`* / terminal | `{shellRef?:Id,cwd:string}` | `{terminalSessionId,processInstanceId}` |
+| `terminal_profiles` / terminal | `{}` | `{items:Id[],profiles:{id,name,cwd,available}[]}`，发现本机 Shell 和用户配置，不启动进程 |
+| `terminal_create`* / terminal | `{shellRef?:Id,cwd?:string}`，省略时使用项目生效的默认配置及其项目相对目录 | `{terminalSessionId,processInstanceId,shellRef,cwd}` |
 | `terminal_attach_view`（subscribe） / terminal | `{terminalSessionId,afterOffset?:ByteCount}` | `{viewSubscriptionId,bufferStart:ByteCount}` + TerminalOutput |
 | `terminal_output_ack` / terminal | `{viewSubscriptionId,throughOffset:ByteCount}` | `{acceptedThroughOffset:ByteCount}`；只确认已连续处理字节 |
 | `terminal_input` / terminal | `{terminalSessionId,data:string}` | `{acceptedBytes:number}`；上限64 KiB |
@@ -883,6 +884,11 @@ interface ThemeDefinition {
 }
 interface BackgroundAppearance {
   assetId: Id | null;
+  rotation?: {
+    mode: "startup" | "sequence" | "shuffle";
+    intervalMinutes: number; // 1..1440 的整数
+    assetIds: Id[]; // 有序、非空、无重复，包含 assetId
+  };
   region: "workbench" | "sidebar" | "editor";
   fit: "cover" | "contain";
   position: { x: number; y: number }; // 0..1
@@ -934,9 +940,11 @@ interface AppearancePreset {
 | `appearance_patch`* / kernel | `AppearancePatch` | `AppearanceSnapshot`；INVALID_ARGUMENT/STALE_VERSION/NOT_FOUND |
 | `appearance_layout_prepare` / kernel+UI | `{target,expectedRevision,layoutId:Id\|null}` | `{planId,digest,fromLayoutId,toLayoutId,requiredSlots,waitingForComposition:boolean}`；null 恢复继承/默认；EXTENSION_DISABLED/LAYOUT_INCOMPATIBLE |
 | `appearance_layout_apply`* / kernel+UI | `{planId,digest}` | `{status:"applied",snapshot:AppearanceSnapshot}`；挂载失败 LAYOUT_MOUNT_FAILED 且旧布局保留；计划过期 STALE_VERSION |
-| `appearance_background_pick` / kernel | `{}` | `{selectionToken:Id\|null}`；取消为 null |
+| `appearance_background_pick` / kernel | `{}` 或 `{multiple:true}` | 单选返回 `{selectionToken:Id\|null}`，多选返回 `{selectionTokens:Id[]}`，取消多选时为空数组，单次最多 128 张 |
+| `appearance_background_list` / kernel | `{}` | `{items:BackgroundAsset[]}`，本机图片库，按导入顺序返回 |
+| `appearance_background_read` / kernel | `{previewToken,thumbnail?:boolean}` | `{dataUrl:string}`，可请求缩略图 |
 | `appearance_background_import`*（start）/ kernel | `{selectionToken}` | progress → `BackgroundAsset`；IMAGE_UNSUPPORTED/IMAGE_TOO_LARGE/IMAGE_DECODE_FAILED/DISK_FULL |
-| `appearance_background_remove`* / kernel | `{assetId,expectedRevision}` | `{removed:boolean,references:Id[]}`；仍被引用则 RESOURCE_BUSY，须先解除引用 |
+| `appearance_background_remove`* / kernel | `{assetId,expectedRevision,expectedAppearanceRevision?}` | `{removed:boolean,references:Id[]}`，传入匹配的外观版本可同步解除全局引用。若方案仍在引用则返回 RESOURCE_BUSY，保留原配置 |
 | `appearance_preset_list` / kernel | `{}` | `{items:AppearancePreset[]}` |
 | `appearance_preset_save`* / kernel | `{id?:Id,expectedRevision?:Revision,name,values:AppearancePreferences}` | `AppearancePreset`；覆盖已有 ID 必须 revision |
 | `appearance_preset_delete`* / kernel | `{id,expectedRevision}` | `{removedId:Id}`；不改变当前设置 |

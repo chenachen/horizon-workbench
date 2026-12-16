@@ -66,15 +66,38 @@ pub async fn pick(
         .map_err(|error| HostError::new("IO_ERROR", error.to_string()))?
 }
 
+pub async fn pick_files(
+    app: &AppHandle,
+    call: &Call,
+    mut request: Request,
+) -> Result<Vec<PathBuf>, HostError> {
+    request.mode = "files";
+    let app = app.clone();
+    let call = call.clone();
+    tauri::async_runtime::spawn_blocking(move || pick_paths(&app, &call, request))
+        .await
+        .map_err(|error| HostError::new("IO_ERROR", error.to_string()))?
+}
+
+pub fn pick_blocking(
+    app: &AppHandle,
+    call: &Call,
+    request: Request,
+) -> Result<Option<PathBuf>, HostError> {
+    Ok(pick_paths(app, call, request)?.into_iter().next())
+}
+
 #[cfg(target_os = "macos")]
-pub use implementation::{pick_blocking, resources, stop_resources};
+use implementation::pick_paths;
+#[cfg(target_os = "macos")]
+pub use implementation::{resources, stop_resources};
 
 #[cfg(not(target_os = "macos"))]
-pub fn pick_blocking(
+fn pick_paths(
     app: &AppHandle,
     _call: &Call,
     request: Request,
-) -> Result<Option<PathBuf>, HostError> {
+) -> Result<Vec<PathBuf>, HostError> {
     use tauri_plugin_dialog::DialogExt;
     let mut dialog = app.dialog().file();
     if let Some(title) = request.title {
@@ -87,16 +110,18 @@ pub fn pick_blocking(
         dialog = dialog.set_file_name(filename);
     }
     let selected = match request.mode {
-        "folder" => dialog.blocking_pick_folder(),
-        "save" => dialog.blocking_save_file(),
-        _ => dialog.blocking_pick_file(),
+        "files" => dialog.blocking_pick_files().unwrap_or_default(),
+        "folder" => dialog.blocking_pick_folder().into_iter().collect(),
+        "save" => dialog.blocking_save_file().into_iter().collect(),
+        _ => dialog.blocking_pick_file().into_iter().collect(),
     };
     selected
+        .into_iter()
         .map(|path| {
             path.into_path()
                 .map_err(|error| HostError::new("IO_ERROR", error.to_string()))
         })
-        .transpose()
+        .collect()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -227,6 +252,8 @@ mod implementation {
     struct Reply {
         status: String,
         path: Option<PathBuf>,
+        #[serde(default)]
+        paths: Vec<PathBuf>,
         message: Option<String>,
     }
 
@@ -235,6 +262,7 @@ mod implementation {
             return Ok(Reply {
                 status: "cancelled".into(),
                 path: None,
+                paths: vec![],
                 message: None,
             });
         }
@@ -254,7 +282,7 @@ mod implementation {
             .ok_or_else(|| HostError::new("IO_ERROR", "文件选择服务输出不可用"))?;
         let reader = std::thread::spawn(move || {
             let mut line = String::new();
-            BufReader::new(output.take(65536))
+            BufReader::new(output.take(1024 * 1024))
                 .read_line(&mut line)
                 .map(|_| line)
         });
@@ -297,6 +325,7 @@ mod implementation {
             return Ok(Reply {
                 status: "cancelled".into(),
                 path: None,
+                paths: vec![],
                 message: None,
             });
         }
@@ -307,11 +336,11 @@ mod implementation {
             .map_err(|_| HostError::new("IO_ERROR", "文件选择服务响应无效"))
     }
 
-    pub fn pick_blocking(
+    pub(super) fn pick_paths(
         app: &AppHandle,
         call: &Call,
         request: Request,
-    ) -> Result<Option<PathBuf>, HostError> {
+    ) -> Result<Vec<PathBuf>, HostError> {
         let path = executable()?;
         let window = app
             .get_webview_window("main")
@@ -325,15 +354,17 @@ mod implementation {
         drop(guard); // Re-enable and focus the host only after the child has exited.
         let reply = result?;
         match reply.status.as_str() {
-            "selected" => reply
-                .path
-                .filter(|path| path.is_absolute())
-                .map(Some)
-                .ok_or_else(|| HostError::new("IO_ERROR", "文件选择服务未返回有效路径")),
-            "cancelled" => Ok(None),
+            "selected" => {
+                let paths: Vec<_> = reply.path.into_iter().chain(reply.paths).collect();
+                if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
+                    return Err(HostError::new("IO_ERROR", "文件选择服务未返回有效路径"));
+                }
+                Ok(paths)
+            }
+            "cancelled" => Ok(vec![]),
             "quit" => {
                 crate::request_close(app);
-                Ok(None)
+                Ok(vec![])
             }
             _ => Err(HostError::new(
                 "IO_ERROR",

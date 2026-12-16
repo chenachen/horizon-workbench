@@ -52,6 +52,8 @@ function registryFor(theme: ThemeDefinition, mode: Mode): Registry {
       ...theme.tokenColors![mode]!,
     ] },
     loadGrammar: async scope => grammars.get(scope) ?? null,
+    getInjections: scope => builtinPackages.flatMap(manifest => manifest.contributes.grammars ?? [])
+      .filter(grammar => grammar.injectTo?.includes(scope)).map(grammar => grammar.scopeName),
   });
 }
 
@@ -102,6 +104,30 @@ test('all built-in palettes distinguish TypeScript functions, parameters, proper
       } finally { registry.dispose(); }
     }
   }
+});
+
+test('inline Vue scripts release the closing tag and preserve the next block', async () => {
+  const theme = builtinThemes[0];
+  const registry = registryFor(theme, 'dark');
+  try {
+    const grammar = await registry.loadGrammar('text.html.vue');
+    assert.ok(grammar);
+    for (const [script, scope] of [
+      ['<script>export default { name: "Card" }</script>', 'source.js'],
+      ['<script setup lang="ts">const count = ref(0)</script>', 'source.ts'],
+      ['<script lang="jsx">const View = () => <span>OK</span></script>', 'source.js.jsx'],
+      ['<script lang="tsx">const View = () => <span /></script>', 'source.tsx'],
+    ]) {
+      const { tokens, ruleStack } = grammar.tokenizeLine(script, null);
+      assert.ok(tokens.some(token => token.scopes.includes(scope)), script);
+      assert.equal(ruleStack.depth, 1, script);
+      const style = grammar.tokenizeLine('<style scoped>.card { color: red; }</style>', ruleStack);
+      assert.ok(style.tokens.some(token => token.scopes.includes('support.type.property-name.css')), script);
+    }
+    const line = '<template><button v-if="visible">{{ user.name }}</button></template>';
+    assert.equal(tokenAt(registry, grammar, line, 'v-if').color, roleColor(theme, 'dark', 'Keywords'));
+    assert.equal(tokenAt(registry, grammar, line, 'name').color, roleColor(theme, 'dark', 'Properties'));
+  } finally { registry.dispose(); }
 });
 
 test('Aurora palettes cover JSX, HTML, JSON, CSS and Markdown syntax', async () => {

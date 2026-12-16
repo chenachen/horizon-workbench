@@ -1,15 +1,18 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { call, onEvent, nativeAvailable } from '../../bridge';
-import { applyAppearance, normalizeColor, type AppearanceSnapshot, type AppearanceTarget, type GeometryKey, type LayoutDefinition, type ThemeDefinition } from '../../../../../packages/appearance/src';
+import { applyAppearance, normalizeColor, visibleBackgroundRegion, type AppearanceSnapshot, type AppearanceTarget, type GeometryKey, type LayoutDefinition, type ThemeDefinition } from '../../../../../packages/appearance/src';
 import { platform } from '../../platform';
 import { builtinLayouts, builtinPackages, builtinThemes } from '../../../../../packages/plugins/src/builtins';
 import type { ExtensionState } from '../../../../../packages/plugins/src/types';
 import { pluginRuntime, refreshPlugins, subscribePluginChanges } from '../plugins/service';
 import { appearancePackageChanges } from './appearancePackageChanges';
-import { backgroundObjectUrl } from './background';
+import { useWallpaper } from './useWallpaper';
 
 interface AppearanceContextValue {
   snapshot: AppearanceSnapshot | null;
+  workbenchBackground: boolean;
+  wallpaperId?: string;
+  showWallpaper(id: string): void;
   layouts: LayoutDefinition[];
   themes: ThemeDefinition[];
   extensions: ExtensionState[];
@@ -29,7 +32,6 @@ export function AppearanceProvider({ workspaceId, onError, children }: { workspa
   const [extensions, setExtensions] = useState<ExtensionState[]>([]);
   const [systemDark, setSystemDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
   const [systemReducedMotion, setSystemReducedMotion] = useState(() => matchMedia('(prefers-reduced-motion: reduce)').matches);
-  const [backgroundAsset, setBackgroundAsset] = useState<{ assetId: string; url: string } | null>(null);
   const composing = useRef(false);
   const generation = useRef(0);
   const geometryQueue = useRef<Promise<void>>(Promise.resolve());
@@ -93,15 +95,7 @@ export function AppearanceProvider({ workspaceId, onError, children }: { workspa
     document.addEventListener('compositionstart', start); document.addEventListener('compositionend', end);
     return () => { query.removeEventListener('change', changed); motionQuery.removeEventListener('change', motionChanged); document.removeEventListener('compositionstart', start); document.removeEventListener('compositionend', end); };
   }, []);
-  const assetId = snapshot?.effective.background.assetId;
-  const backgroundUrl = backgroundAsset?.assetId === assetId ? backgroundAsset?.url : '';
-  useEffect(() => {
-    let active = true;
-    let url = '';
-    setBackgroundAsset(null);
-    if (assetId) void call<{ dataUrl: string }>('appearance_background_read', { previewToken: assetId }).then(result => { if (active) { url = backgroundObjectUrl(result.dataUrl); setBackgroundAsset({ assetId, url }); } }).catch(error => errorRef.current?.(error));
-    return () => { active = false; if (url) URL.revokeObjectURL(url); };
-  }, [assetId]);
+  const { url: backgroundUrl, currentId: wallpaperId, show: showWallpaper } = useWallpaper(snapshot?.effective.background, onError);
   const layouts = useMemo(() => {
     const installed = extensions.flatMap(item => item.installState === 'installed' ? item.manifest?.contributes.layouts ?? [] : []);
     const items = installed.length ? installed : builtinLayouts;
@@ -140,7 +134,8 @@ export function AppearanceProvider({ workspaceId, onError, children }: { workspa
       document.documentElement.dataset.reducedMotion = String(reducedMotion === 'system' ? systemReducedMotion : reducedMotion === 'on');
     }
   }, [snapshot, layout, theme, systemDark, backgroundUrl, settings, systemReducedMotion]);
-  return <AppearanceContext.Provider value={{ snapshot, layouts, themes, extensions, refresh, setGeometry, preview: setSnapshot, composing }}>{children}</AppearanceContext.Provider>;
+  const workbenchBackground = !!snapshot && visibleBackgroundRegion(snapshot.effective.background, backgroundUrl) === 'workbench';
+  return <AppearanceContext.Provider value={{ snapshot, workbenchBackground, wallpaperId, showWallpaper, layouts, themes, extensions, refresh, setGeometry, preview: setSnapshot, composing }}>{children}</AppearanceContext.Provider>;
 }
 export function useAppearance() {
   const value = useContext(AppearanceContext);

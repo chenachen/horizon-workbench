@@ -4,10 +4,11 @@ use std::{fs,io::Write,sync::Arc};
 
 pub fn defaults()->Value{json!({
     "editor.fontSize":14,"editor.fontFamily":"Menlo","editor.tabSize":2,"editor.insertSpaces":true,"editor.wordWrap":"off","editor.lineNumbers":true,"editor.autoSave":"off","editor.autoSaveDelay":1000,
+    "terminal.profiles":[],"terminal.defaultProfile":"","terminal.fontFamily":"","terminal.fontSize":0,"terminal.cursorStyle":"block","terminal.scrollback":10000,
     "files.showHidden":true,"files.showIgnored":false,"git.autoFetch":false,"git.path":"git","git.diffView":"inline","git.autoRefresh":true,"git.pullStrategy":"ff-only",
     "resources.idleMinutes":5,"resources.profile":"review","resources.keepRunning":false,"ui.fontSize":13,"ui.density":"theme","ui.reduceMotion":"system","shortcuts":{}
 })}
-const GLOBAL_SETTINGS: &[&str] = &["ui.fontSize", "ui.density", "ui.reduceMotion", "editor.fontSize", "editor.fontFamily", "git.path", "git.diffView", "shortcuts"];
+const GLOBAL_SETTINGS: &[&str] = &["ui.fontSize", "ui.density", "ui.reduceMotion", "editor.fontSize", "editor.fontFamily", "git.path", "git.diffView", "shortcuts", "terminal.profiles"];
 fn global_only(key: &str) -> bool { GLOBAL_SETTINGS.contains(&key) }
 fn load(state:&HostState)->Result<Value,HostError>{
     static MIGRATION_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());let _lock=MIGRATION_LOCK.lock().unwrap();
@@ -73,9 +74,18 @@ fn effective(settings:&Value,project:Option<&str>)->Value{
     let mut values=defaults();for(key,value)in settings["global"].as_object().into_iter().flatten(){values[key]=value.clone();}
     if let Some(project)=project{for(key,value)in settings["projects"][project].as_object().into_iter().flatten(){if !global_only(key){values[key]=value.clone();}}}values
 }
+pub(crate) fn terminal_settings(state:&HostState,project:Option<&str>)->Result<Value,HostError>{
+    Ok(effective(&load(state)?,project))
+}
 pub fn effective_for(state:&HostState,project:Option<&str>)->Result<Value,HostError>{let mut values=effective(&load(state)?,project);values["resources.profile"]=crate::extensions::resource_profile(state,project)?["profile"].clone();Ok(values)}
 fn validate(key:&str,value:&Value)->Result<(),HostError>{
     let valid=match key{
+        "terminal.profiles"=>value.is_array(),
+        "terminal.defaultProfile"=>value.as_str().is_some_and(|s|s.len()<=512 && !s.chars().any(char::is_control)),
+        "terminal.fontFamily"=>value.as_str().is_some_and(|s|s.len()<=128 && !s.chars().any(|c| c.is_control() || matches!(c, '"'|'\\'|';'|'{'|'}'))),
+        "terminal.fontSize"=>value.as_u64().is_some_and(|n|n==0 || (8..=40).contains(&n)),
+        "terminal.cursorStyle"=>matches!(value.as_str(),Some("block"|"bar"|"underline")),
+        "terminal.scrollback"=>value.as_u64().is_some_and(|n|n<=100_000),
         "editor.fontSize"=>value.as_u64().is_some_and(|n|(8..=40).contains(&n)),
         "ui.fontSize"=>value.as_u64().is_some_and(|n|(11..=20).contains(&n)),
         "editor.tabSize"=>value.as_u64().is_some_and(|n|(1..=8).contains(&n)),
@@ -96,14 +106,28 @@ fn validate(key:&str,value:&Value)->Result<(),HostError>{
     };
     if valid{Ok(())}else{Err(HostError::new("INVALID_ARGUMENT",format!("设置 {key} 的值不受支持")))}
 }
-const SHORTCUT_COMMANDS:&[&str]=&["file.open","command.open","file.save","file.saveAll","file.close","settings.open","sidebar.toggle","search.open","agent.toggle","terminal.toggle","focus.toggle"];
+const SHORTCUT_COMMANDS:&[&str]=&["file.open","command.open","file.save","file.saveAll","file.close","settings.open","sidebar.toggle","search.open","agent.toggle","terminal.toggle","terminal.new","focus.toggle"];
+fn clear_deleted_profiles(settings: &mut Value) {
+    let ids: Vec<_> = settings["global"]["terminal.profiles"].as_array().into_iter().flatten()
+        .filter_map(|p| p["id"].as_str().map(str::to_owned)).collect();
+    let clear = |scope: &mut Value| {
+        if scope["terminal.defaultProfile"].as_str().is_some_and(|id|
+            id.starts_with("custom:") && !ids.iter().any(|item| item == id)) {
+            scope.as_object_mut().unwrap().remove("terminal.defaultProfile");
+        }
+    };
+    clear(&mut settings["global"]);
+    if let Some(projects) = settings["projects"].as_object_mut() {
+        for fields in projects.values_mut() { clear(fields); }
+    }
+}
 fn safe_shortcut(value:&Value)->bool{let Some(value)=value.as_str()else{return false};if value.is_empty(){return true;}let parts=value.split('+').collect::<Vec<_>>();let Some((key,modifiers))=parts.split_last()else{return false};modifiers.iter().all(|part|["Meta","Ctrl","Alt","Shift"].contains(part))&&(key.chars().count()==1||["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown","Backspace","Delete","Enter","Escape","Tab","Space"].contains(key)||key.strip_prefix('F').and_then(|number|number.parse::<u8>().ok()).is_some_and(|number|(1..=24).contains(&number)))}
 fn contains_absolute_path(text:&str)->bool{
     static PATH:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
     std::path::Path::new(text).is_absolute()||PATH.get_or_init(||regex::Regex::new(r#"(?i)(?:^|[\s\"'(\[{:=>：])(?:/[^\s/]|[a-z]:[\\/]|\\\\[^\s\\])"#).unwrap()).is_match(text)
 }
 fn export_settings_fields(fields:&Value)->Value{
-    let mut result=Map::new();for key in defaults().as_object().unwrap().keys(){let Some(value)=fields.get(key)else{continue};if key=="shortcuts"{let shortcuts=value.as_object().into_iter().flatten().filter(|(command,value)|SHORTCUT_COMMANDS.contains(&command.as_str())&&safe_shortcut(value)).map(|(key,value)|(key.clone(),value.clone())).collect();result.insert(key.clone(),Value::Object(shortcuts));}else if validate(key,value).is_ok()&&!value.as_str().is_some_and(contains_absolute_path){result.insert(key.clone(),value.clone());}}
+    let mut result=Map::new();for key in defaults().as_object().unwrap().keys(){if matches!(key.as_str(),"terminal.profiles"|"terminal.defaultProfile"){continue;}let Some(value)=fields.get(key)else{continue};if key=="shortcuts"{let shortcuts=value.as_object().into_iter().flatten().filter(|(command,value)|SHORTCUT_COMMANDS.contains(&command.as_str())&&safe_shortcut(value)).map(|(key,value)|(key.clone(),value.clone())).collect();result.insert(key.clone(),Value::Object(shortcuts));}else if validate(key,value).is_ok()&&!value.as_str().is_some_and(contains_absolute_path){result.insert(key.clone(),value.clone());}}
     Value::Object(result)
 }
 fn export_settings(settings:&Value)->Value{let projects=settings["projects"].as_object().into_iter().flatten().filter(|(id,_)|uuid::Uuid::parse_str(id).is_ok()).map(|(id,fields)|(id.clone(),export_settings_fields(fields))).collect::<Map<_,_>>();json!({"schemaVersion":2,"revision":settings["revision"].as_u64().unwrap_or(0),"global":export_settings_fields(&settings["global"]),"projects":projects})}
@@ -203,8 +227,13 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             if set.contains_key("resources.profile")||unset.contains(&json!("resources.profile")){return Err(HostError::new("INVALID_ARGUMENT","请在插件中心的能力预设中确认启停影响后应用"));}
             if !global&&(set.keys().any(|key|global_only(key))||unset.iter().filter_map(Value::as_str).any(global_only)){return Err(HostError::new("INVALID_ARGUMENT","界面外观、字体、Git 程序、差异视图和快捷键仅支持全局设置"));}
             for(key,value)in set{validate(key,value)?;}let default=defaults();for key in unset{if !key.as_str().is_some_and(|k|default.get(k).is_some()){return Err(HostError::new("INVALID_ARGUMENT","未知设置项"));}}
+            let profiles_changed = set.contains_key("terminal.profiles") || unset.contains(&json!("terminal.profiles"));
+            if let Some(profiles) = set.get("terminal.profiles") {
+                crate::processes::terminal_profiles::validate_profiles(profiles, &settings["global"]["terminal.profiles"])?;
+            }
             let target=if let Some(project)=project{if settings["projects"].get(project).is_none(){settings["projects"][project]=json!({});}&mut settings["projects"][project]}else{&mut settings["global"]};
             for(key,value)in set{target[key]=value.clone();}for key in unset{target.as_object_mut().unwrap().remove(key.as_str().unwrap());}
+            if profiles_changed { clear_deleted_profiles(&mut settings); }
             settings["revision"]=json!(settings["revision"].as_u64().unwrap()+1);atomic_json(&state.data_dir().join("settings.json"),&settings)?;
             state.notify("horizon.settings.v1",project.unwrap_or("global"),settings["revision"].as_u64().unwrap(),"upsert");Ok(json!({"revision":settings["revision"],"effective":effective_for(&state,project)?}))
         }
@@ -269,6 +298,50 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
 
 #[cfg(test)]mod tests{
 use super::*;
+#[test]
+fn terminal_defaults_roundtrip_through_settings_file() {
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let state = Arc::new(HostState::new(data.path().into()).unwrap());
+    let project = state.register_project(root.path().into(),None,None).unwrap()["project"]["id"].clone();
+    let request = |scope:Value, params:Value| Call {
+        protocol_version:1, request_id:id(), scope, method:"settings_patch".into(), params, idempotency_key:Some(id())
+    };
+    let custom = format!("custom:{}",id());
+    let profile = json!({"id":custom,"name":"My shell","executable":std::env::current_exe().unwrap(),
+                         "args":["--interactive"],"cwd":".","env":{"MODE":"test"}});
+    let app = json!({"kind":"app"});
+    let scoped = json!({"kind":"project","projectId":project,"projectEpoch":1});
+    dispatch(state.clone(),request(app.clone(),json!({"scope":"global","expectedRevision":1,
+        "set":{"terminal.profiles":[profile],"terminal.defaultProfile":"bash"},"unset":[]}))).unwrap();
+    dispatch(state.clone(),request(scoped,json!({"scope":"project","projectId":project,"expectedRevision":2,
+        "set":{"terminal.defaultProfile":custom},"unset":[]}))).unwrap();
+    drop(state);
+    let state = Arc::new(HostState::new(data.path().into()).unwrap());
+    let settings = terminal_settings(&state,project.as_str()).unwrap();
+    assert_eq!(settings["terminal.defaultProfile"],custom);
+    assert_eq!(settings["terminal.profiles"][0],profile);
+    dispatch(state.clone(),request(app,json!({"scope":"global","expectedRevision":3,
+        "set":{"terminal.profiles":[]},"unset":[]}))).unwrap();
+    assert_eq!(terminal_settings(&state,project.as_str()).unwrap()["terminal.defaultProfile"],"bash");
+}
+
+#[test]
+fn terminal_defaults_are_scoped_and_local_profiles_are_not_exported(){
+    let mut settings=json!({"global":{"terminal.profiles":[{"id":"custom:old","env":{"SECRET":"local-only"}}],
+        "terminal.defaultProfile":"git-bash","terminal.fontSize":16},
+        "projects":{"app":{"terminal.defaultProfile":"custom:old"},"other":{"terminal.defaultProfile":"pwsh"}}});
+    assert_eq!(effective(&settings,Some("app"))["terminal.defaultProfile"],"custom:old");
+    assert_eq!(effective(&settings,Some("new"))["terminal.defaultProfile"],"git-bash");
+    let export=export_settings_fields(&settings["global"]);
+    assert_eq!(export,json!({"terminal.fontSize":16}));
+    settings["global"]["terminal.profiles"]=json!([]);
+    clear_deleted_profiles(&mut settings);
+    assert_eq!(effective(&settings,Some("app"))["terminal.defaultProfile"],"git-bash");
+    assert_eq!(effective(&settings,Some("other"))["terminal.defaultProfile"],"pwsh");
+    assert!(validate("terminal.cursorStyle",&json!("bar")).is_ok());
+    assert!(validate("terminal.scrollback",&json!(100001)).is_err());
+}
 #[test]fn project_behavior_inherits_without_overriding_global_ui(){
     let settings=json!({"global":{"editor.tabSize":2,"editor.fontSize":15,"ui.density":"compact","git.path":"git","shortcuts":{}},"projects":{"a":{"editor.tabSize":4,"editor.fontSize":20,"ui.density":"spacious","git.path":"/other/git","shortcuts":{"file.save":"Meta+X"}}}});
     let values=effective(&settings,Some("a"));

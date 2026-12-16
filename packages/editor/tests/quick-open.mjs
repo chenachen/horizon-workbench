@@ -10,7 +10,7 @@ import { build } from 'esbuild';
 const repository = fileURLToPath(new URL('../../../', import.meta.url));
 const evidence = { kind: 'React quick-open and search task regression', phases: [] }, output = process.argv[2];
 const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', target: 'es2022', jsx: 'automatic', write: false, outfile: '/tmp/quick-open-regression.js', plugins: [{ name: 'quick-open-fixture', setup(builder) {
-  builder.onResolve({ filter: /^\.\.\/\.\.\/bridge$|^\.\/store$|^\.\/commands$/ }, args => args.importer.endsWith('/SearchPanel.tsx') ? { path: args.path, namespace: 'fixture' } : undefined);
+  builder.onResolve({ filter: /^\.\.\/\.\.\/bridge$|^\.\/store$|^\.\/commands$/ }, args => path.basename(args.importer) === 'SearchPanel.tsx' ? { path: args.path, namespace: 'fixture' } : undefined);
   builder.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path.endsWith('/bridge') ? `export const call = (method, params, projectId) => window.quickHarness.request(method, params, projectId); export const start = (...args) => window.quickHarness.startSearch(...args);` : args.path === './store' ? `export const editorStore = { getSnapshot: () => ({ projects: new Map() }), setSearchDraft: () => {}, openFile: async (fileId, options) => { window.quickHarness.opened.push({ fileId, options }); if (fileId === 'fail') throw new Error('OPEN_FAILED'); }, saveActive: async () => { window.quickHarness.saved++; }, reportError: error => window.quickHarness.errors.push(error.message) };` : `export const editorCommands = { find: async () => { window.quickHarness.found++; }, gotoLine: async () => { window.quickHarness.went++; }, definition: async () => { window.quickHarness.definitions++; }, focus: async () => {} };` }));
 } }], stdin: { resolveDir: repository, contents: `
   import React from 'react';
@@ -25,7 +25,7 @@ const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', 
     resolveSearchHandle: () => { let rejectResult; const result = new Promise((_, reject) => { rejectResult = reject; }); h.searchStarts.at(-1).resolveHandle({ result, cancel: async () => { h.searchCancelled++; rejectResult(Object.assign(new Error('cancelled'), { code: 'CANCELLED' })); } }); },
     showSearch: () => { props.search = true; render(); },
     show: next => { props = { ...props, ...next, open: true }; render(); }, hide: () => { props.open = false; render(); },
-    resolve: (query, fileId, projectId = props.projectId) => { const request = [...h.pending].reverse().find(item => !item.done && item.params.query === query && item.projectId === projectId); if (!request) throw new Error('Missing query ' + query); request.done = true; request.resolve({ items: [{ file: { projectId, fileId, displayPath: fileId + '.ts' }, score: 1 }], generation: request.params.generation, truncated: false }); },
+    resolve: (query, fileId, projectId = props.projectId) => { const request = [...h.pending].reverse().find(item => !item.done && item.params.query === query && item.projectId === projectId); if (!request) throw new Error('Missing query ' + query); request.done = true; request.resolve({ items: [{ file: { projectId, fileId, displayPath: fileId + (fileId === 'recent' ? '.vue' : '.ts') }, score: 1 }], generation: request.params.generation, truncated: false }); },
   };
   function render() { if (props.search) { root.render(React.createElement(SearchPanel, { projectId: 'search', projectEpoch: 1 })); return; } root.render(React.createElement(QuickOpen, { ...props,
     commands: props.host ? [{ id: 'file.save', title: 'Save file', shortcut: 'Custom+S' }, { id: 'blocked', title: 'Unavailable', disabled: true, disabledReason: 'Extension disabled' }] : undefined,
@@ -48,7 +48,7 @@ try {
   await page.goto('http://127.0.0.1:' + server.address().port);
   await page.waitForFunction(() => Boolean(window.quickHarness));
   await page.locator('#origin').focus(); await show({ projectId: 'a', initialMode: 'files' });
-  assert.equal(await input.inputValue(), ''); await waitQuery(''); await resolve('', 'recent'); await options.first().waitFor();
+  assert.equal(await input.inputValue(), ''); await waitQuery(''); await resolve('', 'recent'); await options.first().locator('svg.file-kind-vue').waitFor();
   assert.deepEqual(await page.evaluate(() => window.quickHarness.opened), []);
   await input.fill('alpha'); await waitQuery('alpha'); await input.fill('beta'); await waitQuery('beta');
   await resolve('beta', 'newest'); await resolve('alpha', 'stale');
@@ -119,7 +119,7 @@ try {
   await page.evaluate(() => {
     const { send, resolveHandle } = window.quickHarness.searchStarts.at(-1);
     document.querySelector('#root').style.cssText = 'width:218px;height:580px';
-    const file = { projectId: 'search', fileId: 'a', displayPath: 'a.ts' };
+    const file = { projectId: 'search', fileId: 'a', displayPath: 'a.vue' };
     const range = from => ({ unit: 'utf16', from, to: from + 3 });
     const line = { file, line: 9, lineText: 'foo '.repeat(101) };
     const emit = items => send({ payload: { type: 'data', kind: 'search.matches', data: { items } } });
@@ -136,6 +136,7 @@ try {
   const summary = page.locator('.search-summary');
   await summary.filter({ hasText: '105 处匹配 · 2 个文件' }).waitFor();
   assert.deepEqual(await page.locator('.search-file > span:last-child').allTextContents(), ['104', '1']);
+  assert.equal(await page.locator('.search-file .file-kind-vue').count(), 1);
   const hits = page.locator('.search-match');
   assert.equal(await hits.count(), 3);
   const lastPosition = () => page.evaluate(() => window.quickHarness.opened.at(-1).options);

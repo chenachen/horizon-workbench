@@ -24,7 +24,7 @@ const bundle = await build({
   define: { 'process.env.NODE_ENV': '"production"' },
   plugins: [{ name: 'file-tree-host', setup(builder) {
     builder.onResolve({ filter: /.*/ }, ({ importer, path }) => {
-      if (importer.endsWith('/FileExplorer.tsx') && Object.hasOwn(fixtures, path)) return { path, namespace: 'fixture' };
+      if (/[\\/]FileExplorer\.tsx$/.test(importer) && Object.hasOwn(fixtures, path)) return { path, namespace: 'fixture' };
     });
     builder.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path }) => ({ contents: fixtures[path] }));
   } }],
@@ -40,7 +40,7 @@ const bundle = await build({
       entry, calls: [], version: 1,
       dirs: {
         root: [entry('src', '', 'directory'), ...Array.from({ length: 399 }, (_, i) => entry('item' + (i + 100) + '.txt'))],
-        src: [entry('name.txt', 'src/')],
+        src: [entry('name.txt', 'src/'), entry('Card.vue', 'src/')],
       },
       mount(epoch) {
         flushSync(() => root.render(<FileExplorer projectId="project" projectEpoch={epoch} onOpenFile={id => { h.active = id; }} />));
@@ -110,6 +110,8 @@ try {
   await row('src').click();
   const name = row('src/name.txt');
   await name.waitFor();
+  await row('src/Card.vue').locator('svg.file-kind-vue').waitFor();
+  assert.equal(await name.locator('.file-kind-default').count(), 1);
   await calls();
   await page.evaluate(() => {
     const h = window.tree;

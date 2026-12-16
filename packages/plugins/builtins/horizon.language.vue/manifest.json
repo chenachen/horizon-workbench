@@ -1,0 +1,35 @@
+{
+  "id": "horizon.language.vue",
+  "name": "Vue 语言支持",
+  "version": "0.1.0",
+  "description": "为 .vue 单文件组件提供文件图标和语法高亮，支持模板指令、插值、JavaScript、TypeScript 和样式。",
+  "author": "Horizon",
+  "apiVersion": 1,
+  "engines": { "horizon": ">=0.1.0 <0.2.0" },
+  "runtime": { "kind": "declarative" },
+  "activation": ["onLanguage:vue"],
+  "requires": {},
+  "optional": {
+    "horizon.language.html": "^0.1.0",
+    "horizon.language.javascript": "^0.1.0",
+    "horizon.language.css": "^0.1.0",
+    "horizon.language.json": "^0.1.0",
+    "horizon.language.markdown": "^0.1.0"
+  },
+  "capabilities": [],
+  "contributes": {
+    "languages": [
+      { "id": "vue", "aliases": ["Vue"], "extensions": [".vue"] }
+    ],
+    "grammars": [
+      { "language": "vue", "scopeName": "text.html.vue", "path": "syntaxes/vue.tmLanguage.json" },
+      { "scopeName": "vue.directives", "path": "syntaxes/vue-directives.tmLanguage.json", "injectTo": ["text.html.vue"] },
+      { "scopeName": "vue.interpolations", "path": "syntaxes/vue-interpolations.tmLanguage.json", "injectTo": ["text.html.vue"] },
+      { "scopeName": "vue.sfc.style.variable.injection", "path": "syntaxes/vue-sfc-style-variable-injection.tmLanguage.json", "injectTo": ["text.html.vue"] },
+      { "scopeName": "text.html.derivative", "path": "syntaxes/html-derivative.tmLanguage.json" },
+      { "scopeName": "text.pug", "path": "syntaxes/pug.tmLanguage.json" },
+      { "scopeName": "source.css.scss", "path": "syntaxes/scss.tmLanguage.json" },
+      { "scopeName": "source.css.less", "path": "syntaxes/less.tmLanguage.json" }
+    ]
+  }
+}

@@ -132,7 +132,7 @@ function structuralLanguage(id: string): Promise<Extension> {
     case 'json': case 'jsonc': extension = import('@codemirror/lang-json').then(module => module.json()); break;
     case 'markdown': case 'mdx': extension = import('@codemirror/lang-markdown').then(module => module.markdown()); break;
     case 'css': extension = import('@codemirror/lang-css').then(module => module.css()); break;
-    case 'html': case 'xml': extension = import('@codemirror/lang-html').then(module => module.html()); break;
+    case 'html': case 'xml': case 'vue': extension = import('@codemirror/lang-html').then(module => module.html()); break;
     case 'python': extension = import('@codemirror/lang-python').then(module => module.python()); break;
     case 'rust': extension = import('@codemirror/lang-rust').then(module => module.rust()); break;
     case 'sql': extension = import('@codemirror/lang-sql').then(module => module.sql()); break;

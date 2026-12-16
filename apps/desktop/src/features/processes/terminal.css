@@ -1,0 +1,277 @@
+.terminal-panel {
+  container: terminal / inline-size;
+  --terminal-bg: var(--h-low);
+  --terminal-hover: color-mix(in srgb, var(--text) 9%, transparent);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--terminal-bg);
+  color: var(--text);
+  font-size: var(--ui-font-size);
+}
+.terminal-panel button, .terminal-menu button {
+  flex: none;
+  min-height: 0;
+  height: 26px;
+  border: 0;
+  border-radius: 4px;
+  padding: 0 5px;
+  gap: 6px;
+  font: inherit;
+  background: transparent;
+}
+.terminal-panel button:hover:not(:disabled), .terminal-panel button[aria-expanded=true] {
+  background: var(--terminal-hover);
+}
+.terminal-panel :is(button, input):focus-visible,
+.terminal-menu :is(button, input):focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.terminal-toolbar {
+  display: flex;
+  flex: none;
+  height: 36px;
+  align-items: center;
+  padding: 0 9px 0 16px;
+  gap: 2px;
+  user-select: none;
+}
+.terminal-toolbar strong {
+  position: relative;
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 28px;
+}
+.terminal-toolbar strong::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 1.5px;
+  background: var(--accent);
+}
+.terminal-project {
+  min-width: 0;
+  flex: 1;
+  margin: 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.terminal-toolbar .terminal-current {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  font-size: 12px;
+  margin-right: 3px;
+}
+.terminal-current span, .terminal-project, .terminal-name, .terminal-exit span,
+.terminal-menu button span, .terminal-empty span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-toolbar .terminal-dropdown { padding: 0 2px; margin-left: -4px; }
+.terminal-current-actions, .terminal-row-actions { display: flex; align-items: center; gap: 2px; }
+.terminal-rule { margin: 0 5px; width: 1px; height: 14px; background: var(--border); }
+.terminal-body, .terminal-panes, .terminal-pane {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+.terminal-panes { overflow: hidden; }
+.terminal-pane { flex-direction: column; }
+.terminal-pane:has(.terminal-divider) {
+  border-right: 1px solid var(--border);
+}
+.terminal-divider {
+  position: absolute;
+  z-index: 2;
+  width: 7px;
+  inset: 0 -4px 0 auto;
+  cursor: col-resize;
+  touch-action: none;
+}
+.terminal-divider:is(:hover,:focus-visible,:active)::after {
+  content: "";
+  position: absolute;
+  inset: 0 2px;
+  background: var(--accent);
+}
+.terminal-pane .process-xterm {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  padding: 5px 1px 4px 15px;
+  background: var(--terminal-bg);
+  cursor: text;
+}
+.terminal-pane .xterm { height: 100%; }
+.terminal-pane .xterm .xterm-viewport {
+  background: var(--terminal-bg);
+  overflow: hidden;
+}
+.terminal-pane .xterm textarea.xterm-helper-textarea {
+  min-height: 0;
+  border: 0;
+  padding: 0;
+  resize: none;
+}
+.terminal-panel .terminal-pane .process-xterm[data-readonly=true] .xterm .xterm-rows .xterm-cursor {
+  animation: none !important;
+  border-bottom: none !important;
+  box-shadow: none !important;
+  outline: none !important;
+  background: transparent !important;
+  color: inherit !important;
+}
+.terminal-panel[data-multiple=true] :is(.terminal-current,.terminal-current-actions) { display: none; }
+.terminal-list {
+  flex: none;
+  width: clamp(148px, 18%, 218px);
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 3px 0;
+  border-left: 1px solid var(--border);
+  font-size: 13px;
+}
+.terminal-row {
+  display: flex;
+  align-items: center;
+  height: 26px;
+  position: relative;
+}
+.terminal-row:hover { background: var(--terminal-hover); }
+.terminal-row[data-active=true] {
+  background: var(--selection);
+  box-shadow: inset 2px 0 var(--accent);
+}
+.terminal-row .terminal-tab {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  border-radius: 0;
+  padding-left: 11px;
+}
+.terminal-row .terminal-tab:hover:not(:disabled) { background: transparent; }
+.terminal-branch { font: 15px/1 monospace; color: var(--muted); }
+.terminal-row-actions { display: none; margin-right: 4px; gap: 0; }
+.terminal-row:is(:hover,:focus-within) .terminal-row-actions { display: flex; }
+.terminal-row-actions button { height: 22px; width: 22px; padding: 0; }
+.terminal-row-actions svg { width: 14px; }
+.terminal-exit, .terminal-alert {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  padding: 3px 14px;
+  font-size: 12px;
+}
+.terminal-exit { color: var(--muted); min-height: 28px; }
+.terminal-exit button { color: var(--accent); height: 22px; }
+.terminal-failed, .terminal-alert { color: var(--error); }
+.terminal-alert { background: var(--h-red-bg); padding-block: 1px; }
+.terminal-alert span { flex: 1; overflow: auto; max-height: 42px; overflow-wrap: anywhere; }
+.terminal-empty {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 9px;
+  padding: 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.terminal-empty button { color: var(--accent); padding: 0 9px; height: 30px; font-size: 13px; }
+.terminal-empty span { max-width: 100%; }
+.terminal-empty kbd { margin-left: 8px; color: var(--muted); }
+.terminal-menu, .terminal-find {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 16px #0002, 0 1px 3px #0001;
+  padding: 4px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.terminal-menu {
+  position: fixed;
+  z-index: 90;
+  width: min(262px, calc(100vw - 12px));
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+}
+.terminal-menu button {
+  width: 100%;
+  padding: 0 10px;
+  height: 28px;
+  gap: 9px;
+  justify-content: flex-start;
+}
+.terminal-menu button:hover:not(:disabled), .terminal-menu button:focus-visible {
+  background: var(--selection);
+}
+.terminal-menu kbd, .terminal-empty kbd { font: inherit; font-size: 12px; }
+.terminal-menu kbd { margin-left: auto; color: var(--muted); }
+.terminal-menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 6px; }
+.terminal-menu label, .terminal-menu form, .terminal-find {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.terminal-menu label { padding: 4px 8px; white-space: nowrap; }
+.terminal-menu form button { width: auto; }
+:is(.terminal-menu, .terminal-find) input[type=text]:not([disabled]) {
+  flex: 1;
+  width: 0;
+  min-width: 0;
+  min-height: 26px;
+  height: 26px;
+  padding: 0 6px;
+  background: var(--h-low);
+  border-radius: 3px;
+}
+.terminal-find {
+  position: absolute;
+  top: 1px;
+  right: 12px;
+  z-index: 5;
+  width: min(350px, calc(100% - 20px));
+  gap: 2px;
+}
+.terminal-find span { font-size: 12px; color: var(--muted); margin-inline: 4px; }
+@container terminal (max-width: 620px) {
+  .terminal-list { display: none; }
+  .terminal-panel[data-multiple=true] :is(.terminal-current, .terminal-current-actions) { display: flex; }
+  .terminal-toolbar { padding-inline: 10px 5px; gap: 1px; }
+  .terminal-pane .process-xterm { padding-left: 9px; }
+}
+@container terminal (max-width: 445px) {
+  .terminal-project { visibility: hidden; margin: 0 3px; }
+  .terminal-rule { display: none; }
+  .terminal-toolbar .terminal-current { max-width: calc(100% - 226px); }
+  .terminal-exit { padding-inline: 5px; }
+}
+@container terminal (max-width: 299px) {
+  .terminal-panel .terminal-toolbar .terminal-current-actions, .terminal-toolbar strong { display: none; }
+  .terminal-toolbar .terminal-current { max-width: calc(100% - 141px); }
+  .terminal-current svg:first-child { display: none; }
+  .terminal-empty kbd { display: none; }
+}
+@media (max-height: 400px) {
+  .terminal-toolbar { height: 29px; }
+  .terminal-pane .process-xterm { padding-block: 0; }
+  .terminal-empty span { display: none; }
+  .terminal-exit { min-height: 20px; padding-block: 0; }
+}
+
+.terminal-menu .terminal-scope { display: flex; gap: 4px; }
+.terminal-menu .terminal-scope button { flex: 1; width: auto; justify-content: center; }
+.terminal-menu .terminal-scope button[aria-pressed=true] { color: var(--accent); background: var(--selection); }
+.terminal-menu [role=alert] { margin: 5px 10px; font-size: 12px; color: var(--error); }

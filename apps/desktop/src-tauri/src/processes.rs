@@ -1,4 +1,5 @@
 //! Owned PTYs and launch runs. Views never own a process lifetime.
+pub(crate) mod terminal_profiles;
 use crate::{Call, HostError, HostState};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -448,27 +449,13 @@ fn shell_arguments(shell: &str, script: &str) -> Vec<String> {
     }
     vec!["-lc".into(), script.into()]
 }
-fn terminal_shell(reference: Option<&str>) -> Result<(String, Vec<String>)> {
+fn terminal_directory(root: &Path, relative: &str) -> Result<PathBuf> {
+    let directory = cwd(root, relative)?;
+    // Only simplify after checking project containment. Windows PowerShell
+    // otherwise displays a provider-qualified path for ordinary drive paths.
     #[cfg(windows)]
-    {
-        let name = match reference.unwrap_or("powershell") {
-            "powershell" | "powershell.exe" | "zsh" => "powershell.exe",
-            "pwsh" | "pwsh.exe" => "pwsh.exe",
-            "cmd" | "cmd.exe" => "cmd.exe",
-            _ => return Err(err("INVALID_ARGUMENT", "未知 Windows shell")),
-        };
-        let shell = executable(name)?.to_string_lossy().into_owned();
-        let args = if name == "cmd.exe" { vec!["/Q".into()] } else { vec!["-NoLogo".into()] };
-        return Ok((shell, args));
-    }
-    #[cfg(unix)]
-    {
-        let shell = match reference.unwrap_or("zsh") {
-            "zsh" => "/bin/zsh", "bash" => "/bin/bash", "sh" => "/bin/sh",
-            _ => return Err(err("INVALID_ARGUMENT", "未知 shell")),
-        };
-        Ok((shell.into(), vec!["-l".into()]))
-    }
+    let directory = dunce::simplified(&directory).to_owned();
+    Ok(directory)
 }
 fn profile_path(state: &HostState, project: &str) -> PathBuf {
     state
@@ -2342,6 +2329,7 @@ fn handle(
     let fields: &[&str] = match call.method.as_str() {
         "process_list" => &["projectId"],
         "process_stop" => &["processInstanceId", "mode"],
+        "terminal_profiles" => &[],
         "terminal_create" => &["shellRef", "cwd"],
         "terminal_attach_view" => &["terminalSessionId", "afterOffset"],
         "terminal_output_ack" => &["viewSubscriptionId", "throughOffset"],
@@ -2382,34 +2370,18 @@ fn handle(
         let process = process_for(field(p, "processInstanceId")?, project)?;
         return stop_process(&process, p["mode"] == "force", Some(app));
     }
+    if call.method == "terminal_profiles" {
+        let settings = crate::settings::terminal_settings(state, None)?;
+        return terminal_profiles::describe(&settings);
+    }
     let project = project(&call)?;
     let root = state.project_root(&project)?;
     match call.method.as_str() {
         "terminal_create" => {
             let _lifecycle = lifecycle_lock().lock().unwrap();
             crate::extensions::extension_gate(state, "horizon.terminal", Some(&project))?;
-            let (shell, shell_args) = terminal_shell(p.get("shellRef").and_then(Value::as_str))?;
-            let directory = cwd(&root, p.get("cwd").and_then(Value::as_str).unwrap_or("."))?;
-            let step = LaunchStep {
-                step_id: "shell".into(),
-                title: Path::new(&shell)
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into(),
-                depends_on: vec![],
-                command: LaunchCommand::Exec {
-                    executable: shell.clone(),
-                    args: shell_args.clone(),
-                },
-                cwd: ".".into(),
-                env: BTreeMap::new(),
-                secret_refs: BTreeMap::new(),
-                mode: "pty".into(),
-                lifecycle: "service".into(),
-                ready: Ready::ProcessStarted,
-                on_ready: None,
-            };
+            let settings = crate::settings::terminal_settings(state, Some(&project))?;
+            let (shell_ref, resolved) = terminal_profiles::resolve(&settings, &root, p)?;
             let lease_id = id("terminal-lease");
             let acquired = crate::extensions::acquire_launch_requirements(
                 state,
@@ -2428,12 +2400,7 @@ fn handle(
                 .ok_or_else(|| err("EXTENSION_FAILED", "终端激活失败"))?
                 .to_string();
             let process_id = match spawn_process(
-                &Resolved {
-                    step,
-                    executable: PathBuf::from(shell),
-                    args: shell_args,
-                    cwd: directory,
-                },
+                &resolved,
                 &project,
                 "horizon.terminal",
                 None,
@@ -2457,7 +2424,7 @@ fn handle(
                 EVENT_EXTENSION,
                 json!({"extensionId":"horizon.terminal","projectId":project}),
             );
-            Ok(json!({"terminalSessionId":process_id,"processInstanceId":process_id}))
+            Ok(json!({"terminalSessionId":process_id,"processInstanceId":process_id,"shellRef":shell_ref,"cwd":resolved.step.cwd}))
         }
         "terminal_attach_view" => {
             if registry().lock().unwrap().views.len() >= 128 {
@@ -3860,13 +3827,52 @@ mod windows_tests {
     }
 
     #[test]
+    fn available_profiles_match_shell_resolution() {
+        let available = terminal_profiles::list(&crate::settings::defaults()).unwrap();
+        let profiles: Vec<_> = available.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(profiles.contains(&"powershell"), executable("powershell.exe").is_ok());
+        assert_eq!(profiles.contains(&"cmd"), executable("cmd.exe").is_ok());
+        assert_eq!(profiles.contains(&"pwsh"), executable("pwsh.exe").is_ok());
+        assert!(!profiles.contains(&"zsh"));
+    }
+
+    #[test]
+    fn git_bash_in_project_pty_when_installed() {
+        let config = crate::settings::defaults();
+        if !terminal_profiles::list(&config).unwrap().iter().any(|p| p.id == "git-bash") {
+            println!("Git Bash is not installed");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("project folder");
+        fs::create_dir(&cwd).unwrap();
+        let (_, mut resolved) = terminal_profiles::resolve(&config, directory.path(),
+            &json!({"shellRef":"git-bash","cwd":"project folder"})).unwrap();
+        assert_eq!(resolved.args, ["--login", "-i"]);
+        resolved.step.env.insert("HOME".into(), directory.path().to_string_lossy().into_owned());
+        resolved.step.env.insert("HISTFILE".into(), "/dev/null".into());
+        resolved.args.extend(["-c".into(), "printf 'HORIZON_GIT_CWD=%s\\n' \"$(basename \"$PWD\")\"; read -r answer".into()]);
+        let project = id("git-shell");
+        let _cleanup = OwnedPtyCleanup(project.clone());
+        let process_id = spawn_process(&resolved, &project, "horizon.terminal", None, None, None).unwrap();
+        let process = process_for(&process_id, Some(&project)).unwrap();
+        wait_for_output(&process, "HORIZON_GIT_CWD=project folder", Duration::from_secs(12), &mut false);
+        assert_eq!(stop_process(&process, false, None).unwrap()["exited"], true);
+        println!("Git Bash verified in an owned PTY with project-relative cwd");
+    }
+
+    #[test]
     fn owned_conpty_chinese_resize_and_stop() {
         let directory = tempfile::tempdir().unwrap();
+        let shell_directory = terminal_directory(directory.path(), ".").unwrap();
+        assert!(!shell_directory.to_string_lossy().starts_with(r"\\?\"));
+        assert!(terminal_directory(directory.path(), "..").is_err());
         let project = id("windows-conpty-test");
         let _cleanup = OwnedPtyCleanup(project.clone());
         let powershell = executable("powershell.exe").unwrap();
         let script = r#"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);
 [Console]::WriteLine('HORIZON_CONPTY_中文输出');
+[Console]::WriteLine(('HORIZON_CWD=' + $PWD.Path.Substring(0, 3)));
 while ($true) {
     [Console]::WriteLine(('HORIZON_CONPTY_SIZE={0}x{1}' -f [Console]::WindowWidth, [Console]::WindowHeight));
     Start-Sleep -Milliseconds 50;
@@ -3886,7 +3892,7 @@ while ($true) {
             on_ready: None,
         };
         let process_id = spawn_process(
-            &Resolved { step, executable: powershell, args, cwd: directory.path().to_path_buf() },
+            &Resolved { step, executable: powershell, args, cwd: shell_directory.clone() },
             &project, "horizon.terminal", None, None, None,
         ).unwrap();
         let process = process_for(&process_id, Some(&project)).unwrap();
@@ -3899,6 +3905,8 @@ while ($true) {
         assert!(job.contains_pid(pid).unwrap());
         let mut cursor_replied = false;
         wait_for_output(&process, "HORIZON_CONPTY_中文输出", Duration::from_secs(10), &mut cursor_replied);
+        let drive = shell_directory.to_string_lossy().chars().take(3).collect::<String>();
+        wait_for_output(&process, &format!("HORIZON_CWD={drive}"), Duration::from_secs(5), &mut cursor_replied);
 
         // The library's get_size alone may reflect cached dimensions. Require
         // the attached PowerShell's real Console API report after the resize.

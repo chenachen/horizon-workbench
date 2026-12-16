@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { chromium } from 'playwright';
 
 const repository = fileURLToPath(new URL('../../../', import.meta.url));
 const appRoot = path.join(repository, 'apps/desktop');
 const desktopRequire = createRequire(path.join(appRoot, 'package.json'));
-const { createServer } = await import(desktopRequire.resolve('vite'));
-const { default: react } = await import(desktopRequire.resolve('@vitejs/plugin-react'));
+const { createServer, normalizePath } = await import(pathToFileURL(desktopRequire.resolve('vite')));
+const { default: react } = await import(pathToFileURL(desktopRequire.resolve('@vitejs/plugin-react')));
+const repositoryUrl = '/@fs/' + normalizePath(repository);
 const desktopConfig = JSON.parse(await readFile(path.join(appRoot, 'src-tauri/tauri.conf.json'), 'utf8'));
 const mistManifest = JSON.parse(await readFile(path.join(repository, 'packages/plugins/builtins/horizon.theme.mist/manifest.json'), 'utf8'));
 const mistTheme = mistManifest.contributes.themes[0];
@@ -18,7 +19,7 @@ function lightSyntaxColor(name) {
   assert.ok(rule?.settings.foreground, name + ' has a declared theme color');
   return rule.settings.foreground;
 }
-const bridgePath = path.join(appRoot, 'src/bridge.ts');
+const bridgePath = normalizePath(path.join(appRoot, 'src/bridge.ts'));
 const entryId = '\0horizon-syntax-harness.js';
 const output = process.argv[2];
 const evidence = { kind: 'CodeSurface + plugin runtime + TextMate browser regression', contentSecurityPolicy: desktopConfig.app.security.csp, phases: [] };
@@ -40,11 +41,12 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { EditorView } from '@codemirror/view';
 import CodeSurface, { editorCommands } from '/src/features/editor/CodeSurface.tsx';
+import { FileKindIcon } from '/src/features/editor/FileKindIcon.tsx';
 import { editorStore, disposeEditorViews } from '/src/features/editor/store.ts';
 import { pluginRuntime, refreshPlugins } from '/src/features/plugins/service.ts';
 import { syntaxService } from '/src/features/editor/syntax.ts';
-import { builtinPackages } from '/@fs/${repository}packages/plugins/src/builtins.ts';
-import { getEditorDiagnostics } from '/@fs/${repository}packages/editor/src/metrics.ts';
+import { builtinPackages } from '${repositoryUrl}packages/plugins/src/builtins.ts';
+import { getEditorDiagnostics } from '${repositoryUrl}packages/editor/src/metrics.ts';
 import '/src/styles.css';
 import '/src/features/editor/editor.css';
 
@@ -76,7 +78,7 @@ function stateFor(manifest) {
   };
 }
 
-for (const id of [javascriptId, 'horizon.theme.mist']) {
+for (const id of [javascriptId, 'horizon.language.html', 'horizon.language.css', 'horizon.language.vue', 'horizon.theme.mist']) {
   states.set(id, stateFor(builtinPackages.find(manifest => manifest.id === id)));
 }
 
@@ -167,7 +169,9 @@ window.syntaxHarness = {
     applyMode('light');
     await refreshPlugins(projectId);
     editorStore.setProject(projectId, 1);
-    root.render(React.createElement(CodeSurface, { projectId }));
+    root.render(React.createElement(React.Fragment, null,
+      React.createElement(FileKindIcon, { projectId, path: 'src/Card.VUE' }),
+      React.createElement(CodeSurface, { projectId })));
   },
   seed(fileId, text) { files.set(fileId, text); },
   open(fileId) { return editorStore.openFile(fileId, { projectId }); },
@@ -335,7 +339,7 @@ try {
     configFile: false, root: appRoot, appType: 'custom', clearScreen: false, logLevel: 'warn',
     cacheDir: path.join(repository, '.work/vite-syntax-plugins'),
     plugins: [fixturePlugin, react()],
-    server: { host: '127.0.0.1', port: 0, hmr: false, fs: { allow: [repository] } },
+    server: { host: '127.0.0.1', port: 0, hmr: false, watch: null, fs: { allow: [repository] } },
   });
   await server.listen();
   const address = server.httpServer.address();
@@ -400,6 +404,41 @@ try {
   assert.equal(await page.evaluate(() => window.syntaxHarness.bufferSnapshot().text), secondSource);
   assert.equal(await page.evaluate(() => window.syntaxHarness.redo()), true);
   await observe('Enabling language restores inactive highlight and undo');
+
+  const vueSource = [
+    '<template>',
+    '  <MyButton v-if="visible" :title="label" @click="count++">{{ user.name }}</MyButton>',
+    '</template>',
+    '<script setup lang="ts">',
+    'const count: number = 42',
+    '</script>',
+    '<style scoped>',
+    '.card { color: v-bind(activeColor) }',
+    '</style>',
+  ].join('\n');
+  await page.evaluate(async source => {
+    window.syntaxHarness.seed('src/Card.VUE', source);
+    await window.syntaxHarness.open('src/Card.VUE');
+  }, vueSource);
+  await page.locator('svg.file-kind-vue').waitFor();
+  for (const [fragment, role] of [
+    ['MyButton', 'Tags'], ['v-if', 'Keywords'], ['visible', 'Variables'], ['click', 'Attributes'],
+    ['name', 'Properties'], ['number', 'Types'], ['42', 'Numbers and constants'],
+    ['card', 'CSS selectors'], ['color', 'Properties'], ['v-bind', 'Functions'],
+  ]) await waitColor(fragment, lightSyntaxColor(role));
+  const vue = await observe('Vue SFC highlights directives, interpolation, TypeScript and scoped CSS');
+  assert.equal(vue.language, 'vue');
+  assert.ok(vue.activations.some(item => item.extensionId === 'horizon.language.vue' && item.reason.id === 'vue'));
+  await page.evaluate(() => window.syntaxHarness.enabled('horizon.language.vue', false));
+  await waitPlain();
+  await page.locator('.file-kind-default').waitFor();
+  assert.equal(await page.locator('.file-kind-vue').count(), 0);
+  await page.evaluate(() => window.syntaxHarness.enabled('horizon.language.vue', true));
+  await waitColor('v-if', lightSyntaxColor('Keywords'));
+  await page.locator('svg.file-kind-vue').waitFor();
+  assert.equal((await observe('Vue icon and highlighting follow plugin enablement')).text, vueSource);
+  await page.evaluate(() => window.syntaxHarness.open('second.ts'));
+  await waitColor('cached', lightSyntaxColor('Strings'));
 
   await page.evaluate(() => window.syntaxHarness.tokenColors());
   await waitColor('const', '#a21c44');

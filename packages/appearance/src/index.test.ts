@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyAppearance, contrastRatio, normalizeColor, type AppearanceSnapshot } from './index';
+import { applyAppearance, contrastRatio, normalizeColor, visibleBackgroundRegion, type AppearanceSnapshot, type BackgroundAppearance } from './index';
 import { builtinThemeSurfaces } from './palettes';
 import { builtinLayouts, builtinThemes } from '../../plugins/src/builtins';
 
@@ -20,6 +20,16 @@ describe('appearance', () => {
       }
     }
   });
+  it('needs a loaded and visible image before switching a region to wallpaper mode', () => {
+    const background: BackgroundAppearance = { assetId: 'image', region: 'workbench', opacity: 0.4, overlay: 0.4, fit: 'cover', position: { x: 0.5, y: 0.5 } };
+    expect(visibleBackgroundRegion(background)).toBe('none');
+    expect(visibleBackgroundRegion({ ...background, assetId: null }, 'blob:old')).toBe('none');
+    expect(visibleBackgroundRegion({ ...background, opacity: 0 }, 'blob:image')).toBe('none');
+    expect(visibleBackgroundRegion({ ...background, overlay: 1 }, 'blob:image')).toBe('none');
+    for (const region of ['editor', 'sidebar', 'workbench'] as const) {
+      expect(visibleBackgroundRegion({ ...background, region }, 'blob:image')).toBe(region);
+    }
+  });
   it('applies themes independently of layout and preserves preferred geometry', () => {
     const variables = new Map<string, string>();
     const root = { dataset: {}, style: { setProperty: (key: string, value: string) => variables.set(key, value), removeProperty: (key: string) => variables.delete(key), colorScheme: '' } } as unknown as HTMLElement;
@@ -34,5 +44,14 @@ describe('appearance', () => {
     expect(snapshot.effective.geometryByLayout[layout.id].sidebarWidth).toBe(480);
     expect(root.dataset.background).toBe('none');
     expect(variables.get('--background-image')).toBe('none');
+    snapshot.effective.background = { ...snapshot.effective.background, assetId: 'local', opacity: 0.4, overlay: 0.4 };
+    applyAppearance(root, snapshot, layout, theme, true, 'blob:local');
+    expect(root.dataset.background).toBe('editor');
+    expect(variables.get('--background-image')).toBe('url("blob:local")');
+    expect(variables.get('--background-opacity')).toBe('0.24');
+    expect(variables.get('--background-blend')).toBe('screen');
+    snapshot.effective.colorsByTheme[theme.id].dark = { background: '#fff', text: '#111' };
+    applyAppearance(root, snapshot, layout, theme, true, 'blob:local');
+    expect(variables.get('--background-blend')).toBe('multiply');
   });
 });

@@ -4,8 +4,14 @@ import { builtinThemeSurfaces } from './palettes';
 export type { GeometryKey, LayoutDefinition, ThemeDefinition, ThemeToken };
 export type AppearanceTarget = { kind: 'global' } | { kind: 'project'; projectId: string };
 export type ColorMode = 'light' | 'dark';
+export interface BackgroundRotation {
+  mode: 'startup' | 'sequence' | 'shuffle';
+  intervalMinutes: number;
+  assetIds: string[];
+}
 export interface BackgroundAppearance {
   assetId: string | null;
+  rotation?: BackgroundRotation;
   region: 'workbench' | 'sidebar' | 'editor';
   fit: 'cover' | 'contain';
   position: { x: number; y: number };
@@ -63,15 +69,18 @@ export function normalizeColor(input: string): string | null {
   if (!rgb || rgb.slice(1).some(n => Number(n) > 255)) return null;
   return `#${rgb.slice(1).map(n => Number(n).toString(16).padStart(2, '0')).join('')}`;
 }
+function luminance(color: string): number {
+  const value = normalizeColor(color);
+  if (!value) return 0;
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(value.slice(i, i + 2), 16) / 255).map(n => n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
 export function contrastRatio(foreground: string, background: string): number {
-  const luminance = (color: string) => {
-    const value = normalizeColor(color);
-    if (!value) return 0;
-    const [r, g, b] = [1, 3, 5].map(i => parseInt(value.slice(i, i + 2), 16) / 255).map(n => n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4);
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  };
   const a = luminance(foreground), b = luminance(background);
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+export function visibleBackgroundRegion(background: BackgroundAppearance, url?: string): BackgroundAppearance['region'] | 'none' {
+  return background.assetId && url && background.opacity > 0 && background.overlay < 1 ? background.region : 'none';
 }
 export function fieldKey(field: AppearanceField): string {
   if (field.kind === 'geometry') return `geometry:${field.layoutId}:${field.key}`;
@@ -91,7 +100,7 @@ export function applyAppearance(root: HTMLElement, snapshot: AppearanceSnapshot,
   root.dataset.density = theme.density;
   const rowHeight = theme.rowHeight ?? (theme.density === 'compact' ? 28 : theme.density === 'spacious' ? 38 : 34);
   root.style.setProperty('--h-row', `${rowHeight}px`);
-  root.dataset.background = prefs.background.assetId && backgroundUrl ? prefs.background.region : 'none';
+  root.dataset.background = visibleBackgroundRegion(prefs.background, backgroundUrl);
   root.style.colorScheme = mode;
   const colors = { ...theme[mode], ...prefs.colorsByTheme[theme.id]?.[mode] };
   for (const [token, value] of Object.entries(colors)) root.style.setProperty(`--${token === 'onAccent' ? 'on-accent' : token}`, value);
@@ -112,9 +121,11 @@ export function applyAppearance(root: HTMLElement, snapshot: AppearanceSnapshot,
     if (value !== undefined) root.style.setProperty(variable, `${value}px`);
     else root.style.removeProperty(variable);
   }
-  root.style.setProperty('--background-image', backgroundUrl ? `url("${backgroundUrl}")` : 'none');
-  root.style.setProperty('--background-opacity', String(prefs.background.opacity));
-  root.style.setProperty('--background-overlay', String(prefs.background.overlay));
+  // Preserve the contribution of the old image + scrim pair in a single pass.
+  root.style.setProperty('--background-image', root.dataset.background !== 'none' ? `url("${backgroundUrl}")` : 'none');
+  root.style.setProperty('--background-opacity', String(prefs.background.opacity * (1 - prefs.background.overlay)));
+  // A theme can have a dark base even in its nominal light variant.
+  root.style.setProperty('--background-blend', luminance(colors.text) > luminance(colors.background) ? 'screen' : 'multiply');
   root.style.setProperty('--background-fit', prefs.background.fit);
   root.style.setProperty('--background-position', `${prefs.background.position.x * 100}% ${prefs.background.position.y * 100}%`);
 }

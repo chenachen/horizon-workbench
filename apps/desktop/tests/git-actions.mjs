@@ -8,6 +8,7 @@ import { chromium } from 'playwright';
 // All host calls, including saves, commits and pushes, stay in this fixture.
 const fixtures = {
   '../../bridge': `
+    export const nativeAvailable = () => true;
     export const call = (...args) => window.harness.request(...args);
     export const start = async (method, params, listener, projectId) => ({ result: call(method, params, projectId), cancel: async () => {} });
     export const subscribe = async () => ({ close: async () => {} });
@@ -39,7 +40,7 @@ const bundle = await build({
       calls: [], current: 'alpha', visible: true, review: null, dirty: true, saveFails: false, token: 'reviewed',
       snapshot(projectId) {
         return { repoId: 'repo-' + projectId, repoToken: h.token, head: { state: 'branch', name: projectId, oid: 'abc' },
-          upstream: null, files: [{ file: { projectId, fileId: 'demo', displayPath: 'demo.ts' }, kind: 'ordinary', index: 'M', worktree: 'M' }], truncated: false };
+          upstream: null, files: [{ file: { projectId, fileId: 'demo', displayPath: 'demo.vue' }, kind: 'ordinary', index: 'M', worktree: 'M' }], truncated: false };
       },
       async request(method, params, id) {
         h.calls.push({ method, params, id });
@@ -129,6 +130,7 @@ try {
   await button('关闭分支与同步').click();
 
   await reset();
+  await page.locator('.git-file-name').last().locator('svg.file-kind-vue').waitFor();
   await page.locator('.git-file-name').last().click();
   const stage = page.locator('.git-stage-action:enabled');
   await stage.waitFor();

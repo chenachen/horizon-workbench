@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 private struct PickerRequest: Decodable {
     struct Filter: Decodable { let name: String; let extensions: [String] }
-    enum Mode: String, Decodable { case file, folder, save }
+    enum Mode: String, Decodable { case file, files, folder, save }
     let mode: Mode
     let title: String?
     let filters: [Filter]
@@ -13,6 +13,7 @@ private struct PickerRequest: Decodable {
 private struct PickerReply: Encodable {
     let status: String
     var path: String? = nil
+    var paths: [String]? = nil
     var message: String? = nil
 }
 
@@ -38,11 +39,11 @@ private func reply(_ value: PickerReply) {
         case .save:
             picker = NSSavePanel()
             if let name = request.defaultFilename { picker.nameFieldStringValue = name }
-        case .file, .folder:
+        case .file, .files, .folder:
             let open = NSOpenPanel()
-            open.canChooseFiles = request.mode == .file
+            open.canChooseFiles = request.mode != .folder
             open.canChooseDirectories = request.mode == .folder
-            open.allowsMultipleSelection = false
+            open.allowsMultipleSelection = request.mode == .files
             picker = open
         }
         if let title = request.title { picker.title = title }
@@ -70,7 +71,12 @@ private func reply(_ value: PickerReply) {
         NSApp.activate(ignoringOtherApps: true)
         picker.begin { [weak self] response in
             guard let self else { return }
-            self.finish(path: response == .OK && !self.cancelled ? picker.url?.path : nil)
+            guard response == .OK && !self.cancelled else { self.finish(); return }
+            if self.request.mode == .files, let open = picker as? NSOpenPanel {
+                self.finish(paths: open.urls.map { $0.path })
+            } else {
+                self.finish(path: picker.url?.path)
+            }
         }
     }
 
@@ -82,10 +88,11 @@ private func reply(_ value: PickerReply) {
 
     @objc func requestQuit() { quitRequested = true; cancel() }
 
-    func finish(path: String? = nil) {
+    func finish(path: String? = nil, paths: [String]? = nil) {
         guard !finished else { return }
         finished = true
-        reply(PickerReply(status: quitRequested ? "quit" : path == nil ? "cancelled" : "selected", path: path))
+        let selected = path != nil || paths?.isEmpty == false
+        reply(PickerReply(status: quitRequested ? "quit" : selected ? "selected" : "cancelled", path: path, paths: paths))
         panel = nil
         DispatchQueue.main.async { NSApp.terminate(nil) }
     }

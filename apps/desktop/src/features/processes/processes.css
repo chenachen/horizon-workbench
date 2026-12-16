@@ -61,30 +61,11 @@
   outline: 2px solid var(--accent, #85afff);
   outline-offset: 2px;
 }
-.terminal-panel {
-  height: 100%;
-  padding: 9px;
-  gap: 6px;
-}
-.terminal-panel .process-toolbar input {
-  width: 160px;
-}
 .process-meta,
 .process-card small {
   font-size: 11px;
   color: var(--muted, #91a0b7);
   overflow-wrap: anywhere;
-}
-.process-xterm {
-  flex: 1;
-  min-height: 130px;
-  background: #11151d;
-  padding: 5px;
-  border-radius: 5px;
-  overflow: hidden;
-}
-.process-xterm .xterm {
-  height: 100%;
 }
 .process-empty {
   padding: 25px;
@@ -303,94 +284,8 @@
   .process-dialog {
     padding: 16px;
   }
-  .terminal-panel .process-toolbar input {
-    width: 100px;
-  }
-}
-.terminal-panel {
-  background: var(--h-low, var(--surface, #f3f6fb));
-  padding: 10px 18px 8px;
-  gap: 4px;
-}
-.terminal-toolbar {
-  flex-wrap: wrap;
-  min-height: 28px;
-  gap: 5px;
-}
-.terminal-title {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--accent, #4b72ad);
-  align-self: stretch;
-  display: flex;
-  align-items: center;
-  border-bottom: 2px solid var(--accent, #4b72ad);
-  padding: 0 2px 4px;
-}
-.terminal-header-spacer {
-  flex: 1;
-}
-.terminal-toolbar select {
-  max-width: 260px;
-  border: 0;
-  background: transparent;
-  font-size: 11px;
-  color: var(--muted, #7a879c);
-  padding: 4px;
-}
-.terminal-toolbar .terminal-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 27px;
-  border: 0;
-  background: transparent;
-  padding: 0;
-  width: 27px;
-  height: 27px;
-  font-size: 20px;
-  font-weight: 400;
-  line-height: 1;
-}
-.terminal-toolbar .terminal-return {
-  border: 0;
-  background: transparent;
-  font-size: 10px;
-  color: var(--muted, #7a879c);
-  padding: 4px;
-}
-.terminal-options {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 11px;
-  padding: 6px 0;
-}
-.terminal-options input {
-  flex: 1;
-  padding: 5px;
-}
-.terminal-panel .process-meta {
-  font-size: 10px;
-  padding: 2px 0;
-}
-.terminal-panel .process-xterm {
-  background: var(--h-low, var(--surface, #f3f6fb));
-  padding: 4px 0 0;
-  border-radius: 0;
 }
 .process-log {
   background: var(--background, #f3f6fb);
   color: var(--text, #17233b);
-}
-@media (max-width: 700px) {
-  .terminal-panel {
-    padding: 8px 10px;
-  }
-  .terminal-toolbar .terminal-return {
-    display: none;
-  }
-  .terminal-toolbar select {
-    max-width: 180px;
-  }
 }

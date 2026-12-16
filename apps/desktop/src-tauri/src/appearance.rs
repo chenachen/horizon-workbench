@@ -332,10 +332,36 @@ fn normalize_color(input: &str) -> Result<String, HostError> {
     }
     Err(invalid("颜色须为 HEX 或 RGB"))
 }
+// A single image remains a valid background. A rotation includes the pinned
+// image, so all reference checks (including presets) use the same list.
+fn background_ids(background: &Value) -> Vec<&str> {
+    match background["rotation"]["assetIds"].as_array() {
+        Some(ids) => ids.iter().filter_map(Value::as_str).collect(),
+        None => background["assetId"].as_str().into_iter().collect(),
+    }
+}
+
+fn detach_background(background: &mut Value, id: &str) {
+    let remaining: Vec<String> = background_ids(background).into_iter()
+        .filter(|item| *item != id).map(str::to_owned).collect();
+    if remaining.len() < 2 {
+        if let Some(fields) = background.as_object_mut() {
+            fields.remove("rotation");
+        }
+    } else {
+        background["rotation"]["assetIds"] = json!(remaining);
+    }
+    if background["assetId"] == id {
+        background["assetId"] = json!(remaining.first());
+    }
+}
+
+const PRESET_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
 fn validate_background(value: &Value) -> Result<(), HostError> {
     crate::protocol::allowed(
         value,
-        &["assetId", "region", "fit", "position", "opacity", "overlay"],
+        &["assetId", "region", "fit", "position", "opacity", "overlay", "rotation"],
     )?;
     if !value["assetId"].is_null()
         && !value["assetId"]
@@ -343,6 +369,25 @@ fn validate_background(value: &Value) -> Result<(), HostError> {
             .is_some_and(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
     {
         return Err(invalid("图片引用无效"));
+    }
+    if let Some(rotation) = value.get("rotation") {
+        crate::protocol::allowed(rotation, &["mode", "intervalMinutes", "assetIds"])?;
+        if !matches!(rotation["mode"].as_str(), Some("startup" | "sequence" | "shuffle"))
+            || !matches!(rotation["intervalMinutes"].as_u64(), Some(1..=1440))
+        {
+            return Err(invalid("壁纸切换方式或间隔无效"));
+        }
+        let ids = rotation["assetIds"].as_array().ok_or_else(|| invalid("请选择轮换图片"))?;
+        let mut unique = std::collections::HashSet::new();
+        for item in ids {
+            let id = item.as_str().ok_or_else(|| invalid("图片引用无效"))?;
+            if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) || !unique.insert(id) {
+                return Err(invalid("轮换图片引用无效或重复"));
+            }
+        }
+        if !ids.contains(&value["assetId"]) {
+            return Err(invalid("轮换列表需包含当前图片"));
+        }
     }
     if !["workbench", "sidebar", "editor"].contains(&value["region"].as_str().unwrap_or(""))
         || !["cover", "contain"].contains(&value["fit"].as_str().unwrap_or(""))
@@ -509,10 +554,7 @@ fn make_preset(state: &HostState, name: &str, values: &Value) -> Result<Value, H
     let fields = flatten_preferences(state, values)?;
     let mut normalized = defaults();
     overlay(&mut normalized, &fields);
-    let assets = normalized["background"]["assetId"]
-        .as_str()
-        .map(|id| vec![id])
-        .unwrap_or_default();
+    let assets = background_ids(&normalized["background"]);
     let mut package_refs = vec![];
     for (key, kind) in [("layoutId", "layouts"), ("themeId", "themes")] {
         let resource = string(&normalized, key)?;
@@ -653,10 +695,11 @@ pub async fn dispatch(
         "appearance_layout_prepare" => &["target", "expectedRevision", "layoutId"],
         "appearance_preset_prepare" => &["target", "expectedRevision", "presetId"],
         "appearance_layout_apply" | "appearance_preset_apply" => &["planId", "digest"],
-        "appearance_background_pick" | "appearance_preset_list" => &[],
+        "appearance_background_pick" => &["multiple"],
+        "appearance_background_list" | "appearance_preset_list" => &[],
         "appearance_background_import" | "appearance_preset_import" => &["selectionToken"],
         "appearance_background_read" => &["previewToken", "thumbnail"],
-        "appearance_background_remove" => &["assetId", "expectedRevision"],
+        "appearance_background_remove" => &["assetId", "expectedRevision", "expectedAppearanceRevision"],
         "appearance_preset_pick" => &["purpose"],
         "appearance_preset_save" => &["id", "expectedRevision", "name", "values"],
         "appearance_preset_delete" => &["id", "expectedRevision"],
@@ -693,6 +736,15 @@ pub async fn dispatch(
         } else {
             crate::picker::Request::file().filter("Horizon 外观组合", &["json"])
         };
+        if call.method == "appearance_background_pick" && params["multiple"] == true {
+            let paths = crate::picker::pick_files(&app, &call, request).await?;
+            // HostState keeps at most 128 live file selections.
+            if paths.len() > 128 {
+                return Err(invalid("每次最多选择 128 张图片，请分批导入"));
+            }
+            let tokens: Vec<_> = paths.into_iter().map(|path| state.register_selection(path)).collect();
+            return Ok(json!({"selectionTokens":tokens}));
+        }
         let selected = crate::picker::pick(&app, &call, request).await?;
         let token = selected.map(|path| state.register_selection(path));
         return Ok(json!({"selectionToken":token}));
@@ -707,9 +759,13 @@ pub async fn dispatch(
                 .map_err(|e| HostError::new("IO_ERROR", e.to_string()))??;
         let _lock = STORAGE_LOCK.lock().unwrap();
         let mut store = load(&state)?;
-        store
-            .assets
-            .insert(string(&asset, "id")?.into(), asset.clone());
+        let id = string(&asset, "id")?;
+        if let Some(existing) = store.assets.get(id) {
+            return Ok(existing.clone());
+        }
+        let mut asset = asset;
+        asset["order"] = json!(store.revision + 1);
+        store.assets.insert(string(&asset, "id")?.into(), asset.clone());
         save(&state, &mut store)?;
         return Ok(asset);
     }
@@ -779,7 +835,7 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
                         )?;
                     }
                     if key == "background" {
-                        if let Some(id) = value["assetId"].as_str() {
+                        for id in background_ids(&value) {
                             if !store.assets.contains_key(id) {
                                 return Err(HostError::new("NOT_FOUND", "背景图片不存在"));
                             }
@@ -878,7 +934,7 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
                     ));
                 }
             }
-            if let Some(id) = values["background"]["assetId"].as_str() {
+            for id in background_ids(&values["background"]) {
                 if !store.assets.contains_key(id) {
                     missing_assets.push(id.to_owned());
                 }
@@ -955,7 +1011,7 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
                 }
             }
             if plan.preset {
-                if let Some(id) = plan.values["background"]["assetId"].as_str() {
+                for id in background_ids(&plan.values["background"]) {
                     if !store.assets.contains_key(id) {
                         return Err(HostError::new("NOT_FOUND", "组合背景图片缺失"));
                     }
@@ -988,6 +1044,11 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
                 Ok(json!({"status":"applied","snapshot":snap}))
             }
         }
+        "appearance_background_list" => {
+            let mut items: Vec<_> = store.assets.values().collect();
+            items.sort_by_key(|asset| asset["order"].as_u64().unwrap_or_default());
+            Ok(json!({"items":items}))
+        }
         "appearance_background_read" => {
             let id = string(params, "previewToken")?;
             if !store.assets.contains_key(id) {
@@ -1012,20 +1073,25 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
                 return Err(HostError::new("STALE_VERSION", "图片记录已更新"));
             }
             let mut references = vec![];
-            if store
-                .global
-                .get("background")
-                .is_some_and(|b| b["assetId"] == id)
-            {
-                references.push("global".to_string());
+            if let Some(bg) = store.global.get_mut("background") {
+                if background_ids(bg).contains(&id) {
+                    if let Some(expected) = params.get("expectedAppearanceRevision") {
+                        if expected.as_u64() != Some(store.revision) {
+                            return Err(HostError::new("STALE_VERSION", "外观已更新，请刷新后再移除"));
+                        }
+                        detach_background(bg, id);
+                    } else {
+                        references.push("global".to_string());
+                    }
+                }
             }
             for (key, fields) in &store.projects {
-                if fields.get("background").is_some_and(|b| b["assetId"] == id) {
+                if fields.get("background").is_some_and(|b| background_ids(b).contains(&id)) {
                     references.push(key.clone());
                 }
             }
             for preset in &store.presets {
-                if preset["values"]["background"]["assetId"] == id {
+                if background_ids(&preset["values"]["background"]).contains(&id) {
                     references.push(preset["id"].as_str().unwrap_or("").into());
                 }
             }
@@ -1034,6 +1100,9 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
                     .details(json!({"references":references})));
             }
             let path = asset_path(&state, id)?;
+            store.assets.remove(id);
+            save(&state, &mut store)?;
+            changed(&app, &store, "global");
             if path.exists() {
                 fs::remove_file(&path)?;
             }
@@ -1041,8 +1110,6 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
             if thumb.exists() {
                 fs::remove_file(thumb)?;
             }
-            store.assets.remove(id);
-            save(&state, &mut store)?;
             Ok(json!({"removed":true,"references":[]}))
         }
         "appearance_preset_list" => Ok(json!({"items":store.presets})),
@@ -1091,16 +1158,26 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
             let mut values = preset["values"].clone();
             let mut assets = vec![];
             if params["includeBackground"] == true {
-                if let Some(id) = values["background"]["assetId"].as_str() {
-                    let data = fs::read(asset_path(&state, id)?)?;
+                let mut total = 0;
+                for id in background_ids(&values["background"]) {
+                    let path = asset_path(&state, id)?;
+                    total += fs::metadata(&path)?.len().div_ceil(3) * 4;
+                    if total > PRESET_MAX_BYTES {
+                        return Err(HostError::new("RESOURCE_LIMIT", "组合超过 50 MiB，请减少轮换图片或取消包含背景"));
+                    }
+                    let data = fs::read(path)?;
                     assets.push(json!({"id":id,"sha256":format!("{:x}",Sha256::digest(&data)),"data":STANDARD.encode(data)}));
                 }
             } else {
                 values["background"]["assetId"] = Value::Null;
+                values["background"].as_object_mut().unwrap().remove("rotation");
             }
             let output = json!({"schemaVersion":1,"name":preset["name"],"values":values,"packageRefs":preset["packageRefs"],"assets":assets});
             let bytes = serde_json::to_vec_pretty(&output)?;
             let count = bytes.len();
+            if count as u64 > PRESET_MAX_BYTES {
+                return Err(HostError::new("RESOURCE_LIMIT", "组合资源包不可超过 50 MiB"));
+            }
             if state.is_cancelled(&call.request_id) {
                 return Err(HostError::new("CANCELLED", "组合导出已取消"));
             }
@@ -1109,7 +1186,7 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
         }
         "appearance_preset_import" => {
             let path = state.resolve_selection(string(params, "selectionToken")?)?;
-            if fs::metadata(&path)?.len() > 50 * 1024 * 1024 {
+            if fs::metadata(&path)?.len() > PRESET_MAX_BYTES {
                 return Err(HostError::new(
                     "RESOURCE_LIMIT",
                     "组合资源包不可超过 50 MiB",
@@ -1169,15 +1246,14 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
                 preset["packageRefs"] = json!(refs);
             }
             if let Some(assets) = value["assets"].as_array() {
-                if assets.len() > 1 {
-                    return Err(invalid("组合只允许一张背景图"));
-                }
+                let mut expected: std::collections::HashSet<_> =
+                    background_ids(&preset["values"]["background"]).into_iter().collect();
                 for asset in assets {
                     crate::protocol::allowed(asset, &["id", "sha256", "data"])?;
                     let id = string(asset, "id")?;
                     let dest = asset_path(&state, id)?;
-                    if preset["values"]["background"]["assetId"] != id {
-                        return Err(invalid("未引用的图片资源"));
+                    if !expected.remove(id) {
+                        return Err(invalid("图片资源重复或未被引用"));
                     }
                     let bytes = STANDARD
                         .decode(string(asset, "data")?)
@@ -1210,7 +1286,7 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
                             ImageFormat::Png,
                         )
                         .map_err(|error| HostError::new("IO_ERROR", error.to_string()))?;
-                    store.assets.insert(id.into(),json!({"id":id,"revision":1,"contentHash":id,"mediaType":"image/png","width":w,"height":h,"bytes":bytes.len().to_string(),"previewToken":id}));
+                    store.assets.entry(id).or_insert_with(|| json!({"id":id,"revision":1,"contentHash":id,"mediaType":"image/png","width":w,"height":h,"bytes":bytes.len().to_string(),"previewToken":id,"order":store.revision + 1}));
                 }
             } else if !value["assets"].is_null() {
                 return Err(invalid("图片资源列表无效"));
@@ -1222,10 +1298,8 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
                     warnings.push(format!("{id} 尚未安装或启用，应用前需在插件中心处理"));
                 }
             }
-            if let Some(id) = preset["values"]["background"]["assetId"].as_str() {
-                if !store.assets.contains_key(id) {
-                    warnings.push("背景图片缺失，应用前需选择其他组合或重新导入资源包".into());
-                }
+            if background_ids(&preset["values"]["background"]).iter().any(|id| !store.assets.contains_key(*id)) {
+                warnings.push("背景图片缺失，应用前需选择其他组合或重新导入资源包".into());
             }
             store.presets.push(preset.clone());
             save(&state, &mut store)?;
@@ -1238,6 +1312,33 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotations_validate_references_and_preserve_single_image_settings() {
+        let mut bg = background();
+        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        bg["assetId"] = json!(a);
+        assert_eq!(background_ids(&bg), [a.as_str()]);
+        bg["rotation"] = json!({"mode":"shuffle", "intervalMinutes":15, "assetIds":[a,b,c]});
+        validate_background(&bg).unwrap();
+        for ids in [json!([]), json!([b,c]), json!([a,a]), json!([a,"file.png"])] {
+            let mut broken = bg.clone();
+            broken["rotation"]["assetIds"] = ids;
+            assert!(validate_background(&broken).is_err());
+        }
+        for interval in [0, 1441] {
+            let mut broken = bg.clone();
+            broken["rotation"]["intervalMinutes"] = json!(interval);
+            assert!(validate_background(&broken).is_err());
+        }
+        detach_background(&mut bg, &a);
+        assert_eq!(bg["assetId"], b);
+        assert_eq!(background_ids(&bg), [b.as_str(), c.as_str()]);
+        detach_background(&mut bg, &c);
+        assert!(bg.get("rotation").is_none());
+        assert_eq!(background_ids(&bg), [b.as_str()]);
+        detach_background(&mut bg, &b);
+        assert_eq!(bg, background());
+    }
     #[test]
     fn project_appearance_reads_do_not_require_live_epoch_but_writes_do() {
         let data = tempfile::tempdir().unwrap();

@@ -249,7 +249,8 @@ fn startup_syncs_builtin_presentation_without_replacing_capabilities_or_user_pol
     let fixture = Fixture::new();
     let original = fixture.registry();
     let ids: Vec<String> = original["records"].as_object().unwrap().keys().cloned().collect();
-    assert_eq!(ids.len(), 34);
+    assert_eq!(ids.len(), 35);
+    assert!(ids.iter().any(|id| id == "horizon.language.vue"));
     fixture.edit(|registry| {
         for id in &ids {
             let record = &mut registry["records"][id];

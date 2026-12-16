@@ -1,0 +1,36 @@
+.terminal-settings .setting-control select { width: 190px; max-width: 100%; }
+.terminal-config-heading, .terminal-config-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.terminal-config-heading { justify-content: space-between; }
+.terminal-config-heading .settings-group-label { margin: 0; }
+.terminal-config-heading + p, .terminal-config-form small, .terminal-config-item small {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.terminal-config-heading + p { margin: 6px 0 10px; }
+.terminal-config-item { padding: 9px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.terminal-config-item > div { flex: 1; min-width: 100px; }
+.terminal-config-item button { padding: 4px 8px; }
+.terminal-config-item :is(strong, small) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.terminal-config-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px;
+  background: var(--h-low);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.terminal-config-form label { display: grid; gap: 6px; min-width: 0; }
+.terminal-config-form :is(input, textarea) { width: 100%; min-width: 0; }
+.terminal-config-form textarea { resize: vertical; line-height: 1.55; }
+.terminal-config-form .wide { grid-column: 1 / -1; }
+.terminal-config-form .settings-button-row { justify-content: end; margin-top: 0; }
+@media (max-width: 670px) {
+  .terminal-config-form { grid-template-columns: minmax(0, 1fr); }
+}

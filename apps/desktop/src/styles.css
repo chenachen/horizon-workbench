@@ -78,6 +78,33 @@ h3 { font-size: 14px; font-weight: 550; }
 .quick-open-button kbd { margin-left: auto; }
 :root[data-layout='unified'] .topbar, :root[data-layout='compact'] .topbar { border-bottom: 1px solid var(--border); }
 .topbar .plugin-entry, .topbar .terminal-entry { width: auto; padding-inline: 6px; gap: 6px; font-size: 12px; color: var(--text); }
+.topbar:has(> .window-controls) { padding-inline: 16px 0; }
+.topbar:has(> .window-controls) .topbar-space { min-width: 32px; align-self: stretch; }
+.window-controls { display: flex; flex: none; align-self: stretch; }
+.window-controls button { width: 46px; padding: 0; min-height: 0; border: none; border-radius: 0; background: transparent; }
+.window-controls button:hover { background: color-mix(in srgb, var(--text) 12%, transparent); }
+.window-controls .window-close:hover { color: white; background: #c42b1c; }
+@media (max-width: 1100px) {
+  .topbar:has(> .window-controls) { gap: 6px; }
+  .topbar:has(> .window-controls) .quick-open-button { min-width: 34px; width: 34px; padding: 8px; }
+  .topbar:has(> .window-controls) .quick-open-button :is(span, kbd) { display: none; }
+}
+@media (max-width: 800px) {
+  .topbar:has(> .window-controls) { gap: 3px; padding-left: 6px; }
+  .topbar:has(> .window-controls) :is(.brand, .terminal-entry, .plugin-entry) > span { display: none; }
+  .topbar:has(> .window-controls) .focus-exit { min-width: 24px; font-size: 0; gap: 0; padding: 4px; }
+  .window-controls button { width: clamp(26px, 6vw, 46px); }
+}
+@media (max-width: 510px) {
+  .topbar:has(> .window-controls) > button:is(.icon-button,.quick-open-button,.focus-exit) {
+    width: 24px; min-width: 24px; height: 24px; min-height: 24px; padding: 2px; justify-content: center;
+  }
+  .topbar:has(> .window-controls) .topbar-space { min-width: 16px; }
+}
+@media (max-width: 360px) {
+  .topbar:has(> .window-controls) { gap: 1px; padding-left: 2px; }
+  .window-controls button { width: 24px; }
+}
 .project-navigation { grid-area: navigation; display: flex; flex-direction: column; align-items: stretch; padding: 10px 7px 12px; min-height: 0; min-width: 0; overflow: hidden; gap: 8px; user-select: none; }
 .project-navigation > .icon-button { align-self: center; }
 .nav-divider { height: 1px; background: var(--border); margin: 2px 12px; }
@@ -442,22 +469,33 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
   :root[data-layout='dock'] .auxiliary-panel { border-radius: 22px; }
 }
 
-/* Imported images are separate layers; text always remains opaque. */
-:root[data-background='workbench'] .horizon-app::before, :root[data-background='sidebar'] .primary-sidebar::before, :root[data-background='editor'] .editor-region::before { content: ''; position: absolute; inset: 0; background-image: var(--background-image); background-size: var(--background-fit, cover); background-position: var(--background-position, center); background-repeat: no-repeat; opacity: var(--background-opacity, .12); z-index: -1; pointer-events: none; }
-:root[data-background='workbench'] .horizon-app::after, :root[data-background='sidebar'] .primary-sidebar::after, :root[data-background='editor'] .editor-region::after { content: ''; position: absolute; inset: 0; background: var(--background); opacity: var(--background-overlay, .85); z-index: -1; pointer-events: none; }
+/* One image per region, above workbench surfaces (including canvases and
+   drawers up to 31), below floating menus and native modal dialogs. */
 :root[data-background='workbench'] .horizon-app { position: relative; background: var(--background); }
-:root[data-background='sidebar'] .primary-sidebar, :root[data-background='editor'] .editor-region { isolation: isolate; }
-:root[data-background='editor'] .editor-region::after { background: var(--surface); }
-:root[data-background='editor'] .editor-region .editor-workbench,
-:root[data-background='editor'] .editor-region .cm-editor,
-:root[data-background='editor'] .editor-region .cm-gutters,
-:root[data-background='workbench'] .horizon-app > .editor-region,
-:root[data-background='workbench'] .horizon-app > .primary-sidebar,
-:root[data-background='workbench'] .editor-region .editor-workbench,
-:root[data-background='workbench'] .editor-region .cm-editor,
-:root[data-background='workbench'] .editor-region .cm-gutters,
-:root[data-background='workbench'] .primary-sidebar .project-search,
-:root[data-background='sidebar'] .primary-sidebar .project-search { background-color: transparent; }
+:root[data-background='workbench'] .horizon-app,
+:root[data-background='sidebar'] .primary-sidebar,
+:root[data-background='editor'] .editor-region {
+  isolation: isolate;
+  scrollbar-color: color-mix(in srgb, var(--muted) 55%, transparent) transparent;
+}
+/* Width is not inherited. Keep explicit per-control scrollbar rules stronger. */
+:where(:root[data-background='workbench'] .horizon-app,
+       :root[data-background='sidebar'] .primary-sidebar,
+       :root[data-background='editor'] .editor-region) * { scrollbar-width: thin; }
+:root[data-background='workbench'] .horizon-app::after,
+:root[data-background='sidebar'] .primary-sidebar::after,
+:root[data-background='editor'] .editor-region::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 32;
+  pointer-events: none;
+  user-select: none;
+  border-radius: inherit;
+  background: var(--background-image) var(--background-position, center) / var(--background-fit, cover) no-repeat;
+  opacity: var(--background-opacity);
+  mix-blend-mode: var(--background-blend);
+}
 :root[data-mode='dark'] { color-scheme: dark; }
 
 @media (max-width: 1240px) {
@@ -672,6 +710,13 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
   .project-navigation .nav-divider { display: none; }
 }
 
+/* Span both existing grid areas, retaining the saved split height on restore. */
+.horizon-app > .bottom-panel:not([hidden]):has(.terminal-panel[data-maximized=true]) {
+  grid-row: editor-start / bottom-end;
+}
+.horizon-app:has(> .bottom-panel:not([hidden]) .terminal-panel[data-maximized=true]) > .editor-region,
+.bottom-panel:has(.terminal-panel[data-maximized=true]) > .resize-handle { visibility: hidden; }
+
 /* At high page zoom, keep the terminal and status bar inside the window.
    Reserve one toolbar row and at least one editable line above the split. */
 @media (max-height: 400px) {
@@ -684,15 +729,6 @@ legend { padding: 0 6px; font-size: 12px; font-weight: 500; }
   .bottom-panel > .panel-heading > .icon-button { min-height: 24px; min-width: 24px; height: 24px; width: 24px; padding: 2px; }
   .bottom-panel > .panel-heading > .panel-project { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bottom-panel > .empty-state { overflow: auto; justify-content: flex-start; gap: 4px; padding: 4px; }
-  .bottom-panel > .terminal-panel { overflow: auto; padding: 2px 5px; gap: 2px; }
-  .bottom-panel .terminal-toolbar { flex-wrap: nowrap; overflow-x: auto; flex-shrink: 0; gap: 3px; }
-  .bottom-panel .terminal-toolbar select { min-width: 48px; flex-shrink: 1; }
-  .bottom-panel .terminal-panel .process-meta { display: none; }
-  .bottom-panel .terminal-panel .process-xterm { min-height: 28px; padding: 0; }
-  .bottom-panel .terminal-panel .process-empty { padding: 4px; }
-}
-@media (max-height: 400px) and (max-width: 510px) {
-  .bottom-panel .terminal-toolbar .terminal-title { display: none; }
 }
 @media (max-height: 300px) {
   :root:is([data-layout='tabs'],[data-layout='dock']) .terminal-open .editor-region .editor-file-toolbar { display: none; }
