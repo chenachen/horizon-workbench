@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
@@ -15,8 +16,11 @@ const fixtures = {
   '../../components/Modal': 'export const Loading = () => null;',
   './OutlinePanel': 'export const OutlinePanel = () => null;',
   './store': `
-    export const useEditor = () => ({ projects: new Map([['project', { activeFileId: window.tree.active }]]) });
-    export const editorStore = { getBuffer: () => window.tree.buffer, setExpanded() {} };
+    export const editorStore = {
+      getSnapshot: () => ({ projects: new Map([['project', { activeFileId: window.tree.active }]]) }),
+      subscribe(listener) { window.tree.notifyEditor = listener; return () => { window.tree.notifyEditor = null; }; },
+      getBuffer: () => window.tree.buffer, setExpanded() {}, collapseFolders() { window.tree.collapsed++; },
+    };
   `,
 };
 const bundle = await build({
@@ -24,7 +28,7 @@ const bundle = await build({
   define: { 'process.env.NODE_ENV': '"production"' },
   plugins: [{ name: 'file-tree-host', setup(builder) {
     builder.onResolve({ filter: /.*/ }, ({ importer, path }) => {
-      if (/[\\/]FileExplorer\.tsx$/.test(importer) && Object.hasOwn(fixtures, path)) return { path, namespace: 'fixture' };
+      if (/[\\/](?:FileExplorer\.tsx|directoryNavigation\.ts)$/.test(importer) && Object.hasOwn(fixtures, path)) return { path, namespace: 'fixture' };
     });
     builder.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path }) => ({ contents: fixtures[path] }));
   } }],
@@ -34,16 +38,18 @@ const bundle = await build({
     import { FileExplorer } from './apps/desktop/src/features/editor/FileExplorer';
     const root = createRoot(document.querySelector('main'));
     const entry = (name, prefix = '', kind = 'file') => ({
-      entryId: name, name, kind, file: { projectId: 'project', fileId: name, displayPath: prefix + name }
+      entryId: name, name, kind, file: { projectId: 'project', fileId: name, get displayPath() { h.pathReads++; return prefix + name; } }
     });
     const h = window.tree = {
-      entry, calls: [], version: 1,
+      entry, calls: [], collapsed: 0, version: 1, pathReads: 0,
       dirs: {
         root: [entry('src', '', 'directory'), ...Array.from({ length: 399 }, (_, i) => entry('item' + (i + 100) + '.txt'))],
-        src: [entry('name.txt', 'src/'), entry('Card.vue', 'src/')],
+        src: [entry('name.txt', 'src/'), entry('Card.vue', 'src/'), entry('.env', 'src/'), entry('.github', 'src/', 'directory'),
+          entry('.gitignore', 'src/'), entry('.git', 'src/', 'directory'), entry('Thumbs.db', 'src/')],
+        '.github': [entry('workflow.yml', 'src/.github/')],
       },
-      mount(epoch) {
-        flushSync(() => root.render(<FileExplorer projectId="project" projectEpoch={epoch} onOpenFile={id => { h.active = id; }} />));
+      mount(epoch, showHidden = 'auto', rootDisplayPath) {
+        flushSync(() => root.render(<FileExplorer projectId="project" projectEpoch={epoch} rootDisplayPath={rootDisplayPath} showHidden={showHidden} onOpenFile={id => { h.active = id; }} />));
       },
       change(fileChange) { h.notify({ scope: { projectId: 'project' }, fileChange }); },
       async request(method, params) {
@@ -68,23 +74,66 @@ const bundle = await build({
     h.mount(1);
   ` },
 });
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
 try {
   const page = await browser.newPage();
   page.setDefaultTimeout(4000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.setContent('<style>:root{--h-row:34px}.file-tree-scroll{height:270px;overflow:auto}.file-tree-row{left:0;right:0}</style><main></main>');
+  await page.setContent('<!doctype html><style>:root{--h-row:34px}.file-explorer .file-tree-scroll{height:270px;flex:none;padding:0}</style><main></main>');
+  for (const path of ['../src/styles.css', '../src/controls.css', '../src/features/editor/editor.css']) {
+    await page.addStyleTag({ content: await readFile(new URL(path, import.meta.url), 'utf8') });
+  }
   await page.addScriptTag({ content: bundle.outputFiles[0].text });
   const row = path => page.locator('[role="treeitem"][title="' + path + '"]');
   const tree = page.getByRole('tree');
   const calls = () => page.evaluate(() => window.tree.calls.splice(0));
   const more = page.locator('.tree-more-page');
   await more.waitFor();
+  assert.equal((await row('src').boundingBox()).height, 22, 'tree rows should be compact independently of other lists');
+  await tree.evaluate(el => { el.scrollTop = 22 * 80; });
+  await row('item179.txt').waitFor();
+  const setTreeSize = (font, padding) => page.evaluate(([font, padding]) => {
+    document.documentElement.style.setProperty('--ui-font-size', font + 'px');
+    document.documentElement.style.setProperty('--h-tree-padding', padding + 'px');
+  }, [font, padding]);
+  for (const [font, padding, height] of [[11, 0, 18], [20, 0, 25], [20, 12, 49], [13, 2, 22]]) {
+    await setTreeSize(font, padding);
+    await page.waitForFunction(h => document.querySelector('.file-tree-scroll').scrollTop === h * 80, height);
+    const first = await row('item179.txt').boundingBox();
+    const next = await row('item180.txt').boundingBox();
+    assert.equal(next.y - first.y, height);
+    assert.equal(first.height, height);
+    assert.deepEqual(await row('item179.txt').evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.fontSize, style.paddingTop, style.paddingBottom];
+    }), [font + 'px', padding + 'px', padding + 'px']);
+  }
+  await tree.evaluate(el => { el.scrollTop = 0; });
   await page.evaluate(() => { window.tree.stale = true; });
   await more.click();
   await more.waitFor({ state: 'detached' });
   assert.deepEqual((await calls()).map(c => c.params.limit), [200, 200, 400], 'recover from an expired cursor without losing the requested page');
+  // Playwright scrolls to the last row to click "load more". Return to the
+  // first virtual window before measuring small scrolls within that window.
+  await tree.evaluate(el => { el.scrollTop = 0; });
+  await row('src').waitFor();
+  const reads = await tree.evaluate(async el => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    await frame();
+    const h = window.tree;
+    h.pathReads = 0;
+    for (let i = 1; i <= 6; i++) {
+      h.notifyEditor();
+      el.scrollTop = 22 * i;
+      await frame();
+    }
+    await frame();
+    return h.pathReads;
+  });
+  assert.equal(reads, 0, 'scrolling within overscan and unrelated editor events do not rebuild visible rows');
+  await page.evaluate(() => { window.tree.active = 'item101.txt'; window.tree.notifyEditor(); });
+  await page.locator('[title="item101.txt"][aria-selected="true"]').waitFor();
   await tree.evaluate(el => { el.scrollTop = el.scrollHeight; });
   const last = row('item498.txt');
   await last.click();
@@ -104,15 +153,71 @@ try {
   });
   await page.locator('[data-index="400"][aria-selected="true"]').waitFor();
   assert.equal(await last.getAttribute('tabindex'), '0');
-  assert.equal(await tree.evaluate(el => el.scrollTop), top + 34, 'preserve viewport when a row is inserted above it');
+  assert.equal(await tree.evaluate(el => el.scrollTop), top + 22, 'preserve viewport when a row is inserted above it');
   assert.deepEqual((await calls()).map(c => c.params.limit), [400, 200], 'coalesce directory changes, keeping a selection pushed onto another page');
   await tree.evaluate(el => { el.scrollTop = 0; });
   await row('src').click();
   const name = row('src/name.txt');
   await name.waitFor();
+  await row('src').locator('.folder-kind-source[data-open=true]').waitFor();
   await row('src/Card.vue').locator('svg.file-kind-vue').waitFor();
-  assert.equal(await name.locator('.file-kind-default').count(), 1);
+  assert.equal(await name.locator('.file-kind-text').count(), 1);
   await calls();
+  const toolbar = page.locator('.file-explorer-toolbar');
+  assert.deepEqual(await toolbar.locator('button').evaluateAll(buttons => buttons.map(b => b.title)), ['新建文件', '新建目录', '刷新文件树', '全部折叠']);
+  const checkVisibility = async mode => {
+    await page.evaluate(value => window.tree.mount(1, value), mode);
+    for (const path of ['src/.env', 'src/.gitignore', 'src/.github']) assert.equal(await row(path).count(), Number(mode !== false), path);
+    for (const path of ['src/.git', 'src/Thumbs.db']) assert.equal(await row(path).count(), Number(mode === true), path);
+  };
+  await checkVisibility('auto');
+  await checkVisibility(true);
+  await checkVisibility(false);
+  await checkVisibility('auto');
+  assert.deepEqual(await calls(), [], 'file visibility only filters already loaded entries');
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { async writeText(text) {
+      if (window.tree.rejectCopy) throw new Error('剪贴板被占用');
+      window.tree.copied = text;
+    } } });
+  });
+  for (const [root, path, command, expected] of [
+    ['D:\\项目 A\\', 'src/name.txt', '复制绝对路径', 'D:\\项目 A\\src\\name.txt'],
+    ['D:\\', 'src', '复制绝对路径', 'D:\\src'],
+    ['\\\\server\\share', 'src/name.txt', '复制绝对路径', '\\\\server\\share\\src\\name.txt'],
+    ['/Users/demo', 'src/name.txt', '复制绝对路径', '/Users/demo/src/name.txt'],
+    ['/', 'src', '复制绝对路径', '/src'],
+    ['/Users/demo', 'src/name.txt', '复制相对路径', 'src/name.txt'],
+    ['/Users/demo', 'src/name.txt', '复制名称', 'name.txt'],
+  ]) {
+    await page.evaluate(value => window.tree.mount(1, 'auto', value), root);
+    await row(path).click({ button: 'right' });
+    assert.equal(await page.getByRole('menuitem', { name: /搜索/ }).count(), 0, 'search unavailable without a handler');
+    await page.getByRole('menuitem', { name: command }).click();
+    assert.equal(await page.evaluate(() => window.tree.copied), expected);
+    assert.equal(await page.getByRole('menu').count(), 0);
+  }
+  await page.evaluate(() => { window.tree.rejectCopy = true; });
+  await name.press('Shift+F10');
+  await page.getByRole('menuitem', { name: '复制绝对路径' }).press('Enter');
+  await page.getByRole('alert').filter({ hasText: '复制失败：剪贴板被占用' }).waitFor();
+  await page.getByRole('button', { name: '关闭提示' }).click();
+  assert.deepEqual(await calls(), [], 'copy actions do not open or read files');
+  await row('src/.github').click();
+  const workflow = row('src/.github/workflow.yml');
+  await workflow.waitFor();
+  await calls();
+  const collapse = toolbar.getByRole('button', { name: '全部折叠' });
+  await collapse.click();
+  await name.waitFor({ state: 'detached' });
+  await collapse.press('Space');
+  assert.equal(await page.evaluate(() => window.tree.collapsed), 1, 'collapse once per project, skip an already collapsed tree');
+  assert.deepEqual(await calls(), [], 'collapse does not reread directories');
+  await row('src').click();
+  await name.waitFor();
+  assert.equal(await row('src/.github').getAttribute('aria-expanded'), 'false');
+  assert.equal(await workflow.count(), 0);
+  assert.deepEqual((await calls()).map(c => c.params.directoryId), ['src']);
   await page.evaluate(() => {
     const h = window.tree;
     h.hold = true;
@@ -137,7 +242,18 @@ try {
     await page.getByRole('textbox').press('Escape');
     await page.getByRole('textbox').waitFor({ state: 'detached' });
   }
+  await setTreeSize(20, 0);
+  await page.waitForFunction(() => document.querySelector('[data-index="1"]').offsetTop === 25);
   await name.press('F2');
+  const rename = name.getByRole('textbox');
+  assert.equal(await rename.evaluate(el => getComputedStyle(el).fontSize), '20px');
+  const bounds = await name.boundingBox();
+  assert.equal(bounds.height, 25);
+  for (const control of [rename, name.locator('.tree-more')]) {
+    const box = await control.boundingBox();
+    assert.ok(box.y >= bounds.y && box.y + box.height <= bounds.y + bounds.height);
+  }
+  await setTreeSize(13, 2);
   await page.getByRole('textbox').press('Escape');
   await page.getByRole('textbox').waitFor({ state: 'detached' });
   const dialog = page.getByRole('alertdialog');

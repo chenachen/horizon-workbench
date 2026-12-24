@@ -8,6 +8,7 @@ function installSessions() {
   const invoke = host.invoke;
   const transform = host.transformCallback;
   const callbacks = new Map(), listeners = new Map(), sessions = [];
+  window.testSessions = sessions;
   const global = {}, projects = {};
   let revision = 1;
   const profiles = () => [
@@ -61,20 +62,20 @@ function installSessions() {
       const session = {
         terminalSessionId: 'session' + id, processInstanceId: 'process' + id, pid: 4100 + id,
         owner: { projectId: scope.projectId }, title: ['powershell','cmd'].includes(shellRef) ? shellRef + '.exe' : profile.name, state: 'running',
-        cwd: 'D:\\project\\horizon' + (cwd === '.' ? '' : '\\' + cwd),
+        cwd: 'D:\\projects\\sample-app' + (cwd === '.' ? '' : '\\' + cwd),
       };
       sessions.push(session);
       emit('horizon:process:v1', session);
       data = { terminalSessionId: session.terminalSessionId, shellRef, cwd };
     }
     if (method === 'terminal_attach_view') {
-      const p = sessions.find(p => p.terminalSessionId === params.terminalSessionId);
+      const p = sessions.find(p => (p.terminalSessionId ?? p.processInstanceId) === params.terminalSessionId);
       data = { viewSubscriptionId: 'view-' + requestId };
-      const text = p.title === 'cmd.exe' ? p.cwd + '>' :
+      const text = p.owner.launchRunId ? p.title + ' running\nready' : p.title === 'cmd.exe' ? p.cwd + '>' :
         p.pid === 4103 ? 'PS ' + p.cwd + '> git status --short\r\n \x1b[31mM\x1b[0m src/App.tsx\r\nPS ' + p.cwd + '> ' :
         'PS ' + p.cwd + '> npm run dev\r\n\r\n\x1b[32m  VITE\x1b[0m   ready in 248 ms\r\n\r\n  ➜  Local:   \x1b[36mhttp://localhost:1420/\x1b[0m\r\n  ➜  中文输出已就绪\r\n';
       emit('horizon:terminal:v1', {
-        ...data, terminalSessionId: p.terminalSessionId, byteOffset: '0',
+        ...data, terminalSessionId: params.terminalSessionId, byteOffset: '0',
         data: btoa(String.fromCharCode(...new TextEncoder().encode(text))),
       });
     }
@@ -90,6 +91,139 @@ function installSessions() {
     }
     return { ok: true, data, requestId };
   };
+}
+
+function installRuns() {
+  const host = window.__TAURI_INTERNALS__;
+  const invoke = host.invoke;
+  const projectId = 'p0';
+  const profiles = ['dev', 'legacy'].map(name => ({ projectId, name, profileId: name, revision: 1, steps: [] }));
+  const runs = [];
+  host.invoke = async (command, args) => {
+    const { method, params, requestId, scope } = args?.call ?? {};
+    if (!['launch_profile_list', 'launch_list', 'launch_prepare', 'launch_start', 'launch_stop', 'process_output_read'].includes(method))
+      return invoke(command, args);
+    window.calls.push({ method, params });
+    const reply = data => ({ ok: true, data: structuredClone(data), requestId });
+    if (method === 'launch_profile_list') return reply({ items: profiles });
+    if (method === 'launch_list') return reply({ items: runs });
+    if (method === 'launch_prepare') return reply({ planId: params.profileId, digest: 'digest', requiresApproval: true });
+    if (method === 'process_output_read') return reply({ data: btoa('legacy output'), nextOffset: '13', bufferEnd: '13', eof: true });
+    const taskId = 'task-' + requestId;
+    let result;
+    if (method === 'launch_start') {
+      const id = params.planId;
+      const step = { title: id, stepId: id, state: 'running', ready: true, processInstanceId: 'process-' + id,
+        terminalSessionId: id === 'dev' ? 'pty-dev' : null };
+      const run = { projectId, launchRunId: id, profileId: id, revision: 1, state: 'running', steps: [step] };
+      runs.push(run);
+      window.testSessions.push({ ...step, pid: 4123, owner: { projectId, launchRunId: id }, cwd: '.' });
+      if (id === 'dev') {
+        const setup = { stepId: 'setup', title: 'install', state: 'completed', processInstanceId: 'setup' };
+        run.steps.unshift(setup);
+        window.testSessions.unshift({ ...setup, state: 'exited', exitCode: 0, pid: 4110, owner: { projectId, launchRunId: id }, cwd: '.' });
+        run.state = step.state = 'starting';
+        step.ready = false;
+        // The list may already contain a spawned service while launch_start
+        // is still waiting for its readiness probe.
+        window.dispatchEvent(new CustomEvent('horizon:launch-profiles-changed', { detail: { projectId } }));
+        window.finishLaunch = () => {
+          run.revision++;
+          run.state = step.state = 'running';
+          step.ready = true;
+          args.channel.onmessage({ seq: 1, taskId, requestId, scope, payload: { type: 'terminal', state: 'succeeded', result: run } });
+        };
+        return reply({ taskId, requestId, state: 'queued', cancelMode: 'stop' });
+      }
+      result = run;
+    } else {
+      const run = runs.find(r => r.launchRunId === params.launchRunId);
+      run.revision++;
+      run.state = 'stopped';
+      run.steps.at(-1).state = 'exited';
+      window.testSessions.forEach((p, i) => {
+        if (p.owner.launchRunId === run.launchRunId && p.state !== 'exited') window.exitTerminal(i, 0);
+      });
+      result = { failed: [] };
+    }
+    setTimeout(() => args.channel.onmessage({
+      seq: 1, taskId, requestId, scope, payload: { type: 'terminal', state: 'succeeded', result },
+    }), 0);
+    return reply({ taskId, requestId, state: 'queued', cancelMode: 'stop' });
+  };
+  window.dispatchEvent(new CustomEvent('horizon:launch-profiles-changed', { detail: { projectId } }));
+}
+
+export async function verifyLaunchLogs(open) {
+  for (const enabled of [true, false]) {
+    const page = await open(true, false, enabled ? undefined : {
+      'horizon.terminal': { enabledGlobal: false, effectiveEnabled: false, activationId: null, runState: 'stopped' },
+    }, { launcher: true });
+    try {
+      const toolbar = page.locator('.process-launch-compact');
+      const action = name => toolbar.getByRole('button', { name, exact: true });
+      const panel = page.locator('.terminal-panel');
+      const active = panel.locator('.terminal-pane[data-active=true]');
+      const count = method => page.evaluate(m => window.calls.filter(c => c.method === m).length, method);
+      await toolbar.waitFor();
+      if (enabled) {
+        await action('启动方案').click();
+        await page.locator('.settings-modal .launcher-settings').waitFor();
+        await page.locator('.settings-footer').getByText('完成', { exact: true }).click();
+        await page.locator('.settings-modal').waitFor({ state: 'hidden' });
+      }
+      await page.evaluate(installSessions);
+      await page.evaluate(installRuns);
+      if (enabled) {
+        await action('启动').click();
+        assert.equal(await page.getByRole('dialog', { name: '审阅启动命令' }).count(), 0);
+        await action('取消启动').waitFor();
+        await toolbar.locator('select').selectOption('legacy');
+        assert.equal(await action('取消启动').count(), 0);
+        await toolbar.locator('select').selectOption('dev');
+        await action('取消启动').waitFor();
+        await action('日志').click();
+        await active.getByText('dev running').waitFor();
+        await panel.locator('.terminal-tab').filter({ hasText: 'install' }).waitFor();
+        await page.evaluate(() => window.finishLaunch());
+        await panel.getByLabel('隐藏终端面板').click();
+        await action('日志').click();
+        await active.locator('.xterm-helper-textarea:focus').waitFor({ state: 'attached' });
+        assert.equal(await count('terminal_attach_view'), 1);
+        assert.equal(await count('launch_start'), 1);
+        assert.equal(await count('terminal_create'), 0);
+      }
+      await toolbar.locator('select').selectOption('legacy');
+      await action('启动').click();
+      await action('日志').click();
+      if (!enabled) {
+        await page.getByRole('dialog', { name: '运行日志' }).getByText('legacy output').waitFor();
+        assert.equal(await count('terminal_attach_view'), 0);
+        continue;
+      }
+      await active.getByText('legacy running').waitFor();
+      await active.locator('[data-readonly=true]').waitFor();
+      await panel.locator('.terminal-row[data-active=true]').hover();
+      await panel.locator('.terminal-row[data-active=true]').getByLabel('关闭日志').click();
+      await active.getByText('dev running').waitFor();
+      assert.equal(await count('terminal_stop'), 0);
+      assert.equal(await count('launch_stop'), 0);
+      await action('日志').click();
+      await active.getByText('legacy running').waitFor();
+      await toolbar.locator('select').selectOption('dev');
+      await action('日志').click();
+      await active.getByText('dev running').waitFor();
+      await action('停止').click();
+      await action('查看上次运行日志').click();
+      await active.getByText(/已退出/).waitFor();
+      assert.equal(await count('launch_start'), 2);
+      assert.equal(await count('launch_stop'), 1);
+      assert.equal(await count('terminal_create'), 0);
+    } finally {
+      await page.close();
+    }
+  }
+  console.log('Launch logs passed: PTY reuse, profile switch, read-only pipes, stop, history and terminal disabled.');
 }
 
 export async function verifyTerminal(open) {
@@ -111,11 +245,13 @@ export async function verifyTerminal(open) {
     await page.keyboard.press('Control+Backquote');
     await panel.locator('.terminal-empty button').waitFor();
     assert.equal(await count('terminal_create'), 0);
+    const beforeCreate = await count('process_list');
     await page.keyboard.press('Control+Shift+Backquote');
     await input.waitFor({ state: 'attached' });
     await panel.getByText(/中文输出已就绪/).first().waitFor();
     assert.equal(await count('terminal_create'), 1);
     assert.equal(await count('terminal_attach_view'), 1);
+    assert.equal(await count('process_list') - beforeCreate, 1, 'creation and its event use one process snapshot');
     assert.equal(await panel.locator('.terminal-list').count(), 0);
     await snap('single');
     await page.keyboard.press('Control+f');
@@ -136,6 +272,7 @@ export async function verifyTerminal(open) {
     await panel.locator('.terminal-list').waitFor();
     assert.deepEqual(await recent('terminal_create'), { shellRef: 'cmd', cwd: 'apps' });
     assert.equal(await panes.count(), 1);
+    await input.waitFor({ state: 'attached' });
     await page.keyboard.press('Control+PageUp');
     await panel.locator('.terminal-row[data-active=true]').filter({ hasText: 'PowerShell' }).waitFor();
     assert.equal(await count('terminal_attach_view'), 2);
@@ -202,7 +339,9 @@ export async function verifyTerminal(open) {
     await button('关闭错误提示').click();
     await page.evaluate(() => { window.failStop = false; });
     await button('结束终端').click();
-    await page.waitForFunction(() => window.calls.some(c => c.method === 'terminal_stop'));
+    // The failed attempt already issued terminal_stop. Wait for the retry's
+    // confirmed exit and refreshed list before checking the remaining tabs.
+    await panel.locator('.terminal-tab').filter({ hasText: '命令提示符' }).waitFor({ state: 'detached' });
     assert.deepEqual(await recent('terminal_stop'), { terminalSessionId: 'session2' });
     await page.setViewportSize({ width: 1280, height: 800 });
     await panel.locator('.terminal-list').waitFor();

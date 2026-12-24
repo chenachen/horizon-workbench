@@ -1,39 +1,32 @@
 import { useEffect, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, ImagePlus, SkipForward, Trash2 } from 'lucide-react';
 import type { BackgroundAppearance, BackgroundAsset, BackgroundRotation } from '../../../../../packages/appearance/src';
-import { call, errorMessage } from '../../bridge';
-import { backgroundObjectUrl, nextWallpaper, selectWallpaper, toggleWallpaper } from './background';
-import { useAppearance } from './AppearanceProvider';
+import { call, errorMessage, wallpaperUrl } from '../../bridge';
+import { nextWallpaper, selectWallpaper, toggleWallpaper } from './background';
+import { useAppearance, useWallpaperId } from './AppearanceProvider';
 
 function Thumbnail({ asset }: { asset: BackgroundAsset }) {
-  const [url, setUrl] = useState<string>();
-  useEffect(() => {
-    let active = true, url = '';
-    void call<{ dataUrl: string }>('appearance_background_read', { previewToken: asset.previewToken, thumbnail: true })
-      .then(result => {
-        if (active) { url = backgroundObjectUrl(result.dataUrl); setUrl(url); }
-      }).catch(() => { if (active) setUrl(''); });
-    return () => { active = false; if (url) URL.revokeObjectURL(url); };
-  }, [asset.previewToken]);
-  return url ? <img src={url} alt="" /> : <span>{url === '' ? '图片缺失' : '载入中…'}</span>;
+  const [failed, setFailed] = useState(false);
+  return failed ? <span>图片缺失</span> : <img src={wallpaperUrl(asset.previewToken, true)}
+    alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />;
 }
 
-function WallpaperInterval({ minutes, disabled, onChange }: {
-  minutes: number;
+function WallpaperInterval({ seconds, disabled, onChange }: {
+  seconds: number;
   disabled: boolean;
-  onChange(minutes: number): void;
+  onChange(seconds: number): void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
-  const text = draft ?? String(minutes);
+  const text = draft ?? String(seconds);
   const value = Number(text);
-  const valid = /^\d+$/.test(text) && value >= 1 && value <= 1440;
+  const valid = /^\d+$/.test(text) && value >= 1 && value <= 86_400;
   return <>
     <label>间隔
-      <input type="number" inputMode="numeric" min={1} max={1440} step={1} aria-label="壁纸切换间隔"
-        disabled={disabled} value={text} aria-invalid={!valid} title="请输入 1–1440 的整数，单位为分钟"
+      <input type="number" inputMode="numeric" min={1} max={86_400} step={1} aria-label="壁纸切换间隔"
+        disabled={disabled} value={text} aria-invalid={!valid} title="请输入 1 到 86400 之间的整数秒"
         onChange={event => setDraft(event.target.value)}
         onBlur={() => {
-          if (valid && value !== minutes) onChange(value);
+          if (valid && value !== seconds) onChange(value);
           setDraft(null);
         }}
         onKeyDown={event => {
@@ -46,9 +39,9 @@ function WallpaperInterval({ minutes, disabled, onChange }: {
             setDraft(null);
           }
         }} />
-      分钟
+      秒
     </label>
-    {!valid && <p role="alert">请输入 1 到 1440 之间的整数。</p>}
+    {!valid && <p role="alert">请输入 1 到 86400 之间的整数秒。</p>}
   </>;
 }
 
@@ -62,7 +55,8 @@ export function WallpaperGallery({ background, revision, busy, onChange, onImpor
   onImport(): void;
   onRemove(asset: BackgroundAsset): void;
 }) {
-  const { wallpaperId, showWallpaper } = useAppearance();
+  const { showWallpaper } = useAppearance();
+  const wallpaperId = useWallpaperId();
   const [assets, setAssets] = useState<BackgroundAsset[]>([]);
   const [error, setError] = useState('');
   const [page, setPage] = useState(0);
@@ -97,7 +91,7 @@ export function WallpaperGallery({ background, revision, busy, onChange, onImpor
     const id = current && ids.includes(current) ? current : ids[0];
     if (!id) return;
     onChange({ ...background, assetId: id, rotation: mode === 'manual' ? undefined : {
-      mode, intervalMinutes: rotation?.intervalMinutes ?? 15, assetIds: ids,
+      mode, intervalSeconds: rotation?.intervalSeconds ?? 900, assetIds: ids,
     } });
   };
   const toggle = (id: string) => {
@@ -160,8 +154,8 @@ export function WallpaperGallery({ background, revision, busy, onChange, onImpor
           <option value="sequence">定时顺序轮换</option>
           <option value="shuffle">定时随机轮换</option>
         </select></label>
-        {rotation && mode !== 'startup' && <WallpaperInterval minutes={rotation.intervalMinutes} disabled={busy}
-          onChange={intervalMinutes => onChange({ ...background, rotation: { ...rotation, intervalMinutes } })} />}
+        {rotation && mode !== 'startup' && <WallpaperInterval seconds={rotation.intervalSeconds} disabled={busy}
+          onChange={intervalSeconds => onChange({ ...background, rotation: { ...rotation, intervalSeconds } })} />}
       </div>
       <p>{assets.length === 1 ? (rotation ? '添加第二张图片后，将按所选方式切换。' : '只有一张图片时也可以预先设置切换方式。') :
         rotation ? `已选 ${ids.length} 张，勾选图片可调整参与切换的范围。${ids.length === 1 ? '再勾选一张即可切换。' : ''}` :

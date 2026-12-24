@@ -16,8 +16,8 @@ describe('parseDiff', () => {
   it('retains all unchanged lines beyond the former 600-line page', () => {
     const parsed = parseDiff(fullFilePatch(750, [375]));
     expect(parsed.lines).toHaveLength(751);
-    expect(parsed.lines[0]).toEqual({ kind: 'context', text: 'line-1', oldLine: 1, newLine: 1 });
-    expect(parsed.lines.at(-1)).toEqual({ kind: 'context', text: 'line-750', oldLine: 750, newLine: 750 });
+    expect(parsed.lines[0]).toEqual({ kind: 'context', text: 'line-1', oldLine: 1, newLine: 1, sourceIndex: 0 });
+    expect(parsed.lines.at(-1)).toEqual({ kind: 'context', text: 'line-750', oldLine: 750, newLine: 750, sourceIndex: 750 });
     expect(parsed).toMatchObject({ changes: 1, added: 1, removed: 1, oldLines: 750, newLines: 750 });
   });
 
@@ -30,8 +30,8 @@ describe('parseDiff', () => {
   it('accepts CRLF and blank content lines without creating a trailing row', () => {
     const parsed = parseDiff('@@ -1,2 +1,3 @@\r\n first\r\n \r\n+\r\n');
     expect(parsed.lines).toEqual([
-      { kind: 'context', text: 'first', oldLine: 1, newLine: 1 },
-      { kind: 'context', text: '', oldLine: 2, newLine: 2 },
+      { kind: 'context', text: 'first', oldLine: 1, newLine: 1, sourceIndex: 0 },
+      { kind: 'context', text: '', oldLine: 2, newLine: 2, sourceIndex: 1 },
       { kind: 'added', text: '', newLine: 3, changeIndex: 0 },
     ]);
   });
@@ -69,14 +69,14 @@ describe('incremental diff pages', () => {
     }
     expect(expected).toMatchObject({ changes: 1, added: 1, removed: 1, oldLines: 15, newLines: 15 });
   });
-  it('carries both panes’ maximum widths across a partial tabbed line', () => {
+  it('preserves raw tabbed lines across pages so each editor can measure its own tab stops', () => {
     const first = new DiffParser();
     first.append('@@ -1 +1 @@\n-abc\t中\n+\t', false);
-    expect(first.visible().maxColumns).toEqual({ old: 6, new: 4 });
+    expect(first.visible().model.lines.map(line => line.text)).toEqual(['abc\t中', '\t']);
     const second = new DiffParser(first);
     second.append('文字', true);
-    expect(second.maxColumns).toEqual({ old: 6, new: 8 });
-    expect(first.maxColumns.new).toBe(0);
+    expect(buildDiffRows(second.model.lines, true)[0]).toMatchObject({ oldText: 'abc\t中', newText: '\t文字' });
+    expect(first.model.lines).toHaveLength(1);
   });
   it('keeps the previously displayed page immutable when a continuation is discarded', () => {
     const first = new DiffParser();
@@ -91,6 +91,15 @@ describe('incremental diff pages', () => {
 });
 
 describe('buildDiffRows', () => {
+  it('shares context rows across views and reindexes sliced input', () => {
+    const { lines } = parseDiff(fullFilePatch(10, [3]));
+    const split = buildDiffRows(lines, true), inline = buildDiffRows(lines, false);
+    expect(split[3]).toBe(lines[4]);
+    expect(inline[4]).toBe(lines[4]);
+    expect(split[3]).toMatchObject({ sourceIndex: 4, oldText: 'line-4', newText: 'line-4' });
+    expect(buildDiffRows(lines.slice(4), true)[0]).toMatchObject({ sourceIndex: 0, oldText: 'line-4', newText: 'line-4' });
+  });
+
   it('keeps every inline line and source index', () => {
     const parsed = parseDiff('@@ -1,2 +1,2 @@\n same\n-old\n+new\n');
     const rows = buildDiffRows(parsed.lines, false);

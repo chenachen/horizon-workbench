@@ -106,6 +106,10 @@ impl Fixture {
     }
 
     async fn connect_for(&self, project: &str, file: &Value) -> Connection {
+        self.connect_client(project, file, "original").await
+    }
+
+    async fn connect_client(&self, project: &str, file: &Value, client: &str) -> Connection {
         let (sender, events) = mpsc::unbounded_channel();
         let channel = Channel::new(move |body| {
             if let InvokeResponseBody::Json(body) = body {
@@ -118,7 +122,7 @@ impl Fixture {
             self.call_for(
                 project,
                 "language_server_connect",
-                json!({"fileId":file["fileId"], "serverId":"fixture"}),
+                json!({"fileId":file["fileId"], "serverId":"fixture", "clientId":client}),
             ),
             Some(channel),
         )
@@ -220,6 +224,22 @@ impl Fixture {
             .unwrap();
         assert!(language_servers::resources(Some(&self.project)).is_empty());
     }
+}
+
+#[tokio::test]
+async fn reloaded_client_gets_its_own_response_channel() {
+    let fixture = Fixture::new();
+    fixture.install("node", json!(["-e", "process.stdin.pipe(process.stdout)"]), "fixture", ".fixture");
+    let file = fixture.file("hello.fixture", "hi");
+    let first = fixture.connect(&file).await;
+    let same = fixture.connect(&file).await;
+    assert_eq!(first.info["sessionId"], same.info["sessionId"]);
+    let mut reloaded = fixture.connect_client(&fixture.project, &file, "reloaded").await;
+    assert_ne!(first.info["sessionId"], reloaded.info["sessionId"]);
+    assert_eq!(reloaded.info["reused"], false);
+    fixture.send(&reloaded, json!({"jsonrpc":"2.0", "id":7, "result":"ready"})).await.unwrap();
+    assert_eq!(fixture.response(&mut reloaded, 7).await, "ready");
+    fixture.stop().await;
 }
 
 const ECHO_SERVER: &str = r#"

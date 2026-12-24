@@ -60,8 +60,12 @@ fn page_size(text: &str, remaining: usize) -> usize {
     size
 }
 
-fn index(patch: &str) -> Vec<Page> {
+// Keep continuations small enough to interrupt a long lookup between batches.
+const LOOKUP_PAGES: usize = 8;
+
+fn index(patch: &str) -> (Vec<Page>, Option<usize>) {
     let mut lines = Lines::default();
+    let mut first_change_page = None;
     let mut pages = vec![Page {
         offset: 0,
         lines,
@@ -70,6 +74,11 @@ fn index(patch: &str) -> Vec<Page> {
     let mut boundary = page_size(patch, patch.len());
     let mut offset = 0;
     for line in patch.split_inclusive('\n') {
+        // The first byte is the change marker, even when its line spans pages.
+        // Only count +/- inside hunks, not the ---/+++ file headers.
+        if first_change_page.is_none() && lines.hunk && line.starts_with(['+', '-']) {
+            first_change_page = Some(pages.len() - 1);
+        }
         let end = offset + line.len();
         let mut after = lines;
         if line.ends_with('\n') {
@@ -87,7 +96,7 @@ fn index(patch: &str) -> Vec<Page> {
         offset = end;
         lines = after;
     }
-    pages
+    (pages, first_change_page)
 }
 
 pub(super) fn store(
@@ -95,10 +104,12 @@ pub(super) fn store(
     metadata: &Value,
     patch: &str,
 ) -> Result<(String, String, Option<String>)> {
-    let pages = index(patch);
+    let (pages, first_change_page) = index(patch);
     let end = pages.get(1).map_or(patch.len(), |p| p.offset);
-    let header =
-        serde_json::to_vec(&json!({"metadata": metadata, "pages": pages})).map_err(io_error)?;
+    let header = serde_json::to_vec(&json!({
+        "metadata": metadata, "pages": pages, "firstChangePage": first_change_page
+    }))
+    .map_err(io_error)?;
     let mut hash = Sha256::new();
     hash.update(&header);
     hash.update(b"\n");
@@ -111,7 +122,7 @@ pub(super) fn store(
     tmp.write_all(patch.as_bytes())?;
     tmp.persist(repo.cache.join(format!("diff-{id}.patch")))
         .map_err(|e| e.error)?;
-    repo.prune_cache()?;
+    repo.prune_cache("diff", &id)?;
     Ok((
         id,
         patch[..end].to_owned(),
@@ -123,6 +134,8 @@ pub(super) fn store(
 struct Header {
     metadata: Value,
     pages: Vec<Page>,
+    #[serde(rename = "firstChangePage")]
+    first_change_page: Option<usize>,
 }
 
 fn io_error(error: serde_json::Error) -> Error {
@@ -132,13 +145,22 @@ fn bad_cursor() -> Error {
     Error::new("INVALID_ARGUMENT", "无效分页偏移")
 }
 
-pub(super) fn load(repo: &Repo, id: &str, cursor: &str) -> Result<Value> {
+pub(super) fn load(
+    repo: &Repo,
+    id: &str,
+    cursor: &str,
+    through_first_change: bool,
+) -> Result<Value> {
     let file = repo.open_cached(&format!("diff-{id}.patch"), id)?;
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
     let mut header = Vec::new();
     let body = reader.read_until(b'\n', &mut header)? as u64;
-    let Header { metadata, pages } = serde_json::from_slice(&header).map_err(io_error)?;
+    let Header {
+        metadata,
+        pages,
+        first_change_page,
+    } = serde_json::from_slice(&header).map_err(io_error)?;
     if metadata["repoId"] != digest(repo.root.as_os_str().as_encoded_bytes()) {
         return Err(Error::new("PERMISSION_DENIED", "差异不属于当前项目"));
     }
@@ -151,21 +173,24 @@ pub(super) fn load(repo: &Repo, id: &str, cursor: &str) -> Result<Value> {
     {
         return Err(Error::new("IO_ERROR", "差异缓存长度不符，请重新读取"));
     }
-    let result = read_page(&mut reader, body, total, &pages, start)?;
+    let through =
+        first_change_page.filter(|_| through_first_change && metadata["fullContext"] == true);
+    let result = read_page(&mut reader, body, total, &pages, start, through)?;
     Ok(
         json!({"diffId":id,"repoToken":metadata["repoToken"],"patch":result.0,"nextCursor":result.1,
               "oldLine":result.2.old,"newLine":result.2.new,"startsMidLine":result.3}),
     )
 }
 
-// Issued cursors read exactly their page. For an explicit intermediate byte
-// offset, replay at most one preceding page to recover its old/new line numbers.
+// Only batch complete indexed pages. For an explicit intermediate byte offset,
+// replay at most one preceding page to recover its old/new line numbers.
 fn read_page(
     reader: &mut (impl Read + Seek),
     body: u64,
     total: usize,
     pages: &[Page],
     start: usize,
+    through: Option<usize>,
 ) -> Result<(String, Option<String>, Lines, bool)> {
     if start > total {
         return Err(bad_cursor());
@@ -177,7 +202,8 @@ fn read_page(
     let page = &pages[i];
     let indexed = start == page.offset;
     let end = if indexed {
-        pages.get(i + 1).map_or(total, |p| p.offset)
+        let last = through.unwrap_or(i).clamp(i, i + LOOKUP_PAGES - 1);
+        pages.get(last + 1).map_or(total, |p| p.offset)
     } else {
         (start + PAGE_BYTES).min(total)
     };
@@ -236,6 +262,90 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     #[test]
+    fn diff_eviction_preserves_discard_plans_and_clone_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repo {
+            background: false,
+            root: temp.path().into(),
+            cache: temp.path().into(),
+            git: "git".into(),
+        };
+        for name in ["plan-active.json", "clone-active.json"] {
+            std::fs::write(repo.cache.join(name), "{}").unwrap();
+        }
+        for n in 0..25 {
+            std::fs::write(repo.cache.join(format!("diff-{n}.patch")), "diff").unwrap();
+        }
+        repo.prune_cache("diff", "0").unwrap();
+        for name in ["plan-active.json", "clone-active.json", "diff-0.patch"] {
+            assert!(repo.cache.join(name).exists());
+        }
+        assert_eq!(std::fs::read_dir(&repo.cache).unwrap().count(), 22);
+    }
+
+    #[test]
+    fn lookup_batches_only_through_the_first_change_and_resumes_at_the_same_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repo {
+            background: false,
+            root: temp.path().into(),
+            cache: temp.path().join("cache"),
+            git: "git".into(),
+        };
+        let context = " 一二三四五\r\n".repeat(90_000);
+        let patch = format!(
+            "--- a/f\n+++ b/f\n@@ -1,180001 +1,180001 @@\n{context}---old\n+++new\n{context}"
+        );
+        let meta = json!({"repoId":digest(repo.root.as_os_str().as_encoded_bytes()),
+            "fullContext":true,"byteLength":patch.len().to_string()});
+        let (id, first, next) = store(&repo, &meta, &patch).unwrap();
+        let cursor = next.unwrap();
+        let single = load(&repo, &id, &cursor, false).unwrap();
+        let batch = load(&repo, &id, &cursor, true).unwrap();
+        let text = batch["patch"].as_str().unwrap();
+        assert!(text.starts_with(single["patch"].as_str().unwrap()));
+        assert!(text.len() > PAGE_BYTES && text.len() <= LOOKUP_PAGES * PAGE_BYTES);
+        assert_eq!(batch["oldLine"], single["oldLine"]);
+        assert_eq!(batch["newLine"], single["newLine"]);
+        assert!(!text.contains("---old"));
+        let second = load(&repo, &id, batch["nextCursor"].as_str().unwrap(), true).unwrap();
+        let prefix = first + text + second["patch"].as_str().unwrap();
+        assert!(patch.starts_with(&prefix));
+        assert!(prefix.contains("---old\n+++new"));
+        let (pages, _) = index(&patch);
+        let change = patch.find("---old").unwrap();
+        let end = pages.iter().find(|p| p.offset > change).unwrap().offset;
+        assert_eq!(prefix.len(), end);
+        assert_eq!(second["nextCursor"], end.to_string());
+        let tail = load(&repo, &id, &end.to_string(), false).unwrap();
+        assert!(patch[end..].starts_with(tail["patch"].as_str().unwrap()));
+        assert!(tail["patch"].as_str().unwrap().len() <= PAGE_BYTES);
+    }
+
+    #[test]
+    fn lookup_uses_the_page_containing_the_marker_even_at_a_boundary() {
+        let header = "--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n";
+        let first = format!("{header} {}\n", "x".repeat(PAGE_BYTES - header.len() - 2));
+        let patch = format!("{first}+{}", "界".repeat(PAGE_BYTES));
+        let (pages, change) = index(&patch);
+        assert_eq!(change, Some(1));
+        let (text, next, _, mid) = read_page(
+            &mut Cursor::new(patch.as_bytes()),
+            0,
+            patch.len(),
+            &pages,
+            first.len(),
+            change,
+        )
+        .unwrap();
+        assert!(!mid && text.starts_with("+界"));
+        assert_eq!(next, Some(pages[2].offset.to_string()));
+        assert_eq!(index(&first).1, None);
+        let old: Header = serde_json::from_value(json!({"metadata":{}, "pages":pages})).unwrap();
+        assert_eq!(old.first_change_page, None);
+    }
+
+    #[test]
     fn indexed_pages_bound_reads_and_preserve_utf8_line_numbers() {
         struct Counted {
             source: Cursor<Vec<u8>>,
@@ -256,7 +366,7 @@ mod tests {
 
         let long = "界".repeat(PAGE_BYTES);
         let patch = format!("diff --git a/f b/f\n@@ -8,3 +12,3 @@\n-old\n+{long}\n context\n@@ -90,1 +97,1 @@\n-a\n+b\n");
-        let pages = index(&patch);
+        let (pages, _) = index(&patch);
         let mut cursor = Counted {
             source: Cursor::new(patch.as_bytes().to_vec()),
             bytes: 0,
@@ -264,7 +374,7 @@ mod tests {
         let mut output = String::new();
         for page in &pages {
             let (text, next, lines, mid) =
-                read_page(&mut cursor, 0, patch.len(), &pages, page.offset).unwrap();
+                read_page(&mut cursor, 0, patch.len(), &pages, page.offset, None).unwrap();
             if page.offset > 0 {
                 assert_eq!((lines.old, lines.new, mid), (9, 12, true));
             }
@@ -279,20 +389,21 @@ mod tests {
         assert_eq!(output, patch);
         assert_eq!(cursor.bytes, patch.len()); // Includes the first page.
         let start = patch.find(" context").unwrap();
-        let (_, _, line, mid) = read_page(&mut cursor, 0, patch.len(), &pages, start).unwrap();
+        let (_, _, line, mid) =
+            read_page(&mut cursor, 0, patch.len(), &pages, start, None).unwrap();
         assert_eq!((line.old, line.new, mid), (9, 13, false));
         let (_, _, line, mid) =
-            read_page(&mut cursor, 0, patch.len(), &pages, patch.len()).unwrap();
+            read_page(&mut cursor, 0, patch.len(), &pages, patch.len(), None).unwrap();
         assert_eq!((line.old, line.new, mid), (91, 98, false));
         let invalid = patch.find('界').unwrap() + 1;
         assert_eq!(
-            read_page(&mut cursor, 0, patch.len(), &pages, invalid)
+            read_page(&mut cursor, 0, patch.len(), &pages, invalid, None)
                 .unwrap_err()
                 .code,
             "INVALID_ARGUMENT"
         );
         assert_eq!(
-            read_page(&mut cursor, 0, patch.len(), &pages, patch.len() + 1)
+            read_page(&mut cursor, 0, patch.len(), &pages, patch.len() + 1, None)
                 .unwrap_err()
                 .code,
             "INVALID_ARGUMENT"
@@ -303,6 +414,7 @@ mod tests {
     fn compact_and_full_patches_remain_bound_to_project_and_expire() {
         let temp = tempfile::tempdir().unwrap();
         let mut repo = Repo {
+            background: false,
             root: temp.path().into(),
             cache: temp.path().join("cache"),
             git: "git".into(),
@@ -320,20 +432,26 @@ mod tests {
             let header: Value = serde_json::from_slice(&contents[..newline]).unwrap();
             assert_eq!(header["metadata"], meta);
             assert_eq!(&contents[newline + 1..], patch.as_bytes());
-            assert_eq!(load(&repo, &id, "0").unwrap()["patch"], patch);
+            assert_eq!(load(&repo, &id, "0", false).unwrap()["patch"], patch);
             repo.root.push("other");
-            assert_eq!(load(&repo, &id, "0").unwrap_err().code, "PERMISSION_DENIED");
+            assert_eq!(
+                load(&repo, &id, "0", true).unwrap_err().code,
+                "PERMISSION_DENIED"
+            );
             repo.root.pop();
             let cached = fs::File::options().write(true).open(&path).unwrap();
             cached.set_len(contents.len() as u64 - 1).unwrap();
-            assert_eq!(load(&repo, &id, "0").unwrap_err().code, "IO_ERROR");
+            assert_eq!(load(&repo, &id, "0", true).unwrap_err().code, "IO_ERROR");
             fs::File::options()
                 .write(true)
                 .open(path)
                 .unwrap()
                 .set_modified(SystemTime::now() - Duration::from_secs(610))
                 .unwrap();
-            assert_eq!(load(&repo, &id, "0").unwrap_err().code, "STALE_CURSOR");
+            assert_eq!(
+                load(&repo, &id, "0", true).unwrap_err().code,
+                "STALE_CURSOR"
+            );
         }
     }
 }

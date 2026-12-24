@@ -3,12 +3,31 @@ __pycache__/
 .work/
 .DS_Store
 *.log
-!docs/verification/**/*.log
-!research/verification/**/*.log
 design/exports/*.zip
 apps/desktop/dist/
 **/target/
 apps/desktop/src-tauri/gen/
 apps/desktop/src-tauri/binaries/
 artifacts/
+
+# Secrets, credentials, and private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+*.cer
+*.der
+.npmrc
+.netrc
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+credentials.json
 

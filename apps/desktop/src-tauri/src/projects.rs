@@ -92,7 +92,8 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             allowed(p,&["projectId","selectionToken","expectedRevision"])?;let project_id=string(p,"projectId")?;let old_root=state.project_root(project_id)?;let new_root=state.resolve_selection(string(p,"selectionToken")?)?.canonicalize()?;std::fs::read_dir(&new_root)?;let encoded=crate::state::native_encode(&new_root);
             let mut reg=state.registry.lock().unwrap();let project=reg.projects.iter().find(|p|p["id"]==project_id).ok_or_else(||HostError::new("NOT_FOUND","项目不存在"))?;check_version(project,p)?;
             if reg.roots.iter().any(|(id,path)|id!=project_id&&*path==encoded){return Err(HostError::new("RESOURCE_BUSY","此目录已登记为另一个项目"));}
-            reg.roots.insert(project_id.into(),encoded);let mut index=state.path_index.lock().unwrap();for(file_id,record)in reg.paths.iter_mut(){if record.0==project_id{let old=crate::state::native_decode(&record.1)?;if let Ok(relative)=old.strip_prefix(&old_root){index.remove(record);let new=if relative.as_os_str().is_empty(){new_root.clone()}else{new_root.join(relative)};record.1=crate::state::native_encode(&new);index.insert(record.clone(),file_id.clone());}}}drop(index);
+            reg.roots.insert(project_id.into(),encoded);
+            reg.relocate_paths(project_id, &old_root, &new_root)?;
             let project=reg.projects.iter_mut().find(|p|p["id"]==project_id).unwrap();project["rootDisplayPath"]=json!(crate::state::display_path(&new_root));project["state"]=json!("registered");project.as_object_mut().unwrap().remove("accessError");project["revision"]=json!(project["revision"].as_u64().unwrap()+1);let result=project.clone();drop(reg);state.watchers.lock().unwrap().remove(project_id);state.invalidate_project_scope(project_id);state.persist()?;state.notify("horizon.project.v1",project_id,result["revision"].as_u64().unwrap(),"upsert");Ok(result)
         }
         "project_update"=>{

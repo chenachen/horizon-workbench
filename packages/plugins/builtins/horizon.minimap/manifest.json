@@ -1,0 +1,25 @@
+{
+  "id": "horizon.minimap",
+  "name": "代码缩略图（Minimap）",
+  "version": "0.1.0",
+  "description": "在编辑器右侧显示代码缩略图。点击定位，拖动浏览，可调整显示方式、高度和宽度。",
+  "author": "Horizon",
+  "apiVersion": 1,
+  "engines": { "horizon": ">=0.1.0 <0.2.0" },
+  "runtime": { "kind": "trusted-main" },
+  "activation": ["onView:horizon.minimap.view"],
+  "requires": { "horizon.editor": "^0.1.0" },
+  "optional": {},
+  "capabilities": [],
+  "contributes": {
+    "views": [
+      { "id": "horizon.minimap.view", "slot": "editor", "renderer": "trusted" }
+    ],
+    "settings": [
+      { "key": "size", "label": "显示方式", "type": "select", "options": ["按比例滚动", "适应高度", "填满高度"], "default": "按比例滚动" },
+      { "key": "maxHeight", "label": "最大高度", "type": "select", "options": ["160 px", "240 px", "360 px", "480 px", "编辑区高度"], "default": "编辑区高度" },
+      { "key": "width", "label": "宽度", "type": "select", "options": ["64 px", "80 px", "100 px", "120 px"], "default": "120 px" },
+      { "key": "alwaysShowSlider", "label": "始终显示可视区域高亮框", "type": "boolean", "default": false }
+    ]
+  }
+}

@@ -124,7 +124,10 @@ export function AgentReview({ projectId, reviewId, onClose, onDiscard, onRevealE
       const handle = await start<ApplyResult>('review_apply', { reviewId, targets }, undefined, projectId);
       const result = await handle.result; let applied = 0; const failures: string[] = [];
       for (const file of result.results) {
-        if (file.state === 'proposed' && file.detail) {
+        if (file.state === 'applied') { applied++; continue; }
+        if (file.state !== 'proposed' || !file.detail) { failures.push(file.error?.message ?? '文件未应用'); continue; }
+        const path = files.find(item => item.file.fileId === file.fileId)?.relativePath ?? '当前文档';
+        try {
           let success = false;
           if (current()) {
             const { applyReviewedEdit, editorStore } = await import('../editor');
@@ -135,8 +138,10 @@ export function AgentReview({ projectId, reviewId, onClose, onDiscard, onRevealE
             }
           }
           await call('review_editor_result', { reviewId, applicationId: file.applicationId, documentId: file.detail.documentId, state: success ? 'applied' : 'rejected', editorRevision: file.detail.expectedEditorRevision + (success ? 1 : 0) }, projectId);
-          if (success) applied++; else failures.push('文档或项目已变化，未应用过期结果。');
-        } else if (file.state === 'applied') applied++; else failures.push(file.error?.message ?? '文件未应用');
+          if (success) applied++; else failures.push(`${path} 的编辑状态已变化，请刷新后重试。`);
+        } catch (error) {
+          failures.push(`${path}：${errorMessage(error)}`);
+        }
       }
       if (!current()) return;
       setNotice(`${applied} 个文件已应用。打开的文档保持未保存，可撤销。`); await refresh(); if (current() && failures.length) setError(failures.join('；'));

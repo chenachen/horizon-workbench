@@ -21,7 +21,7 @@ include!(concat!(env!("OUT_DIR"), "/builtin_languages.rs"));
 use scope::{PolicyScope, workspace_for_project, workspace_name};
 
 pub fn resource_profile(state: &HostState, project: Option<&str>) -> Result<Value, HostError> {
-    presets::current(&read_registry(state)?, workspace_for_project(state, project).as_deref())
+    presets::current(RegistrySnapshot::read(state)?.0.as_ref(), workspace_for_project(state, project).as_deref())
 }
 
 fn err(code: &str, message: impl Into<String>) -> HostError {
@@ -89,6 +89,10 @@ fn builtin_manifests() -> Vec<Value> {
         .expect("valid builtin manifest"),
         serde_json::from_str(include_str!(
             "../../../../packages/plugins/builtins/horizon.editor/manifest.json"
+        ))
+        .expect("valid builtin manifest"),
+        serde_json::from_str(include_str!(
+            "../../../../packages/plugins/builtins/horizon.minimap/manifest.json"
         ))
         .expect("valid builtin manifest"),
         serde_json::from_str(include_str!(
@@ -169,6 +173,7 @@ fn initial_record(manifest: Value, builtin: bool) -> Value {
             "horizon.launch",
             "horizon.agent",
             "horizon.markdown",
+            "horizon.minimap",
         ]
         .contains(&id)
         || id.ends_with(".mist");
@@ -253,9 +258,9 @@ pub fn initialize(state: &HostState) -> Result<(), HostError> {
         let languages_changed = record["manifest"]["contributes"]["languages"] != embedded["contributes"]["languages"];
         let grammars_changed = record["manifest"]["contributes"]["grammars"] != embedded["contributes"]["grammars"];
         let servers_changed = record["manifest"]["contributes"]["languageServers"] != embedded["contributes"]["languageServers"];
-        let server_settings_changed = id.starts_with("horizon.semantic.")
+        let settings_changed = (id.starts_with("horizon.semantic.") || id == "horizon.minimap")
             && record["manifest"]["contributes"]["settings"] != embedded["contributes"]["settings"];
-        let metadata_changed = name_changed || layouts_changed || description_changed || themes_changed || languages_changed || grammars_changed || servers_changed || server_settings_changed;
+        let metadata_changed = name_changed || layouts_changed || description_changed || themes_changed || languages_changed || grammars_changed || servers_changed || settings_changed;
         if !metadata_changed && !id.starts_with("horizon.language.") { continue; }
         // Update presentation metadata only for the unchanged bundled package.
         // Policy, grants, settings and external package declarations stay intact.
@@ -263,7 +268,7 @@ pub fn initialize(state: &HostState) -> Result<(), HostError> {
         if layouts_changed { record["manifest"]["contributes"]["layouts"] = embedded["contributes"]["layouts"].clone(); }
         if description_changed { record["manifest"]["description"] = embedded["description"].clone(); }
         if themes_changed { record["manifest"]["contributes"]["themes"] = embedded["contributes"]["themes"].clone(); }
-        for (field, changed) in [("languages", languages_changed), ("grammars", grammars_changed), ("languageServers", servers_changed), ("settings", server_settings_changed)] {
+        for (field, changed) in [("languages", languages_changed), ("grammars", grammars_changed), ("languageServers", servers_changed), ("settings", settings_changed)] {
             if changed {
                 if let Some(value) = embedded["contributes"].get(field) {
                     record["manifest"]["contributes"][field] = value.clone();
@@ -429,8 +434,8 @@ fn state_value_in(state: &HostState, registry: &Value, id: &str, project: Option
     )
 }
 pub fn manifest(state: &HostState, extension_id: &str) -> Result<Value, HostError> {
-    let registry = read_registry(state)?;
-    let r = record(&registry, extension_id)?;
+    let registry = RegistrySnapshot::read(state)?;
+    let r = record(&registry.0, extension_id)?;
     if r["installed"] != true {
         return Err(err("EXTENSION_MISSING", extension_id));
     }
@@ -444,10 +449,25 @@ pub fn contribution_owner(state: &HostState, kind: &str, id: &str) -> Result<Str
 }
 
 /// One registry revision shared by queries in a single host request.
-pub(crate) struct RegistrySnapshot<'a>(Value, &'a HostState);
+pub(crate) struct RegistrySnapshot<'a>(Arc<Value>, &'a HostState);
 impl<'a> RegistrySnapshot<'a> {
     pub(crate) fn read(state: &'a HostState) -> Result<Self, HostError> {
-        Ok(Self(read_registry(state)?, state))
+        // Reuse parsing only. Always check the actual file, including external
+        // edits, and evaluate permissions against the current workspace.
+        let bytes = match fs::read(registry_path(state)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self(Arc::new(read_registry(state)?), state));
+            }
+            Err(e) => return Err(io(e)),
+        };
+        let mut cached = state.extension_snapshot.lock().unwrap();
+        if let Some((previous, registry)) = cached.as_ref() {
+            if previous == &bytes { return Ok(Self(registry.clone(), state)); }
+        }
+        let registry = Arc::new(serde_json::from_slice::<Value>(&bytes).map_err(io)?);
+        *cached = Some((bytes, registry.clone()));
+        Ok(Self(registry, state))
     }
 
     pub(crate) fn gate(&self, id: &str, project: Option<&str>) -> Result<(), HostError> {
@@ -480,23 +500,25 @@ fn check_gate_in(state: &HostState, registry: &Value, id: &str, project: Option<
     if !visiting.insert(id.to_string()) {
         return Err(err("DEPENDENCY_UNAVAILABLE", "扩展依赖形成环"));
     }
-    let s = state_value_in(state, registry, id, project, workspace)?;
-    if s["runState"] == "cleanupFailed" {
+    // The plugin list also computes dependents, live instances, worker counts
+    // and the full manifest. None of those are inputs to an operation's gate.
+    let r = record(registry, id)?;
+    let (enabled, paused) = scope::policy(r, workspace);
+    if cleanup_error(r, project).is_some() {
         return Err(err(
             "RESOURCE_BUSY",
             "扩展上一次资源清理未完成，请先重试停止",
         ));
     }
-    if s["installState"] != "installed" {
+    if r["installed"] != true {
         return Err(err("EXTENSION_MISSING", format!("{id} 已卸载")));
     }
-    if s["effectiveEnabled"] != true {
+    if !enabled {
         return Err(err("EXTENSION_DISABLED", format!("{id} 已禁用")));
     }
-    if s["effectivePaused"] == true {
+    if paused {
         return Err(err("RESOURCE_BUSY", format!("{id} 已暂停，请显式恢复")));
     }
-    let r = record(registry, id)?;
     if r["stopping"]["@all"] == true || r["stopping"][key(project)] == true {
         return Err(err("RESOURCE_BUSY", format!("{id} 正在停止")));
     }
@@ -860,7 +882,7 @@ fn validate_manifest(m: &Value, trusted: bool) -> Result<(), HostError> {
     }
     if kind == "quickjs" {
         let entry = str_param(&m["runtime"], "entry")?;
-        if entry.contains("..") || Path::new(entry).is_absolute() || !entry.ends_with(".js") {
+        if !syntax::package_relative_path(entry) || !entry.ends_with(".js") {
             return Err(err("INVALID_ARGUMENT", "JS 入口必须位于包内"));
         }
     }
@@ -1130,7 +1152,7 @@ fn package_files(path: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, HostError> {
             let name = entry.name().replace('\\', "/");
             if entry.enclosed_name().is_none()
                 || name.starts_with('/')
-                || name.as_bytes().get(1) == Some(&b':')
+                || name.contains(':')
                 || name.contains('\0')
             {
                 return Err(err("INVALID_ARGUMENT", "归档包含绝对路径或路径穿越"));
@@ -1216,10 +1238,40 @@ fn package_files(path: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, HostError> {
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
+fn quickjs_source<'a>(manifest: &Value, files: &'a [(PathBuf, Vec<u8>)]) -> Result<&'a str, HostError> {
+    let entry = str_param(&manifest["runtime"], "entry")?;
+    let (_, bytes) = files.iter().find(|(path, _)| path == Path::new(entry))
+        .ok_or_else(|| err("INVALID_ARGUMENT", "缺少扩展入口文件"))?;
+    std::str::from_utf8(bytes).map_err(|_| err("INVALID_ARGUMENT", "扩展入口必须为 UTF-8"))
+}
+
+fn validate_package(manifest: &Value, files: &[(PathBuf, Vec<u8>)]) -> Result<(), HostError> {
+    validate_manifest(manifest, false)?;
+    syntax::validate_package_grammars(manifest, files)?;
+    if manifest["runtime"]["kind"] == "quickjs" {
+        quickjs_source(manifest, files)?;
+    }
+    Ok(())
+}
+
+fn matches_package_digest(files: &[(PathBuf, Vec<u8>)], expected: &str) -> bool {
+    // Older Windows development installs used native directory separators.
+    package_digest(files) == expected || (cfg!(windows) && digest_files(files, false) == expected)
+}
+
 fn package_digest(files: &[(PathBuf, Vec<u8>)]) -> String {
+    digest_files(files, true)
+}
+
+fn digest_files(files: &[(PathBuf, Vec<u8>)], portable: bool) -> String {
     let mut h = Sha256::new();
     for (path, bytes) in files {
-        h.update(path.to_string_lossy().as_bytes());
+        let name = path.to_string_lossy();
+        if portable && cfg!(windows) {
+            h.update(name.replace('\\', "/").as_bytes());
+        } else {
+            h.update(name.as_bytes());
+        }
         h.update([0]);
         h.update((bytes.len() as u64).to_be_bytes());
         h.update(bytes);
@@ -1715,7 +1767,7 @@ pub async fn dispatch(
         }
         "extension_list" => {
             let _guard = lock().lock().unwrap();
-            let registry = read_registry(&state)?;
+            let registry = RegistrySnapshot::read(&state)?.0;
             let project = p["projectId"].as_str().or(project);
             let workspace = if p["scope"] == "user" { None } else if let Some(id)=p["workspaceId"].as_str() {
                 if workspace_name(&state,Some(id)).is_none() { return Err(err("NOT_FOUND","工作区不存在")); } Some(id.to_string())
@@ -1757,17 +1809,10 @@ pub async fn dispatch(
                 .find(|(p, _)| p == Path::new("manifest.json"))
                 .ok_or_else(|| err("INVALID_ARGUMENT", "目录内缺少 manifest.json"))?;
             let m: Value = serde_json::from_slice(&bytes.1).map_err(io)?;
-            validate_manifest(&m, false)?;
-            syntax::validate_package_grammars(&m, &files)?;
+            validate_package(&m, &files)?;
             let registry = read_registry(&state)?;
             dependency_check(&registry, &m)?;
-            if m["runtime"]["kind"] == "quickjs"
-                && !files.iter().any(|(path, _)| {
-                    Some(path.to_string_lossy().as_ref()) == m["runtime"]["entry"].as_str()
-                })
-            {
-                return Err(err("INVALID_ARGUMENT", "缺少扩展入口文件"));
-            }
+
             let permissions:Vec<_>=m["capabilities"].as_array().unwrap().iter().map(|cap|json!({"id":cap,"capability":cap,"description":match cap.as_str(){Some("git.read")=>"读取当前项目的 Git 更改",Some("project.read")=>"读取当前项目内文件",Some("storage")=>"写入此扩展的私有设置",Some("language.server")=>"运行本地语言服务器，读取工作区及依赖以提供代码导航",_=>""}})).collect();
             let old = registry["records"].get(str_param(&m, "id")?);
             let old_grants = old
@@ -1932,7 +1977,7 @@ pub async fn dispatch(
             r["packageDir"] = json!(write_builtin_package(&state, &m)?);
             r["manifest"] = m;
             r["installed"] = json!(true);
-            r["error"] = Value::Null;
+            r["errors"] = json!({});
             set_cleanup_error(&mut r, None, None);
             r["activations"] = json!({});
             bump(&mut r);
@@ -2094,21 +2139,15 @@ pub async fn dispatch(
             if r["manifest"]["runtime"]["kind"] != "quickjs" {
                 return Err(err("PERMISSION_DENIED", "扩展不是QuickJS 包"));
             }
-            let path = Path::new(str_param(r, "packageDir")?)
-                .join(str_param(&r["manifest"]["runtime"], "entry")?);
-            let actual_digest =
-                package_digest(&package_files(Path::new(str_param(r, "packageDir")?))?);
-            if r["packageDigest"] != actual_digest {
+            let files = package_files(Path::new(str_param(r, "packageDir")?))?;
+            let package_digest = str_param(r, "packageDigest")?;
+            if !matches_package_digest(&files, package_digest) {
                 return Err(err(
                     "EXTENSION_FAILED",
                     "已安装扩展内容已变化，请重新检查并安装",
                 ));
             }
-            let source = fs::read_to_string(path).map_err(io)?;
-            let package_digest = r["packageDigest"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| digest(source.as_bytes()));
+            let source = quickjs_source(&r["manifest"], &files)?;
             Ok(json!({"source":source,"manifest":r["manifest"],"packageDigest":package_digest}))
         }
         "extension_read_grammar" => read_grammar(&state, id, str_param(p, "scopeName")?, project),
@@ -2128,8 +2167,7 @@ pub async fn dispatch(
                 .find(|(p, _)| p == Path::new("manifest.json"))
                 .ok_or_else(|| err("INVALID_ARGUMENT", "缺少 manifest.json"))?;
             let m: Value = serde_json::from_slice(&bytes.1).map_err(io)?;
-            validate_manifest(&m, false)?;
-            syntax::validate_package_grammars(&m, &files)?;
+            validate_package(&m, &files)?;
             if m["id"] != id {
                 return Err(err("INVALID_ARGUMENT", "开发清单 ID 已变化，请重新安装"));
             }
@@ -2170,7 +2208,6 @@ pub async fn dispatch(
             r["previous"] = json!({"manifest":current["manifest"],"grants":current["grants"],"packageDir":current["packageDir"],"packageDigest":current["packageDigest"]});
             r["activations"] = json!({});
             r["stopping"] = json!({});
-            r["error"] = Value::Null;
             append_log(r, "已回退到上一个校验版本");
             bump(r);
             write_registry(&state, &registry)?;
@@ -2466,6 +2503,31 @@ pub fn runtime_failed(
     Ok(())
 }
 
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn reuse_parsing_but_never_reuse_an_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HostState::new(dir.path().into()).unwrap();
+        let mut registry = json!({"records":{"test":{"installed":true,"enabledGlobal":true,
+            "manifest":{"capabilities":["read"]},"grants":["read"]}}});
+        write_registry(&state, &registry).unwrap();
+        let a = RegistrySnapshot::read(&state).unwrap();
+        let b = RegistrySnapshot::read(&state).unwrap();
+        assert!(Arc::ptr_eq(&a.0, &b.0));
+        b.gate("test", None).unwrap();
+
+        // A same-length edit and corrupt data must both take effect immediately.
+        registry["records"]["test"]["grants"] = json!(["deny"]);
+        write_registry(&state, &registry).unwrap();
+        assert_eq!(extension_gate(&state, "test", None).unwrap_err().code, "PERMISSION_DENIED");
+        fs::write(registry_path(&state), b"{").unwrap();
+        assert!(extension_gate(&state, "test", None).is_err());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod cleanup_failure_tests {
     use super::*;
@@ -2690,8 +2752,21 @@ mod package_tests {
     }
 
     #[test]
+    fn nested_entry_has_same_digest_and_source_in_zip_and_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src").join("index.js"), "hello").unwrap();
+        let zip = archive(&[("src/index.js", b"hello")]);
+        let files = package_files(dir.path()).unwrap();
+        assert_eq!(package_digest(&files), package_digest(&package_files(zip.path()).unwrap()));
+        let manifest = serde_json::json!({"runtime":{"entry":"src/index.js"}});
+        assert_eq!(quickjs_source(&manifest, &files).unwrap(), "hello");
+        assert!(quickjs_source(&manifest, &[]).is_err());
+    }
+
+    #[test]
     fn zip_rejects_traversal_absolute_paths_and_case_collisions() {
-        for name in ["../outside.js", "/outside.js", "C:/outside.js", "folder/../../outside.js", "..\\outside.js"] {
+        for name in ["../outside.js", "/outside.js", "C:/outside.js", "index.js:stream", "folder/../../outside.js", "..\\outside.js"] {
             let file = archive(&[(name, b"bad")]);
             assert_eq!(package_files(file.path()).unwrap_err().code, "INVALID_ARGUMENT", "{name}");
         }

@@ -31,7 +31,7 @@
 
 .agent-message-modal{width:min(760px,calc(100vw - 32px))}.agent-message-page{max-height:55vh;overflow:auto}.agent-message-page pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.8;padding:4px 0}
 
-.agent-runtime-remove{justify-self:start;border:0;background:none;color:var(--h-muted);padding:2px 0;font-size:11px;text-align:left;min-height:24px}.agent-runtime-remove:hover{color:var(--h-error)}
+.agent-runtime-remove{justify-self:start;border:0;background:none;color:var(--h-muted);padding:2px 0;font-size:11px;text-align:left;min-height:24px}.agent-runtime-remove:hover{color:var(--error)}
 
 /* AI sheets share the host header and the geometry of D01–D07/F05–F06. */
 .agent-panel{container-type:inline-size}.agent-panel-mode{gap:6px;padding:16px 17px 8px}.agent-segmented{border-radius:999px;padding:2px;gap:0}.agent-segmented button{border-radius:999px;padding:5px 16px;font-size:11px;min-height:25px}
@@ -59,3 +59,27 @@
 .agent-review-modal ul { max-height: 40vh; overflow: auto; padding-left: 20px; line-height: 1.8; }
 .agent-review-modal pre { max-height: 52vh; overflow: auto; padding: 12px; background: var(--h-low); border-radius: 8px; font: 12px/1.65 SFMono-Regular, Consolas, monospace; }
 .agent-review-modal button[aria-pressed=true] { color: var(--h-on-tonal); background: var(--h-tonal); }
+
+.agent-context-chips { max-height: 88px; overflow: auto; scrollbar-width: thin; }
+.agent-panel .agent-composer textarea { display: block; }
+.agent-connection-form .agent-form-grid { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }
+.agent-connection-form label { min-width: 0; }
+.modal.agent-connection-modal .agent-connection-form label:not(.agent-inline-label) > select { width: 100%; max-width: 100%; }
+.agent-connection-form .agent-inline-label { flex-wrap: wrap; }
+.agent-connection-modal > .modal-body { padding: 18px; scroll-padding-bottom: 70px; }
+.agent-connection-form .agent-form-actions { margin: 0 -18px -18px; padding: 12px 18px; bottom: -18px; border-top: 1px solid var(--h-line); }
+@media (max-height: 650px) {
+  .agent-panel .agent-panel-mode { padding: 6px 12px; }
+  .agent-panel .agent-messages { padding: 0 10px; scrollbar-width: thin; }
+  .agent-panel .agent-message { margin-block: 5px 9px; }
+  .agent-panel .agent-message.user { padding: 5px 10px; }
+  .agent-panel .agent-message-text { line-height: 1.65; }
+  .agent-panel .agent-run-status { margin: 0 12px 3px; font-size: 11px; }
+  .agent-panel .agent-composer { margin: 0 9px 9px; padding: 7px 9px; border-radius: 12px; }
+  .agent-panel .agent-context-chips { margin-bottom: 4px; max-height: 54px; }
+  .agent-panel :is(.agent-context-chip,.agent-context-add) { min-height: 24px; padding: 2px 6px; }
+  .agent-panel .agent-composer textarea { min-height: 40px; height: 40px; max-height: 18vh; line-height: 1.55; }
+  .agent-panel .agent-send-row { margin-top: 2px; }
+  .agent-connection-form { gap: 10px; }
+  .agent-connection-form label { gap: 4px; }
+}

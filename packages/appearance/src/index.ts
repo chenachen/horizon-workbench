@@ -6,7 +6,7 @@ export type AppearanceTarget = { kind: 'global' } | { kind: 'project'; projectId
 export type ColorMode = 'light' | 'dark';
 export interface BackgroundRotation {
   mode: 'startup' | 'sequence' | 'shuffle';
-  intervalMinutes: number;
+  intervalSeconds: number;
   assetIds: string[];
 }
 export interface BackgroundAppearance {
@@ -79,8 +79,11 @@ export function contrastRatio(foreground: string, background: string): number {
   const a = luminance(foreground), b = luminance(background);
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
-export function visibleBackgroundRegion(background: BackgroundAppearance, url?: string): BackgroundAppearance['region'] | 'none' {
-  return background.assetId && url && background.opacity > 0 && background.overlay < 1 ? background.region : 'none';
+export function wallpaperOpacity(background: BackgroundAppearance): number {
+  return background.opacity * (1 - background.overlay);
+}
+export function visibleBackgroundRegion(background: BackgroundAppearance, ready = false, previewing = false): BackgroundAppearance['region'] | 'none' {
+  return background.assetId && ready && (previewing || wallpaperOpacity(background) > 0) ? background.region : 'none';
 }
 export function fieldKey(field: AppearanceField): string {
   if (field.kind === 'geometry') return `geometry:${field.layoutId}:${field.key}`;
@@ -91,7 +94,7 @@ export function sourceLabel(snapshot: AppearanceSnapshot, field: AppearanceField
   const source = snapshot.sources.find(item => fieldKey(item.field) === fieldKey(field))?.source;
   return source === 'project' ? '项目覆盖' : source === 'global' ? '全局默认' : '插件默认';
 }
-export function applyAppearance(root: HTMLElement, snapshot: AppearanceSnapshot, layout: LayoutDefinition, theme: ThemeDefinition, systemDark: boolean, backgroundUrl?: string): void {
+export function applyAppearance(root: HTMLElement, snapshot: AppearanceSnapshot, layout: LayoutDefinition, theme: ThemeDefinition, systemDark: boolean, wallpaperRegion: BackgroundAppearance['region'] | 'none' = 'none'): void {
   const prefs = snapshot.effective;
   const mode = prefs.mode === 'system' ? (systemDark ? 'dark' : 'light') : prefs.mode;
   root.dataset.layout = layout.navigation;
@@ -100,7 +103,7 @@ export function applyAppearance(root: HTMLElement, snapshot: AppearanceSnapshot,
   root.dataset.density = theme.density;
   const rowHeight = theme.rowHeight ?? (theme.density === 'compact' ? 28 : theme.density === 'spacious' ? 38 : 34);
   root.style.setProperty('--h-row', `${rowHeight}px`);
-  root.dataset.background = visibleBackgroundRegion(prefs.background, backgroundUrl);
+  root.dataset.background = wallpaperRegion;
   root.style.colorScheme = mode;
   const colors = { ...theme[mode], ...prefs.colorsByTheme[theme.id]?.[mode] };
   for (const [token, value] of Object.entries(colors)) root.style.setProperty(`--${token === 'onAccent' ? 'on-accent' : token}`, value);
@@ -121,11 +124,6 @@ export function applyAppearance(root: HTMLElement, snapshot: AppearanceSnapshot,
     if (value !== undefined) root.style.setProperty(variable, `${value}px`);
     else root.style.removeProperty(variable);
   }
-  // Preserve the contribution of the old image + scrim pair in a single pass.
-  root.style.setProperty('--background-image', root.dataset.background !== 'none' ? `url("${backgroundUrl}")` : 'none');
-  root.style.setProperty('--background-opacity', String(prefs.background.opacity * (1 - prefs.background.overlay)));
   // A theme can have a dark base even in its nominal light variant.
   root.style.setProperty('--background-blend', luminance(colors.text) > luminance(colors.background) ? 'screen' : 'multiply');
-  root.style.setProperty('--background-fit', prefs.background.fit);
-  root.style.setProperty('--background-position', `${prefs.background.position.x * 100}% ${prefs.background.position.y * 100}%`);
 }

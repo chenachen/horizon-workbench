@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { ArrowDown, ArrowUp, Check, Download, FileCode2, Pencil, Play, Plus, Save, ScrollText, Square, Trash2, Upload } from "lucide-react";
+import { Modal } from "../../components/Modal";
+import { usePluginEnabled } from "../plugins/service";
+import { ScriptPicker, maxSteps } from "./ScriptPicker";
 import { decode, task, useError } from "./processUtils";
 import { openTerminalSession } from "./terminalSessions";
 export { openTerminalSession };
 export { TerminalPanel } from "./TerminalPanel";
-import { useDiscardConfirmation, useFormDirty, type FormDirtyListener } from "../../components/UnsavedChanges";
-import { defaultLaunchShell } from "../../platform";
+import { useConfirmChanges, useFormState, type FormDirtyListener } from "../../components/UnsavedChanges";
+import { defaultLaunchShell, platform } from "../../platform";
 import {
   call,
   start,
@@ -25,7 +30,7 @@ type Ready = {
   statusCodes?: number[];
   pattern?: string;
 };
-type Step = {
+export type Step = {
   stepId: string;
   title: string;
   dependsOn: string[];
@@ -35,7 +40,7 @@ type Step = {
   cwd: string;
   env: Record<string, string>;
   secretRefs: Record<string, string>;
-  mode: "pipe" | "pty";
+  mode: "pipe" | "pty" | "terminal";
   lifecycle: "service" | "oneshot";
   ready: Ready;
   onReady?: { openTerminal?: boolean; openUrl?: string; autoOpenUrl?: boolean };
@@ -77,21 +82,9 @@ type Run = {
 };
 type Plan = {
   planId: string;
-  profileRevision: number;
   digest: string;
-  requiresApproval: boolean;
-  extensionActions: { id: string; action: string }[];
-  resolvedSteps: {
-    stepId: string;
-    executable: string;
-    args: string[];
-    cwd: string;
-    envKeys: string[];
-    mode: string;
-    ready: Ready;
-  }[];
 };
-type Candidate = {
+export type Candidate = {
   sourceFile: string;
   scriptName: string;
   originalCommand: string;
@@ -99,6 +92,11 @@ type Candidate = {
   suggestedStep: Step;
 };
 const openedTerminalSteps = new Set<string>();
+const modeLabels = {
+  terminal: "使用默认终端",
+  pty: "直接运行（交互式 PTY）",
+  pipe: "直接运行（日志管道）",
+};
 const labels: Record<string, string> = {
   running: "运行中",
   exited: "已退出",
@@ -108,10 +106,28 @@ const labels: Record<string, string> = {
   failed: "失败",
   partial: "部分运行",
   queued: "等待依赖",
+  skipped: "未启动",
   completed: "已完成",
 };
 
-function newStep(): Step {
+function stepStatus(step: RunStep) {
+  const details = step.pid ? [`PID ${step.pid}`] : [];
+  if (step.state === "starting" || step.state === "running") {
+    if (!step.ready) details.push("尚未就绪");
+    else details.push(step.verified ? "就绪已验证" : "运行中，未验证就绪");
+  }
+  return details.length ? <small>{details.join(" · ")}</small> : null;
+}
+
+function describeStep(step: Step) {
+  const { command } = step;
+  const program = command.kind === "shell" ? command.shell
+    : command.args[0] === "run" && command.args[1] ? `${command.executable} run ${command.args[1]}` : command.executable;
+  return `${program} · ${step.cwd === "." ? "项目根目录" : step.cwd}`;
+}
+type DraftIssue = { field: string; message: string; step?: number };
+
+function newStep(terminalEnabled: boolean): Step {
   return {
     stepId: crypto.randomUUID(),
     title: "新进程",
@@ -120,12 +136,12 @@ function newStep(): Step {
     cwd: ".",
     env: {},
     secretRefs: {},
-    mode: "pipe",
+    mode: terminalEnabled ? "terminal" : "pipe",
     lifecycle: "service",
     ready: { kind: "processStarted" },
   };
 }
-function newProfile(projectId: string): Profile {
+function newProfile(projectId: string, step: Step): Profile {
   return {
     schemaVersion: 1,
     profileId: crypto.randomUUID(),
@@ -134,17 +150,16 @@ function newProfile(projectId: string): Profile {
     name: "开发环境",
     requiredExtensions: [],
     failurePolicy: "stopStarted",
-    steps: [newStep()],
+    steps: [step],
   };
 }
 function useLauncher(projectId: string, onError?: Props["onError"]) {
+  const source = useRef(Symbol("launcher")).current;
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [selected, setSelected] = useState("");
   const [busy, setBusy] = useState(false);
-  const [plan, setPlan] = useState<Plan | null>(null);
-  const [restartRun, setRestartRun] = useState<string>();
-  const handle = useRef<TaskHandle<Run> | null>(null);
+  const [handle, setHandle] = useState<{ profileId: string; task: TaskHandle<Run> } | null>(null);
   const { error, setError, report } = useError(onError);
   const currentProject = useRef(projectId);
   currentProject.current = projectId;
@@ -174,13 +189,12 @@ function useLauncher(projectId: string, onError?: Props["onError"]) {
     let close: (() => void) | undefined;
     setProfiles([]);
     setRuns([]);
-    setPlan(null);
     setBusy(false);
     setError("");
-    handle.current = null;
+    setHandle(null);
     const profilesChanged = (event: Event) => {
-      const detail = (event as CustomEvent<{ projectId: string; profileId?: string }>).detail;
-      if (detail.projectId !== projectId || disposed) return;
+      const detail = (event as CustomEvent<{ projectId: string; profileId?: string; source?: symbol }>).detail;
+      if (detail.source === source || detail.projectId !== projectId || disposed) return;
       void reload()
         .then(() => {
           if (!disposed && detail.profileId) setSelected(detail.profileId);
@@ -228,14 +242,13 @@ function useLauncher(projectId: string, onError?: Props["onError"]) {
       close?.();
       window.removeEventListener("horizon:launch-profiles-changed", profilesChanged);
     };
-  }, [projectId, reload, report]);
+  }, [projectId, reload, report, source]);
   const profile = profiles.find((p) => p.profileId === selected);
   const active = runs.find(
     (r) => r.profileId === selected && !["failed", "stopped"].includes(r.state),
   );
   const execute = async (plan: Plan, replacement?: string) => {
     setBusy(true);
-    setPlan(null);
     let operation: TaskHandle<Run> | null = null;
     try {
       const method = replacement ? "launch_restart" : "launch_start";
@@ -248,14 +261,15 @@ function useLauncher(projectId: string, onError?: Props["onError"]) {
           }
         : { planId: plan.planId, planDigest: plan.digest, approved: true };
       operation = await start<Run>(method, params, undefined, projectId);
-      if (currentProject.current === projectId) handle.current = operation;
+      if (currentProject.current === projectId) setHandle({ profileId: selected, task: operation });
       await operation.result;
       await reload();
     } catch (e) {
-      if (currentProject.current === projectId) report(e);
       await reload().catch(() => {});
+      // Both launch views have inline alerts. Avoid covering the retry button with a toast.
+      if (currentProject.current === projectId) setError(errorMessage(e));
     } finally {
-      if (handle.current === operation) handle.current = null;
+      setHandle(current => current?.task === operation ? null : current);
       if (currentProject.current === projectId) setBusy(false);
     }
   };
@@ -270,10 +284,7 @@ function useLauncher(projectId: string, onError?: Props["onError"]) {
         projectId,
       );
       if (currentProject.current !== projectId) return;
-      setRestartRun(replacement);
-      if (!prepared.requiresApproval) {
-        await execute(prepared, replacement);
-      } else setPlan(prepared);
+      await execute(prepared, replacement);
     } catch (e) {
       if (currentProject.current === projectId) report(e);
     } finally {
@@ -298,6 +309,7 @@ function useLauncher(projectId: string, onError?: Props["onError"]) {
     }
   };
   return {
+    source,
     profiles,
     setProfiles,
     runs,
@@ -306,26 +318,51 @@ function useLauncher(projectId: string, onError?: Props["onError"]) {
     profile,
     active,
     busy,
-    plan,
-    setPlan,
     error,
     setError,
     report,
     reload,
     prepare,
     stop,
-    execute: () => plan && void execute(plan, restartRun),
-    cancel: () => handle.current?.cancel(),
+    cancel: handle?.profileId === selected ? () => handle.task.cancel().catch(report) : undefined,
   };
 }
-type LauncherModel = ReturnType<typeof useLauncher>;
 
-export function LauncherToolbar({ projectId, onError }: Props) {
+export function LauncherToolbar({ projectId, onError, onConfigure }: Props & { onConfigure: () => void }) {
   const model = useLauncher(projectId, onError);
+  const terminalEnabled = usePluginEnabled("horizon.terminal", projectId);
+  const [log, setLog] = useState<{ runId: string; processId: string }>();
+  const logRun = log && model.runs.find(r => r.projectId === projectId && r.launchRunId === log.runId);
+  const run = model.active ?? model.runs.filter(r => r.profileId === model.selected)
+    .sort((a, b) => b.createdAt - a.createdAt)[0];
+  const steps = run?.steps.flatMap(step => {
+    const id = (terminalEnabled && step.terminalSessionId) || step.processInstanceId;
+    return id ? [{ id, state: step.state }] : [];
+  }) ?? [];
+  const target = steps.find(step => step.state === "starting")
+    ?? steps.find(step => step.state === "running") ?? steps.at(-1);
+  const showLogs = () => {
+    if (!run || !target) return;
+    if (terminalEnabled) {
+      openTerminalSession(projectId, target.id, steps.map(step => step.id));
+    } else {
+      setLog({ runId: run.launchRunId, processId: target.id });
+    }
+  };
+  if (!model.profiles.length && !run && !logRun && !model.error) {
+    return <div className="process-launch-compact">
+      <button onClick={onConfigure} title="配置项目启动方案">
+        <Plus aria-hidden="true" size={13} />启动方案
+      </button>
+    </div>;
+  }
+  const logTitle = `查看「${model.profile?.name}」的运行日志`;
   return (
     <div className="process-launch-compact">
       <select
         aria-label="启动方案"
+        title={model.profile?.name}
+        disabled={!model.profiles.length}
         value={model.selected}
         onChange={(e) => model.setSelected(e.target.value)}
       >
@@ -338,53 +375,148 @@ export function LauncherToolbar({ projectId, onError }: Props) {
           </option>
         ))}
       </select>
-      <button
-        disabled={model.busy || !model.profile || !!model.active}
-        onClick={() => void model.prepare()}
-      >
-        启动
-      </button>
       {model.active ? (
+        <button disabled={!target} title={logTitle} onClick={showLogs}>
+          <ScrollText aria-hidden="true" size={13} />日志
+        </button>
+      ) : (
+        <button disabled={model.busy || !model.profile} onClick={() => void model.prepare()}>
+          <Play aria-hidden="true" size={11} fill="currentColor" />启动
+        </button>
+      )}
+      {model.cancel ? (
+        <button className="process-stop" onClick={model.cancel}>
+          <Square aria-hidden="true" size={10} fill="currentColor" />取消启动
+        </button>
+      ) : model.active ? (
         <button
+          className="process-stop"
           disabled={model.busy}
           onClick={() => void model.stop(model.active!)}
         >
-          停止
+          <Square aria-hidden="true" size={10} fill="currentColor" />停止
+        </button>
+      ) : target ? (
+        <button title={logTitle} aria-label="查看上次运行日志" onClick={showLogs}>
+          <ScrollText aria-hidden="true" size={13} />
         </button>
       ) : null}
       {model.error ? (
-        <span role="alert" className="process-error">
+        <span role="alert" className="process-error" title={model.error}>
           {model.error}
         </span>
       ) : null}
-      <PlanApproval model={model} />
+      {log && logRun && createPortal(
+        <Modal title="运行日志" wide onClose={() => setLog(undefined)}>
+          <select aria-label="日志进程" value={log.processId}
+            onChange={e => setLog({ ...log, processId: e.target.value })}>
+            {logRun.steps.filter(s => s.processInstanceId).map(s =>
+              <option key={s.stepId} value={s.processInstanceId}>{s.title}</option>)}
+          </select>
+          <ProcessLog projectId={projectId} processId={log.processId} report={model.report} />
+        </Modal>, document.body)}
     </div>
   );
 }
 
-export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { onDirtyChange?: FormDirtyListener }) {
+export function LauncherPanel({ projectId, onError, onDirtyChange, footer, reveal }: Props & {
+  onDirtyChange?: FormDirtyListener;
+  footer: HTMLDivElement | null;
+  reveal: () => void;
+}) {
   const model = useLauncher(projectId, onError);
+  const terminalEnabled = usePluginEnabled("horizon.terminal", projectId);
   const [draft, setDraft] = useState<Profile | null>(null);
   const [candidates, setCandidates] = useState<Candidate[] | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [problem, setProblem] = useState<DraftIssue>();
+  const panel = useRef<HTMLElement>(null);
+  const errorField = useRef("");
   const [saving, setSaving] = useState(false);
   const [log, setLog] = useState<string>();
   const [notice, setNotice] = useState("");
+  const [warnings, setWarnings] = useState("");
   const [deleting, setDeleting] = useState<Profile | null>(null);
-  const draftDirty = !!draft && (!draft.revision || JSON.stringify(draft) !== JSON.stringify(model.profiles.find(profile => profile.profileId === draft.profileId)));
-  useFormDirty(draftDirty, onDirtyChange, saving && !!draft);
-  const { confirmDiscard, confirmation } = useDiscardConfirmation();
+  const [initialDraft, setInitialDraft] = useState<Profile | null>(null);
+  const visibleRuns = model.runs
+    .filter(run => run.profileId === model.selected)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 5);
+  const failedStep = model.error && visibleRuns[0]?.steps.find(step => step.error === model.error);
   useEffect(() => {
+    if (model.error && !model.busy && !draft) {
+      const alert = panel.current?.querySelector('.process-error[role="alert"]');
+      (alert?.closest(".process-run-step") ?? alert)?.scrollIntoView({ block: "nearest" });
+    }
+  }, [model.error, model.busy, failedStep, draft]);
+  const draftDirty = !!draft && JSON.stringify(draft) !== JSON.stringify(initialDraft);
+  const confirmChanges = useConfirmChanges();
+  const focusEditor = (selector = ".profile-name") => {
+    requestAnimationFrame(() => {
+      const field = panel.current?.querySelector<HTMLElement>(selector);
+      const step = field?.closest("details");
+      if (step) step.open = true;
+      field?.focus({ preventScroll: true });
+      if (selector === ".profile-name") {
+        panel.current?.closest(".settings-content")?.scrollTo({ top: 0 });
+        if (field instanceof HTMLInputElement) field.select();
+      } else field?.scrollIntoView({ block: "center" });
+    });
+  };
+  const editDraft = () => {
+    reveal();
+    setPicking(false);
+    focusEditor(errorField.current || ".profile-name");
+  };
+  const clearProblem = () => {
+    errorField.current = "";
+    setProblem(undefined);
+  };
+  const resetDraft = () => {
+    clearProblem();
+    setWarnings("");
+    setPicking(false);
     setDraft(null);
+    setInitialDraft(null);
+  };
+  const beginEditing = (profile: Profile) => {
+    clearProblem();
+    model.setError("");
+    setInitialDraft(profile);
+    setDraft(profile);
+    setNotice("");
+    focusEditor();
+  };
+  useEffect(() => {
+    resetDraft();
     setCandidates(null);
     setLog(undefined);
     setNotice("");
     setDeleting(null);
   }, [projectId]);
   const save = async () => {
-    if (!draft) return;
+    if (!draft || saving) return;
+    clearProblem();
     setSaving(true);
     model.setError("");
+    setNotice("");
     try {
+      const invalid = (field: string, message: string, step?: number): never => {
+        setProblem({ field, message, step });
+        errorField.current = (step === undefined ? "" : `[data-step="${step}"] `) + "." + field;
+        throw new Error(message);
+      };
+      if (!draft.name.trim()) invalid("profile-name", "请填写方案名称");
+      if (!draft.steps.length) invalid("add-process", "请至少添加一个进程");
+      draft.steps.forEach((step, i) => {
+        const command = step.command;
+        if (command.kind === "exec" && !command.executable.trim()) invalid("step-program", `进程 ${i + 1} 需要填写可执行程序`, i);
+        if (command.kind === "shell" && !command.script.trim()) invalid("step-script", `进程 ${i + 1} 需要填写脚本`, i);
+        if (step.ready.kind === "tcp" && (!step.ready.port || !Number.isInteger(step.ready.port) || step.ready.port > 65535 || step.ready.port < 1)) {
+          invalid("step-port", `进程 ${i + 1} 的端口应在 1 到 65535 之间`, i);
+        }
+      });
       const saved = await call<Profile>(
         "launch_profile_save",
         { profile: draft, expectedRevision: draft.revision || null },
@@ -392,20 +524,42 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
       );
       model.setProfiles(profiles => [...profiles.filter(profile => profile.profileId !== saved.profileId), saved]);
       model.setSelected(saved.profileId);
-      setDraft(null);
-      setNotice("方案已保存");
+      resetDraft();
+      setNotice(`已保存「${saved.name}」 · ${saved.steps.length} 个进程`);
+      requestAnimationFrame(() => panel.current?.closest(".settings-content")?.scrollTo({ top: 0 }));
       window.dispatchEvent(new CustomEvent("horizon:launch-profiles-changed", {
-        detail: { projectId, profileId: saved.profileId },
+        detail: { projectId, profileId: saved.profileId, source: model.source },
       }));
       await model.reload().catch(error => model.report(`方案已保存，但列表刷新失败：${errorMessage(error)}`));
-    } catch (e) {
-      model.report(e);
+    } catch (error) {
+      if (!errorField.current) setProblem({ field: "", message: errorMessage(error) });
+      throw error;
     } finally {
       setSaving(false);
     }
   };
+  const form = useFormState(draft && draftDirty ? [{
+    label: "启动方案", name: draft.name.trim() || "未命名方案", detail: `${draft.steps.length} 个进程 · 保存不会启动进程`, save, edit: editDraft,
+  }] : [], saving && !!draft, onDirtyChange);
+  const submit = () => { void save().catch(editDraft); };
+  const canSave = !!draft && (!draft.revision || draftDirty) && !saving && !scanning;
+  useEffect(() => {
+    if (!footer || !draft) return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey ||
+          !(platform === "macos" ? event.metaKey : event.ctrlKey) || event.key.toLowerCase() !== "s" ||
+          !(event.target instanceof HTMLElement) || !event.target.closest(".settings-panel") ||
+          event.target.closest('[role="dialog"]')) return;
+      event.preventDefault();
+      if (canSave && !event.repeat) submit();
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  });
   const discover = async () => {
-    setSaving(true);
+    setScanning(true);
+    model.setError("");
+    setNotice("");
     try {
       const data = await call<{ candidates: Candidate[]; warnings?: string[] }>(
         "launch_detect",
@@ -413,11 +567,12 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
         projectId,
       );
       setCandidates(data.candidates);
-      setNotice(data.warnings?.join(" ") ?? "");
+      setPicking(true);
+      setWarnings(data.warnings?.join(" ") ?? "");
     } catch (e) {
       model.report(e);
     } finally {
-      setSaving(false);
+      setScanning(false);
     }
   };
   const remove = async () => {
@@ -448,7 +603,7 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
       await model.reload();
       setDeleting(null);
       window.dispatchEvent(new CustomEvent("horizon:launch-profiles-changed", {
-        detail: { projectId },
+        detail: { projectId, source: model.source },
       }));
     } catch (e) {
       model.report(e);
@@ -472,8 +627,11 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
           { selectionToken: picked.selectionToken },
           projectId,
         );
+        setInitialDraft(null);
         setDraft(imported.profile);
-        setNotice(imported.warnings.join(" "));
+        focusEditor();
+        setNotice("");
+        setWarnings(imported.warnings.join(" "));
       } else if (model.profile) {
         await call(
           "launch_profile_export",
@@ -492,154 +650,114 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
       setSaving(false);
     }
   };
+  const openPicker = () => {
+    if (candidates) setPicking(true);
+    else void discover();
+  };
+  const addScript = (candidate: Candidate) => {
+    clearProblem();
+    const step = { ...candidate.suggestedStep, stepId: crypto.randomUUID() };
+    if (!draft) setInitialDraft(null);
+    setDraft(draft
+      ? { ...draft, steps: [...draft.steps, step] }
+      : { ...newProfile(projectId, step), name: candidate.scriptName });
+  };
+  const undoScript = (step: Step, startedEmpty: boolean) => {
+    if (!draft) return;
+    const steps = draft.steps.filter(item => item !== step);
+    if (startedEmpty && !steps.length) setDraft(null);
+    else setDraft({ ...draft, steps, name: startedEmpty && draft.steps[0] === step ? steps[0].title : draft.name });
+  };
+  const scriptButton = <button disabled={saving || scanning} onClick={openPicker}
+    className={!draft && !model.profiles.length ? "filled" : "tonal"}>
+    <FileCode2 size={15}/>{scanning ? "正在扫描…" : draft ? "从脚本添加" : "发现脚本"}
+  </button>;
   return (
-    <section
-      className="process-panel launcher-settings"
-      aria-label="项目启动方案设置"
-    >
-      <div className="process-heading">
-        <div>
-          <h2>项目启动方案</h2>
-          <p>配置多个进程、依赖和就绪条件。打开项目不会执行命令。</p>
-        </div>
-        <button disabled={saving} onClick={() => void discover()}>
-          发现 package scripts
+    <section ref={panel} className="process-panel launcher-settings" aria-label="项目启动方案设置">
+      {draft && footer && createPortal(<>
+        <span className="launcher-summary" role="status">
+          <strong>{draft.name.trim() || "未命名方案"}</strong>
+          <small>{draft.steps.length} 个进程{draftDirty ? " · 未保存" : ""}</small>
+        </span>
+        {picking && <button className="text-button" disabled={saving || scanning} onClick={editDraft}>查看草稿</button>}
+        <button className="primary-button" disabled={!canSave} onClick={submit} title={platform === "macos" ? "保存方案 (⌘S)" : "保存方案 (Ctrl+S)"}>
+          <Save size={15}/>{saving ? "正在保存…" : "保存方案"}
         </button>
-        <button
-          disabled={saving || !!draft}
-          onClick={() => void transfer("import")}
-        >
-          导入方案
-        </button>
-        <button
-          disabled={!!draft}
-          onClick={() => setDraft(newProfile(projectId))}
-        >
-          新建方案
-        </button>
-      </div>
-      {model.error ? (
-        <p className="process-error" role="alert">
-          {model.error}
-        </p>
-      ) : null}
-      {notice ? (
-        <p className="process-meta" role="status">
-          {notice}
-        </p>
-      ) : null}
-      {candidates ? (
-        <div className="process-card">
-          <div className="process-toolbar">
-            <strong>发现 {candidates.length} 个脚本</strong>
-            <span>仅读取；添加后需保存并审阅启动。</span>
-            <button onClick={() => setCandidates(null)}>关闭</button>
+      </>, footer)}
+      {model.error && !failedStep && <p className="process-error" role="alert">{model.error}</p>}
+      {notice && <p className="launcher-notice" role="status"><Check size={14}/>{notice}</p>}
+      {warnings && <p className="process-meta" role="status">{warnings}</p>}
+      {picking && candidates ? (
+        <ScriptPicker candidates={candidates} steps={draft?.steps ?? []} hasDraft={!!draft}
+          loading={scanning} busy={saving} refresh={discover} add={addScript} undo={undoScript}
+          back={() => {
+            setPicking(false);
+            if (draft) focusEditor();
+            else requestAnimationFrame(() => panel.current?.querySelector<HTMLButtonElement>(".process-heading button")?.focus());
+          }}
+        />
+      ) : !draft ? (
+        <div className="process-heading">
+          <div>
+            <h2>项目启动方案</h2>
+            <p>从 package.json 选择脚本，或手动配置进程。保存方案不会启动进程。</p>
           </div>
-          {candidates.map((c, index) => (
-            <div
-              className="process-candidate"
-              key={`${c.sourceFile}:${c.scriptName}`}
-            >
-              <div>
-                <strong>{c.scriptName}</strong>
-                <small>
-                  {c.sourceFile} · {c.cwd}
-                </small>
-                <code>{c.originalCommand}</code>
-              </div>
-              <button
-                onClick={() => {
-                  setDraft((old) =>
-                    old
-                      ? {
-                          ...old,
-                          steps: [
-                            ...old.steps,
-                            { ...c.suggestedStep, stepId: crypto.randomUUID() },
-                          ],
-                        }
-                      : {
-                          ...newProfile(projectId),
-                          name: c.scriptName,
-                          steps: [
-                            { ...c.suggestedStep, stepId: crypto.randomUUID() },
-                          ],
-                        },
-                  );
-                  setCandidates(
-                    (all) => all?.filter((_, i) => i !== index) ?? null,
-                  );
-                }}
-              >
-                添加到草稿
-              </button>
-            </div>
-          ))}
+          {scriptButton}
+          <button disabled={saving || scanning} onClick={() => beginEditing(newProfile(projectId, newStep(terminalEnabled)))}><Plus size={15}/>新建方案</button>
+          <button disabled={saving || scanning} onClick={() => void transfer("import")}><Download size={15}/>导入方案</button>
         </div>
       ) : null}
-      {draft ? (
-        <div className="process-card profile-editor">
+      {draft && !picking ? (
+        <fieldset disabled={saving || scanning} className="profile-editor" onChange={clearProblem}>
           <div className="process-toolbar">
             <h3>{draft.revision ? "编辑方案" : "新建方案"}</h3>
-            <button disabled={saving} onClick={() => void save()}>
-              {saving ? "正在保存…" : "保存方案"}
-            </button>
-            <button
-              disabled={saving}
-              onClick={() => { void confirmDiscard(draftDirty, saving).then(discard => { if (discard) setDraft(null); }); }}
-            >
-              取消
-            </button>
+            {scriptButton}
+            <button className="custom-reset" onClick={async () => {
+              if (await confirmChanges(form)) {
+                resetDraft();
+                setNotice("");
+              }
+            }}>取消</button>
           </div>
-          {model.error ? <p className="process-error" role="alert">{model.error}</p> : null}
           <label>
             方案名称
-            <input
-              value={draft.name}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-            />
+            <input className="profile-name" aria-invalid={errorField.current === ".profile-name"}
+              aria-label="方案名称" value={draft.name} placeholder="例如：本地开发"
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}/>
           </label>
-          <div className="process-grid">
-            <label>
-              失败处理
-              <select
-                value={draft.failurePolicy}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    failurePolicy: e.target.value as Profile["failurePolicy"],
-                  })
-                }
-              >
-                <option value="stopStarted">停止本次已启动进程</option>
-                <option value="keepRunning">保留进程用于排错</option>
-              </select>
-            </label>
-            <label>
-              所需扩展（每行 ID@版本）
-              <DraftTextarea
-                value={draft.requiredExtensions
-                  .map((x) => `${x.id}@${x.versionRange}`)
-                  .join("\n")}
-                onValue={(value) =>
-                  setDraft({
-                    ...draft,
-                    requiredExtensions: value
-                      .split("\n")
-                      .filter(Boolean)
-                      .map((line) => {
-                        const [id, versionRange = "*"] = line.split("@");
-                        return { id, versionRange };
-                      }),
-                  })
-                }
-                placeholder="horizon.terminal@*"
-              />
-            </label>
+          {problem && problem.step === undefined && <p className="process-error" role="alert">{problem.message}</p>}
+          <details className="launcher-options" open={!!draft.requiredExtensions.length || draft.failurePolicy !== "stopStarted"}>
+            <summary>失败处理与所需扩展</summary>
+            <div className="process-grid">
+              <label>失败处理
+                <select value={draft.failurePolicy} onChange={(e) => setDraft({ ...draft, failurePolicy: e.target.value as Profile["failurePolicy"] })}>
+                  <option value="stopStarted">停止本次已启动进程</option>
+                  <option value="keepRunning">保留进程用于排错</option>
+                </select>
+              </label>
+              <label>所需扩展（每行 ID@版本）
+                <DraftTextarea value={draft.requiredExtensions.map(x => `${x.id}@${x.versionRange}`).join("\n")}
+                  onValue={value => setDraft({
+                    ...draft, requiredExtensions: value.split("\n").filter(Boolean).map(line => {
+                      const [id, versionRange = "*"] = line.split("@");
+                      return { id, versionRange };
+                    }),
+                  })} placeholder="horizon.terminal@*"/>
+              </label>
+            </div>
+          </details>
+          <div className="process-toolbar">
+            <h3>进程 <small>{draft.steps.length} / {maxSteps}</small></h3>
+            <button className="add-process" disabled={draft.steps.length >= maxSteps} onClick={() => {
+              setDraft({ ...draft, steps: [...draft.steps, newStep(terminalEnabled)] });
+              clearProblem();
+              focusEditor(`[data-step="${draft.steps.length}"] input`);
+            }}><Plus size={14}/>添加进程</button>
           </div>
           {draft.steps.map((step, index) => (
             <StepEditor
               key={step.stepId}
+              issue={problem?.step === index ? problem : undefined}
               step={step}
               steps={draft.steps}
               index={index}
@@ -651,71 +769,60 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
                   ),
                 })
               }
-              onDelete={() =>
-                setDraft({
-                  ...draft,
-                  steps: draft.steps.filter((s) => s.stepId !== step.stepId),
-                })
-              }
+              onMove={offset => {
+                const steps = [...draft.steps];
+                steps.splice(index, 1);
+                steps.splice(index + offset, 0, step);
+                setDraft({ ...draft, steps });
+                clearProblem();
+              }}
+              onDelete={() => {
+                setDraft({ ...draft, steps: draft.steps.filter(s => s.stepId !== step.stepId) });
+                clearProblem();
+              }}
             />
           ))}
-          <button
-            onClick={() =>
-              setDraft({ ...draft, steps: [...draft.steps, newStep()] })
-            }
-          >
-            添加进程
-          </button>
-        </div>
+          {!draft.steps.length && <p className="process-meta">从项目脚本添加，或点击“添加进程”配置命令。</p>}
+        </fieldset>
       ) : null}
-      <div className="process-toolbar">
-        <select
-          aria-label="已保存方案"
-          value={model.selected}
-          onChange={(e) => model.setSelected(e.target.value)}
-        >
-          <option value="" disabled>
-            选择方案
-          </option>
-          {model.profiles.map((p) => (
-            <option key={p.profileId} value={p.profileId}>
-              {p.name}
-            </option>
-          ))}
-        </select>
-        <button
-          disabled={!model.profile || model.busy || !!model.active}
-          onClick={() => void model.prepare()}
-        >
-          预检并启动
-        </button>
-        <button
-          disabled={!model.profile || !!draft}
-          onClick={() =>
-            model.profile && setDraft(structuredClone(model.profile))
-          }
-        >
-          编辑
-        </button>
-        <button
-          disabled={!model.profile || saving}
-          onClick={() => void transfer("export")}
-        >
-          导出方案
-        </button>
-        <button
-          disabled={!model.profile || model.busy || saving}
-          onClick={() => {
-            if (model.profile) {
+      {model.profiles.length > 0 && !draft && !picking && (
+        <div className="process-card launcher-saved">
+          <div className="process-toolbar">
+            <select aria-label="已保存方案" value={model.selected} onChange={(e) => {
               model.setError("");
-              setDeleting(structuredClone(model.profile));
-            }
-          }}
-        >
-          删除方案
-        </button>
+              setNotice("");
+              model.setSelected(e.target.value);
+            }}>
+              <option value="" disabled>选择方案</option>
+              {model.profiles.map(p => <option key={p.profileId} value={p.profileId}>{p.name}</option>)}
+            </select>
+            <button disabled={saving || scanning || !model.profile}
+              onClick={() => model.profile && beginEditing(structuredClone(model.profile))}><Pencil size={14}/>编辑</button>
+            <button className="filled" disabled={!model.profile || model.busy || !!model.active || saving || scanning}
+              onClick={() => { setNotice(""); void model.prepare(); }}><Play size={14}/>启动</button>
+          </div>
+          {model.profile?.steps.map(step => (
+            <div className="saved-step" key={step.stepId}>
+              <strong>{step.title}</strong><small>{describeStep(step)}</small>
+            </div>
+          ))}
+          <div className="process-toolbar">
+            <button className="custom-reset" disabled={!model.profile || saving} onClick={() => void transfer("export")}>
+              <Upload size={14}/>导出方案
+            </button>
+            <button className="custom-reset danger-text" disabled={!model.profile || model.busy || saving} onClick={() => {
+              if (model.profile) {
+                model.setError("");
+                setDeleting(structuredClone(model.profile));
+              }
+            }}><Trash2 size={14}/>删除方案</button>
+          </div>
+        </div>
+      )}
+      <div className="process-toolbar launcher-running">
         {model.active ? (
           <>
+            <strong>运行中 · {model.profile?.name}</strong>
             <button
               disabled={model.busy}
               onClick={() => void model.stop(model.active!)}
@@ -724,32 +831,23 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
             </button>
             <button
               disabled={model.busy}
-              onClick={() => void model.prepare(model.active!.launchRunId)}
+              onClick={() => { setNotice(""); void model.prepare(model.active!.launchRunId); }}
             >
-              重新预检并重启
+              重启
             </button>
           </>
         ) : null}
-        {model.busy ? (
-          <button onClick={() => void model.cancel()}>取消启动</button>
+        {model.cancel ? (
+          <button onClick={model.cancel}>取消启动</button>
         ) : null}
       </div>
       {model.active && model.profile && model.active.profileRevision !== model.profile.revision ? (
         <p className="process-notice">
           当前运行使用配置版本 {model.active.profileRevision}；已保存版本 {model.profile.revision}。
-          当前进程保持启动时配置，重新预检并重启后使用新版本。
+          当前进程保持启动时配置，重启后使用新版本。
         </p>
       ) : null}
-      {!model.profiles.length && !draft ? (
-        <p className="process-empty">
-          暂无启动方案。发现项目脚本，或新建自定义多进程方案。
-        </p>
-      ) : null}
-      {model.runs
-        .filter((r) => r.profileId === model.selected)
-        .sort((a, b) => b.createdAt - a.createdAt)
-        .slice(0, 5)
-        .map((run) => (
+      {visibleRuns.map((run) => (
           <div key={run.launchRunId} className="process-card">
             <div className="process-toolbar">
               <strong>{labels[run.state] ?? run.state}</strong>
@@ -764,16 +862,9 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
                   <span className={`process-state ${step.state}`}>
                     {labels[step.state] ?? step.state}
                   </span>
-                  <small>
-                    {step.pid ? `PID ${step.pid} · ` : ""}
-                    {step.ready
-                      ? step.verified
-                        ? "就绪已验证"
-                        : "运行中，未验证就绪"
-                      : "尚未就绪"}
-                  </small>
+                  {stepStatus(step)}
                   {step.error ? (
-                    <p className="process-error">{step.error}</p>
+                    <p className="process-error" role={step === failedStep ? "alert" : undefined}>{step.error}</p>
                   ) : null}
                   {step.stopError ? (
                     <p className="process-error">停止未确认：{step.stopError}</p>
@@ -806,6 +897,7 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
                           "completed",
                           "failed",
                           "queued",
+                          "skipped",
                         ].includes(step.state)}
                         onClick={() =>
                           void task(
@@ -855,7 +947,6 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
           />
         </div>
       ) : null}
-      <PlanApproval model={model} />
       {deleting ? (
         <DeleteProfileDialog
           profile={deleting}
@@ -866,7 +957,6 @@ export function LauncherPanel({ projectId, onError, onDirtyChange }: Props & { o
           onConfirm={() => void remove()}
         />
       ) : null}
-      {confirmation}
     </section>
   );
 }
@@ -903,7 +993,7 @@ function DeleteProfileDialog({ profile, runs, busy, error, onCancel, onConfirm }
         {runs.map((run) => (
           <div className="process-card" key={run.launchRunId}>
             <strong>{run.launchRunId} · 配置版本 {run.profileRevision}</strong>
-            {run.steps.filter((step) => !["exited", "completed", "failed", "queued"].includes(step.state)).map((step) => (
+            {run.steps.filter((step) => !["exited", "completed", "failed", "queued", "skipped"].includes(step.state)).map((step) => (
               <small key={step.stepId}>{step.title} · {labels[step.state] ?? step.state}{step.pid ? ` · PID ${step.pid}` : ""}</small>
             ))}
           </div>
@@ -919,90 +1009,6 @@ function DeleteProfileDialog({ profile, runs, busy, error, onCancel, onConfirm }
   );
 }
 
-function PlanApproval({ model }: { model: LauncherModel }) {
-  const container = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (!model.plan) return;
-    const previous = document.activeElement as HTMLElement | null;
-    const timer = setTimeout(
-      () =>
-        container.current?.querySelector<HTMLButtonElement>("button")?.focus(),
-      0,
-    );
-    return () => {
-      clearTimeout(timer);
-      previous?.focus();
-    };
-  }, [model.plan]);
-  if (!model.plan) return null;
-  return (
-    <div className="process-dialog-backdrop">
-      <section
-        ref={container}
-        className="process-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="审阅启动命令"
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.stopPropagation();
-            model.setPlan(null);
-          }
-          if (e.key === "Tab") {
-            const items = [
-              ...(container.current?.querySelectorAll<HTMLElement>(
-                'button:not(:disabled),a[href],input,select,textarea,[tabindex="0"]',
-              ) ?? []),
-            ];
-            if (!items.length) return;
-            const first = items[0],
-              last = items.at(-1)!;
-            if (e.shiftKey && document.activeElement === first) {
-              e.preventDefault();
-              last.focus();
-            } else if (!e.shiftKey && document.activeElement === last) {
-              e.preventDefault();
-              first.focus();
-            }
-          }
-        }}
-      >
-        <h2>审阅启动命令</h2>
-        <p>
-          批准以下命令在项目中运行。命令和脚本来源变化后会重新审阅；停止进程不会撤销命令已写入的文件。
-        </p>
-        {model.active && model.active.profileRevision !== model.plan.profileRevision ? (
-          <p>将停止当前配置版本 {model.active.profileRevision}，改用已保存版本 {model.plan.profileRevision}；请核对以下新命令、目录、环境变量与就绪条件。</p>
-        ) : null}
-        {model.plan.resolvedSteps.map((s) => (
-          <div className="process-card" key={s.stepId}>
-            <code>
-              {s.executable}{" "}
-              {s.args.map((arg) => JSON.stringify(arg)).join(" ")}
-            </code>
-            <small>目录：{s.cwd}</small>
-            <small>
-              环境变量：{s.envKeys.join(", ") || "继承当前环境"} · {s.mode} ·
-              就绪：{s.ready.kind}
-            </small>
-          </div>
-        ))}
-        {model.plan.extensionActions.length ? (
-          <p>
-            按需激活：
-            {model.plan.extensionActions.map((action) => action.id).join("、")}
-          </p>
-        ) : null}
-        <div className="process-toolbar">
-          <button autoFocus onClick={() => model.setPlan(null)}>
-            取消
-          </button>
-          <button onClick={model.execute}>批准并启动</button>
-        </div>
-      </section>
-    </div>
-  );
-}
 function mapText(map: Record<string, string>) {
   return Object.entries(map)
     .map(([key, value]) => `${key}=${value}`)
@@ -1054,24 +1060,31 @@ function parseMap(text: string) {
 }
 function StepEditor({
   step,
+  issue,
   steps,
   index,
   onChange,
+  onMove,
   onDelete,
 }: {
   step: Step;
+  issue?: DraftIssue;
   steps: Step[];
   index: number;
   onChange: (step: Step) => void;
+  onMove: (offset: number) => void;
   onDelete: () => void;
 }) {
   const change = (value: Partial<Step>) => onChange({ ...step, ...value });
   const ready = (value: Partial<Ready>) =>
     change({ ready: { ...step.ready, ...value } });
+  const dependencies = steps.filter(other => other.dependsOn.includes(step.stepId));
+  const [expanded, setExpanded] = useState(index === 0 && steps.length === 1);
   return (
-    <details className="process-step-editor" open={index === 0}>
+    <details className="process-step-editor" data-step={index} open={expanded} onToggle={e => setExpanded(e.currentTarget.open)}>
       <summary>
-        进程 {index + 1} · {step.title}
+        <strong>{index + 1}. {step.title || "未命名进程"}</strong>
+        <code>{describeStep(step)}</code>
       </summary>
       <div className="process-grid">
         <label>
@@ -1098,6 +1111,7 @@ function StepEditor({
                   e.target.value === "exec"
                     ? { kind: "exec", executable: "", args: [] }
                     : { kind: "shell", shell: defaultLaunchShell, script: "" },
+                mode: step.mode === "terminal" ? "pty" : step.mode,
               })
             }
           >
@@ -1110,6 +1124,8 @@ function StepEditor({
             <label>
               可执行程序
               <input
+                className="step-program"
+                aria-invalid={issue?.field === "step-program"}
                 value={step.command.executable}
                 onChange={(e) =>
                   change({
@@ -1123,6 +1139,7 @@ function StepEditor({
                   })
                 }
               />
+              {issue?.field === "step-program" && <small role="alert">{issue.message}</small>}
             </label>
             <label className="process-wide">
               参数（每行一个，保留空格）
@@ -1164,6 +1181,8 @@ function StepEditor({
             <label className="process-wide">
               脚本
               <textarea
+                className="step-script"
+                aria-invalid={issue?.field === "step-script"}
                 value={step.command.script}
                 onChange={(e) =>
                   change({
@@ -1177,17 +1196,19 @@ function StepEditor({
                   })
                 }
               />
+              {issue?.field === "step-script" && <small role="alert">{issue.message}</small>}
             </label>
           </>
         )}
         <label>
-          输出模式
+          运行方式
           <select
             value={step.mode}
             onChange={(e) => change({ mode: e.target.value as Step["mode"] })}
           >
-            <option value="pipe">日志管道</option>
-            <option value="pty">交互式 PTY（需终端扩展）</option>
+            {step.command.kind === "exec" && <option value="terminal">{modeLabels.terminal}</option>}
+            <option value="pty">{modeLabels.pty}</option>
+            <option value="pipe">{modeLabels.pipe}</option>
           </select>
         </label>
         <label>
@@ -1305,12 +1326,15 @@ function StepEditor({
             <label>
               端口
               <input
+                className="step-port"
+                aria-invalid={issue?.field === "step-port"}
                 type="number"
                 min={1}
                 max={65535}
                 value={step.ready.port}
                 onChange={(e) => ready({ port: Number(e.target.value) })}
               />
+              {issue?.field === "step-port" && <small role="alert">{issue.message}</small>}
             </label>
           </>
         ) : null}
@@ -1380,18 +1404,25 @@ function StepEditor({
         <label className="process-check process-wide">
           <input
             type="checkbox"
-            disabled={step.mode !== "pty"}
-            checked={step.onReady?.openTerminal ?? false}
+            disabled={step.mode === "pipe"}
+            checked={step.mode !== "pipe" && (step.onReady?.openTerminal ?? false)}
             onChange={(e) =>
               change({
                 onReady: { ...step.onReady, openTerminal: e.target.checked },
               })
             }
           />
-          就绪时显示此进程终端（PTY 模式）
+          就绪时自动展开此进程的终端
         </label>
       </div>
-      <button onClick={onDelete}>删除此进程</button>
+      <div className="process-toolbar step-tools">
+        {steps.length > 1 && <>
+          <button disabled={index === 0} onClick={() => onMove(-1)}><ArrowUp size={14}/>上移</button>
+          <button disabled={index === steps.length - 1} onClick={() => onMove(1)}><ArrowDown size={14}/>下移</button>
+        </>}
+        <button className="custom-reset danger-text" disabled={!!dependencies.length} onClick={onDelete}>删除此进程</button>
+      </div>
+      {dependencies.length > 0 && <small>请先在「{dependencies.map(s => s.title).join("、")}」中解除对此进程的依赖。</small>}
     </details>
   );
 }
@@ -1431,6 +1462,7 @@ function ProcessLog({
           nextOffset: string;
           bufferEnd: string;
           gap: boolean;
+          eof?: boolean;
         }>(
           "process_output_read",
           { processInstanceId: processId, offset },
@@ -1438,11 +1470,12 @@ function ProcessLog({
         );
         if (disposed) return;
         if (output.gap) setGap(true);
-        const data = decoder.decode(decode(output.data), { stream: true });
+        const data = decoder.decode(decode(output.data), { stream: !output.eof });
         characters += data.length;
         if (characters > 200000) setGap(true);
-        setText((old) => (old + data).slice(-200000));
+        if (data) setText((old) => (old + data).slice(-200000));
         offset = output.nextOffset;
+        if (output.eof) return;
         timer = setTimeout(
           () => void load(),
           offset === output.bufferEnd ? 800 : 0,

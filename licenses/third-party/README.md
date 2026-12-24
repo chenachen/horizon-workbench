@@ -18,8 +18,8 @@
 在已完成 `npm ci`、三个 Cargo 工程依赖已缓存、相同 Rust 工具链环境中运行：
 
 ```sh
-rtk proxy python3 scripts/archive-licenses.py
-rtk proxy python3 scripts/archive-licenses.py --check
+python3 scripts/archive-licenses.py
+python3 scripts/archive-licenses.py --check
 ```
 
 脚本默认离线读取 npm 安装目录和 `cargo metadata --locked --offline --filter-platform aarch64-apple-darwin`，不更新锁文件、不安装包。`--check` 在临时目录重新生成并逐文件比较。缺少必需包、版本不符、找不到原始声明、MPL 源码校验不符或上游补充文本摘要不符都会失败。
@@ -27,7 +27,7 @@ rtk proxy python3 scripts/archive-licenses.py --check
 若要从固定上游地址重新取得补充文本：
 
 ```sh
-rtk proxy python3 scripts/archive-licenses.py --fetch-upstream
+python3 scripts/archive-licenses.py --fetch-upstream
 ```
 
 URL 与 SHA-256 均保留于 SOURCES.json。更新依赖或 Rust 工具链后重新生成，并核对根目录 THIRD_PARTY_NOTICES.md 的主要版本摘要。其他平台构建需要在对应安装环境用 `--target <triple>` 生成自己的清单；本目录没有声称已验证 Windows。

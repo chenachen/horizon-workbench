@@ -5,10 +5,10 @@ use std::{fs,io::Write,sync::Arc};
 pub fn defaults()->Value{json!({
     "editor.fontSize":14,"editor.fontFamily":"Menlo","editor.tabSize":2,"editor.insertSpaces":true,"editor.wordWrap":"off","editor.lineNumbers":true,"editor.autoSave":"off","editor.autoSaveDelay":1000,
     "terminal.profiles":[],"terminal.defaultProfile":"","terminal.fontFamily":"","terminal.fontSize":0,"terminal.cursorStyle":"block","terminal.scrollback":10000,
-    "files.showHidden":true,"files.showIgnored":false,"git.autoFetch":false,"git.path":"git","git.diffView":"inline","git.autoRefresh":true,"git.pullStrategy":"ff-only",
+    "files.treeRowPadding":"auto","files.showHidden":"auto","files.showIgnored":false,"git.autoFetch":true,"git.path":"git","git.diffView":"inline","git.autoRefresh":true,"git.pullStrategy":"ff-only",
     "resources.idleMinutes":5,"resources.profile":"review","resources.keepRunning":false,"ui.fontSize":13,"ui.density":"theme","ui.reduceMotion":"system","shortcuts":{}
 })}
-const GLOBAL_SETTINGS: &[&str] = &["ui.fontSize", "ui.density", "ui.reduceMotion", "editor.fontSize", "editor.fontFamily", "git.path", "git.diffView", "shortcuts", "terminal.profiles"];
+const GLOBAL_SETTINGS: &[&str] = &["ui.fontSize", "ui.density", "files.treeRowPadding", "ui.reduceMotion", "editor.fontSize", "editor.fontFamily", "git.path", "git.diffView", "shortcuts", "terminal.profiles"];
 fn global_only(key: &str) -> bool { GLOBAL_SETTINGS.contains(&key) }
 fn load(state:&HostState)->Result<Value,HostError>{
     static MIGRATION_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());let _lock=MIGRATION_LOCK.lock().unwrap();
@@ -77,6 +77,13 @@ fn effective(settings:&Value,project:Option<&str>)->Value{
 pub(crate) fn terminal_settings(state:&HostState,project:Option<&str>)->Result<Value,HostError>{
     Ok(effective(&load(state)?,project))
 }
+pub(crate) fn git_path(state:&HostState,project:Option<&str>,background:bool)->Result<Value,HostError>{
+    let mut settings=effective(&load(state)?,project);
+    if background && settings["git.autoFetch"]!=true {
+        return Err(HostError::new("PERMISSION_DENIED","已关闭自动获取"));
+    }
+    Ok(settings["git.path"].take())
+}
 pub fn effective_for(state:&HostState,project:Option<&str>)->Result<Value,HostError>{let mut values=effective(&load(state)?,project);values["resources.profile"]=crate::extensions::resource_profile(state,project)?["profile"].clone();Ok(values)}
 fn validate(key:&str,value:&Value)->Result<(),HostError>{
     let valid=match key{
@@ -87,6 +94,8 @@ fn validate(key:&str,value:&Value)->Result<(),HostError>{
         "terminal.cursorStyle"=>matches!(value.as_str(),Some("block"|"bar"|"underline")),
         "terminal.scrollback"=>value.as_u64().is_some_and(|n|n<=100_000),
         "editor.fontSize"=>value.as_u64().is_some_and(|n|(8..=40).contains(&n)),
+        "files.showHidden"=>value=="auto" || value.is_boolean(),
+        "files.treeRowPadding"=>value=="auto" || value.as_u64().is_some_and(|n|n<=12),
         "ui.fontSize"=>value.as_u64().is_some_and(|n|(11..=20).contains(&n)),
         "editor.tabSize"=>value.as_u64().is_some_and(|n|(1..=8).contains(&n)),
         "editor.autoSaveDelay"=>value.as_u64().is_some_and(|n|(500..=60_000).contains(&n)),
@@ -100,7 +109,7 @@ fn validate(key:&str,value:&Value)->Result<(),HostError>{
         "ui.density"=>["theme","compact","comfortable","spacious"].contains(&value.as_str().unwrap_or("")),
         "ui.reduceMotion"=>["system","on","off"].contains(&value.as_str().unwrap_or("")),
         "resources.profile"=>["minimal","review","development","custom"].contains(&value.as_str().unwrap_or("")),
-        "editor.lineNumbers"|"editor.insertSpaces"|"files.showHidden"|"files.showIgnored"|"git.autoFetch"|"git.autoRefresh"|"resources.keepRunning"=>value.is_boolean(),
+        "editor.lineNumbers"|"editor.insertSpaces"|"files.showIgnored"|"git.autoFetch"|"git.autoRefresh"|"resources.keepRunning"=>value.is_boolean(),
         "shortcuts"=>value.as_object().is_some_and(|m|m.len()<200&&m.values().all(|v|v.as_str().is_some_and(|s|s.len()<100))),
         _=>false,
     };
@@ -139,7 +148,7 @@ fn asset_id(value:&Value)->bool{value.as_str().is_some_and(|id|id.len()==64&&id.
 fn export_color(value:&Value)->Option<Value>{let color=value.as_str()?.trim();if let Some(hex)=color.strip_prefix('#'){if [3,6,8].contains(&hex.len())&&hex.chars().all(|ch|ch.is_ascii_hexdigit()){return Some(json!(color));}}let rgb=color.strip_prefix("rgb(")?.strip_suffix(')')?.split(',').map(|part|part.trim().parse::<u8>()).collect::<Result<Vec<_>,_>>().ok()?;if rgb.len()==3{Some(json!(format!("#{:02x}{:02x}{:02x}",rgb[0],rgb[1],rgb[2])))}else{None}}
 fn export_background(value:&Value)->Option<Value>{
     if !value["assetId"].is_null()&&!asset_id(&value["assetId"]){return None;}if !["workbench","sidebar","editor"].contains(&value["region"].as_str().unwrap_or(""))||!["cover","contain"].contains(&value["fit"].as_str().unwrap_or("")){return None;}
-    for(field,min,max)in [(&value["position"]["x"],0.0,1.0),(&value["position"]["y"],0.0,1.0),(&value["opacity"],0.0,0.4),(&value["overlay"],0.4,1.0)]{if !field.as_f64().is_some_and(|number|number.is_finite()&&number>=min&&number<=max){return None;}}
+    if !crate::appearance::valid_background_percentages(value) { return None; }
     Some(json!({"assetId":value["assetId"],"region":value["region"],"fit":value["fit"],"position":{"x":value["position"]["x"],"y":value["position"]["y"]},"opacity":value["opacity"],"overlay":value["overlay"]}))
 }
 fn export_appearance_field(key:&str,value:&Value)->Option<Value>{match key.split(':').collect::<Vec<_>>().as_slice(){
@@ -181,7 +190,7 @@ fn validate_frontend_diagnostics(frontend:&Value)->Result<(),HostError>{
                 if !diagnostic_integer(&sample["id"])||!diagnostic_integer(&sample["startedAtMs"])||!["cold","warm"].contains(&sample["cache"].as_str().unwrap_or("")){return Err(HostError::new("INVALID_ARGUMENT","编辑器采样缺少有效id、cache或startedAtMs"));}
                 for field in ["durationMs","languageReadyMs","highlightReadyMs"]{if sample.get(field).is_some_and(|value|!diagnostic_number(value)){return Err(HostError::new("INVALID_ARGUMENT","编辑器耗时必须为有限非负数"));}}
                 for field in ["byteLength","editorRevision","viewId"]{if sample.get(field).is_some_and(|value|!diagnostic_integer(value)){return Err(HostError::new("INVALID_ARGUMENT","编辑器计数必须为非负安全整数"));}}
-                if let Some(language)=sample.get("language"){if !["plain","ts","tsx","js","mjs","cjs","jsx","json","jsonc","md","mdx","markdown","css","html","htm","svg","xml","py","rs","sql"].contains(&language.as_str().unwrap_or("")){return Err(HostError::new("INVALID_ARGUMENT","编辑器语言不在诊断白名单内"));}}
+                if let Some(language)=sample.get("language"){if !["plain","ts","tsx","js","mjs","cjs","jsx","json","jsonc","md","mdx","markdown","css","html","htm","svg","xml","py","rs","sql","javascript","javascriptreact","typescript","typescriptreact","python","rust","vue"].contains(&language.as_str().unwrap_or("")){return Err(HostError::new("INVALID_ARGUMENT","编辑器语言不在诊断白名单内"));}}
             }
         }else if key.is_empty()||key.len()>64||!key.chars().next().unwrap().is_ascii_alphabetic()||!key.chars().all(|c|c.is_ascii_alphanumeric())||!(value.is_null()||value.is_boolean()||diagnostic_number(value)){
             return Err(HostError::new("INVALID_ARGUMENT","诊断只允许有界数值统计及匿名编辑器采样"));
@@ -191,7 +200,7 @@ fn validate_frontend_diagnostics(frontend:&Value)->Result<(),HostError>{
 }
 fn host_diagnostics(state:&HostState,frontend:&Value)->Value{
     let tasks={let tasks=state.tasks.lock().unwrap();let completed=tasks.values().filter(|task|task.terminal.is_some()).count();json!({"total":tasks.len(),"active":tasks.len()-completed,"completedCached":completed})};
-    let(path_projects,path_count)={let paths=state.path_search_cache.lock().unwrap();(paths.len(),paths.values().map(|(paths,_)|paths.len()).sum::<usize>())};
+    let(path_projects,path_count)={let paths=state.path_search_cache.lock().unwrap();(paths.len(),paths.values().map(|index|index.usage().0).sum::<usize>())};
     let(search_tasks,search_items)={let results=state.search_results.lock().unwrap();(results.len(),results.values().map(Vec::len).sum::<usize>())};
     json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,
         "taskRecords":tasks,"openDocuments":state.documents.lock().unwrap().len(),"watchers":state.watchers.lock().unwrap().len(),"subscriptions":state.subscriptions.lock().unwrap().len(),"cursors":state.cursors.lock().unwrap().len(),
@@ -275,7 +284,7 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             allowed(p,&["categories","projectId","itemIds"])?;let categories=p["categories"].as_array().ok_or_else(||HostError::new("INVALID_ARGUMENT","categories必须为数组"))?;let ids=p["itemIds"].as_array();let mut items=vec![];let mut blocked=vec![];
             for category in categories{
                 if category=="agentHistory"{for mut item in crate::agent::history_items(&state,p["projectId"].as_str())?{if ids.is_some_and(|ids|!ids.contains(&item["id"])){continue;}if item["blocked"]==true{blocked.push(item["id"].as_str().unwrap_or("").to_owned());continue;}item["category"]=json!("agentHistory");items.push(item);}continue;}
-                if category=="cache"{let bytes:usize=state.path_search_cache.lock().unwrap().values().map(|(paths,_)|paths.iter().map(|p|p.as_os_str().len()).sum::<usize>()).sum();if bytes>0{items.push(json!({"id":"memory-path-cache","category":"cache","bytes":bytes.to_string(),"memory":true}));}}
+                if category=="cache"{let bytes:usize=state.path_search_cache.lock().unwrap().values().map(|index|index.usage().1).sum();if bytes>0{items.push(json!({"id":"memory-path-cache","category":"cache","bytes":bytes.to_string(),"memory":true}));}}
                 let dir=match category.as_str(){Some("cache")=>state.data_dir().join("cache"),Some("recoveryDrafts")=>{if ids.is_none_or(Vec::is_empty){return Err(HostError::new("INVALID_ARGUMENT","请单独选择要删除的恢复稿"));}state.data_dir().join("recovery")},_=>return Err(HostError::new("INVALID_ARGUMENT","未知清理类别"))};
                 if !dir.exists(){continue;}
                 for entry in fs::read_dir(dir)?{let entry=entry?;let path=entry.path();if !path.is_file(){continue;}let item_id=path.file_stem().unwrap_or_default().to_string_lossy().into_owned();if ids.is_some_and(|ids|!ids.contains(&json!(item_id))){continue;}
@@ -298,6 +307,28 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
 
 #[cfg(test)]mod tests{
 use super::*;
+#[test]
+fn auto_fetch_respects_global_and_project_opt_out() {
+    let mut settings = json!({"global": {}, "projects": {}});
+    assert_eq!(effective(&settings, Some("a"))["git.autoFetch"], true);
+    settings["global"]["git.autoFetch"] = json!(false);
+    assert_eq!(effective(&settings, Some("a"))["git.autoFetch"], false);
+    settings["projects"]["a"] = json!({"git.autoFetch":true});
+    assert_eq!(effective(&settings, Some("a"))["git.autoFetch"], true);
+    settings["global"]["git.autoFetch"] = json!(true);
+    settings["projects"]["a"]["git.autoFetch"] = json!(false);
+    assert_eq!(effective(&settings, Some("a"))["git.autoFetch"], false);
+    assert_eq!(effective(&settings, Some("b"))["git.autoFetch"], true);
+}
+
+#[test]
+fn export_keeps_full_range_background_percentages() {
+    let mut bg = json!({"assetId":null, "region":"workbench", "fit":"cover",
+        "position":{"x":0.5,"y":0.5}, "opacity":1, "overlay":0});
+    assert_eq!(export_background(&bg), Some(bg.clone()));
+    bg["overlay"] = json!(-0.01);
+    assert_eq!(export_background(&bg), None);
+}
 #[test]
 fn terminal_defaults_roundtrip_through_settings_file() {
     let data = tempfile::tempdir().unwrap();
@@ -354,6 +385,29 @@ fn terminal_defaults_are_scoped_and_local_profiles_are_not_exported(){
     assert_eq!(settings["schemaVersion"],2);assert_eq!(settings["global"]["editor.fontSize"],17);assert_eq!(settings["global"]["ui.fontSize"],15);
     assert_eq!(settings["global"]["ui.density"],"compact");assert!(settings["projects"]["b"].get("ui.density").is_none());
     assert_eq!(settings["projects"]["a"]["editor.tabSize"],4);assert_eq!(settings["projects"]["b"]["editor.tabSize"],8);
+}
+#[test]
+fn file_tree_visibility_supports_auto_and_boolean_overrides() {
+    let key = "files.showHidden";
+    assert!(!global_only(key));
+    assert_eq!(defaults()[key], "auto");
+    for value in [json!("auto"), json!(true), json!(false)] {
+        validate(key, &value).unwrap();
+    }
+    for value in [json!(0), json!("false"), json!("all")] {
+        assert!(validate(key, &value).is_err());
+    }
+}
+#[test]
+fn file_tree_padding_is_global_and_accepts_auto_or_whole_pixels() {
+    let key = "files.treeRowPadding";
+    assert!(global_only(key));
+    assert_eq!(defaults()[key], "auto");
+    validate(key, &defaults()[key]).unwrap();
+    for value in [0, 1, 2, 8, 12] { validate(key, &json!(value)).unwrap(); }
+    for value in [json!(-1), json!(13), json!(2.5), json!("2")] {
+        assert!(validate(key, &value).is_err());
+    }
 }
 #[test]fn reject_unknown_or_invalid(){assert!(validate("editor.fontSize",&json!(100)).is_err());assert!(validate("unknown",&json!(1)).is_err());}
 #[cfg(windows)]

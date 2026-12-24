@@ -25,9 +25,21 @@ export function PluginInstallDialog({ plan, grants, busy, installing, phase, err
     <div className="plugin-package-info"><PluginGlyph manifest={plan.manifest} /><div><strong>{plan.manifest.name}</strong><small>{plan.previousVersion ? `v${plan.previousVersion} → ` : ''}v{plan.manifest.version} · {plan.manifest.author}</small></div><span className="plugin-state active">兼容</span></div>
     {installing ? <div className="plugin-install-progress" role="status"><p><Check size={16} />扩展包与兼容性已检查</p><p><Check size={16} />所需权限已确认</p><p className="plugin-install-current"><PackagePlus size={16} />{phase || '准备安装扩展文件'}</p><progress aria-label="扩展安装进度" /></div> : <>
       <dl className="plugin-package-meta"><dt>来源</dt><dd>{plan.source}</dd><dt>兼容版本</dt><dd>Horizon {plan.manifest.engines.horizon}</dd><dt>解包后大小</dt><dd>{Number(plan.downloadBytes).toLocaleString()} 字节</dd></dl>
+      {!!plan.manifest.contributes.languages?.length && <dl className="plugin-package-meta">
+        <dt>文件关联</dt><dd>{plan.manifest.contributes.languages.map(language => <div key={language.id}>
+          {language.id}　{[...language.extensions ?? [], ...language.filenames ?? []].join('、')}
+        </div>)}</dd>
+      </dl>}
       <fieldset className="plugin-install-permissions" disabled={busy}><legend>所需权限</legend>{plan.permissions.length ? plan.permissions.map(permission => {
         const added = !!plan.previousVersion && !!plan.newPermissions?.includes(permission.capability);
-        return <label key={permission.id} className={added ? 'plugin-permission-new' : ''}><input type="checkbox" checked={grants.includes(permission.id)} onChange={event => onGrant(permission.id, event.target.checked)} /><ShieldCheck size={17} /><span>{capabilityLabel(permission.capability)}<small>{permission.capability}</small></span><span className={`plugin-state ${added ? 'plugin-state-new' : ''}`}>{added ? '新增' : '必需'}</span></label>;
+        return <label key={permission.id} className={added ? 'plugin-permission-new' : ''}><input type="checkbox" checked={grants.includes(permission.id)} onChange={event => onGrant(permission.id, event.target.checked)} /><ShieldCheck size={17} /><span>{capabilityLabel(permission.capability)}<small>{permission.capability}</small>
+          {permission.capability === 'language.server' && <>
+            <small>将使用本机用户权限运行以下程序，请核对命令和参数。</small>
+            {plan.manifest.contributes.languageServers?.map(server => <small key={server.id}>
+              {server.languageIds.join('、')}<code dir="ltr">{JSON.stringify([server.command, ...server.args ?? []])}</code>
+            </small>)}
+          </>}
+        </span><span className={`plugin-state ${added ? 'plugin-state-new' : ''}`}>{added ? '新增' : '必需'}</span></label>;
       }) : <p className="plugin-muted">此扩展无需额外权限。</p>}</fieldset>
       <p className="plugin-muted">授权适用于此扩展，文件与 Git 调用限定在当前项目。{plan.previousVersion ? '更新保留现有配置与启用状态。' : '安装完成后，可选择启用范围。'}</p>
     </>}

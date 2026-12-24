@@ -97,8 +97,11 @@ function consume(projectId: string, events: TaskEvent<RunResult>[]) {
     const outer = event.payload.data as { payload?: Record<string, any> }; const e = outer?.payload; if (!e) continue;
     if (e.type === 'textDelta') {
       const i = messages.findIndex(m => m.messageId === e.messageId);
-      if (i >= 0) messages[i] = { ...messages[i], text: preview(messages[i].text + String(e.text ?? '')), truncated: messages[i].truncated || messages[i].text.length + String(e.text ?? '').length > 32768 };
-      else messages.push({ messageId: e.messageId, role: 'assistant', text: preview(String(e.text ?? '')), truncated: String(e.text ?? '').length > 32768, state: 'streaming' });
+      if (messages[i]?.truncated) continue;
+      const text = (messages[i]?.text ?? '') + String(e.text ?? '');
+      const change = { text: preview(text), truncated: text.length > 32768 };
+      if (i >= 0) messages[i] = { ...messages[i], ...change };
+      else messages.push({ messageId: e.messageId, role: 'assistant', ...change, state: 'streaming' });
     }
     if (e.type === 'messageFinal') { const message: Message = { messageId: e.messageId, role: 'assistant', text: preview(e.text ?? messages.find(m => m.messageId === e.messageId)?.text ?? ''), state: e.stopReason, contentRef: e.contentRef, truncated: !!e.contentRef }; const i = messages.findIndex(m => m.messageId === e.messageId); if (i >= 0) messages[i] = message; else messages.push(message); }
     if (e.type === 'runStarted') status = 'running';

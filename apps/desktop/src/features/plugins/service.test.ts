@@ -127,6 +127,21 @@ describe('native activation refresh ordering', () => {
     expect(service.pluginRuntime.getDiagnostics().pluginInstances).toBe(1);
   });
 
+  it('checks views mounted together once per project, without reusing an earlier lease check', async () => {
+    bridge.call.mockImplementation(async (_method, { projectId }) => ({
+      items: [active('editor-' + projectId), { ...active('git-' + projectId), id: 'horizon.git', manifest: builtinById.get('horizon.git') }],
+    }));
+    await Promise.all([
+      service.activatePlugin('horizon.editor', 'A'),
+      service.activatePlugin('horizon.git', 'A'),
+      service.activatePlugin('horizon.git', 'B'),
+    ]);
+    expect(bridge.call.mock.calls.map(([, params]) => params.projectId).sort()).toEqual(['A', 'B']);
+    await service.activatePlugin('horizon.git', 'A');
+    expect(bridge.call).toHaveBeenCalledTimes(3);
+    expect(bridge.start).not.toHaveBeenCalled();
+  });
+
   it('respects a newly paused native policy instead of reviving the cached active instance', async () => {
     let state = active('before-pause');
     bridge.call.mockImplementation(async () => ({ items: [state] }));

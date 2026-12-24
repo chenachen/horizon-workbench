@@ -6,4 +6,4 @@
 
 Rust 适配位于 `apps/desktop/src-tauri/src/picker.rs`：限制单次请求、等待子进程退出、恢复宿主窗口与焦点，并将活动进程计入资源清单。正常关闭先取消面板；仅取消超时才终止自有子进程。系统 OpenSavePanel 服务由正常客户端退出释放，不由宿主终止。
 
-隔离生命周期实验与生产集成验证分别记录在 `docs/verification/results/picker-lifetime-probe-20261101/` 和 `docs/verification/results/picker-integration-unit-20261101/`。原生 release 验收结果以 `docs/verification/` 中的对应构建报告为准。
+历史隔离生命周期实验、生产集成验证与原生 release 验收报告已从仓库工作树移除，请按需在本地重新运行对应验证。

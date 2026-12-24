@@ -7,6 +7,19 @@ import './terminalSettings.css';
 
 export type TerminalDraft = Omit<CustomProfile, 'args' | 'env'> & { args: string; env: string };
 
+export function terminalDraftFor(id: string, profile?: CustomProfile): TerminalDraft {
+  return profile ? { ...profile, args: profile.args.join('\n'), env: Object.entries(profile.env).map(([k,v]) => k + '=' + v).join('\n') }
+    : { id, name: '', executable: '', cwd: '.', args: '', env: '' };
+}
+
+export function updatedProfiles(draft: TerminalDraft, custom: CustomProfile[]) {
+  const next = parseProfile(draft);
+  if (custom.some(p => p.id !== next.id && p.name.toLowerCase() === next.name.toLowerCase()))
+    throw new Error('终端名称已存在');
+  return custom.some(p => p.id === next.id)
+    ? custom.map(p => p.id === next.id ? next : p) : [...custom, next];
+}
+
 export function parseProfile(draft: TerminalDraft): CustomProfile {
   const name = draft.name.trim();
   if (!name) throw new Error('请输入终端名称');
@@ -39,6 +52,10 @@ function Field({ label, children, reset, source }: {
   </div>;
 }
 
+function revealTerminalForm(form: HTMLFormElement | null) {
+  form?.scrollIntoView({ block: 'nearest' });
+}
+
 export function TerminalSettings({ settings, projectId, busy, write, draft, edit }: {
   settings: SettingsSnapshot; projectId?: string; busy: boolean;
   write: (values: Record<string, unknown>, unset?: string[]) => Promise<unknown>;
@@ -60,19 +77,13 @@ export function TerminalSettings({ settings, projectId, busy, write, draft, edit
   const begin = (p?: CustomProfile) => {
     setProblem('');
     setDeleting('');
-    edit(p ? { ...p, args: p.args.join('\n'), env: Object.entries(p.env).map(([k,v]) => k + '=' + v).join('\n') }
-      : { id: 'custom:' + crypto.randomUUID(), name: '', executable: '', cwd: '.', args: '', env: '' });
+    edit(terminalDraftFor(p?.id ?? 'custom:' + crypto.randomUUID(), p));
   };
   const save = async () => {
     if (!draft) return;
     setProblem('');
     try {
-      const next = parseProfile(draft);
-      if (custom.some(p => p.id !== next.id && p.name.toLowerCase() === next.name.toLowerCase()))
-        throw new Error('终端名称已存在');
-      const profiles = custom.some(p => p.id === next.id)
-        ? custom.map(p => p.id === next.id ? next : p) : [...custom, next];
-      await write({ 'terminal.profiles': profiles });
+      await write({ 'terminal.profiles': updatedProfiles(draft, custom) });
       edit(null);
     } catch (e) { setProblem(e instanceof Error ? e.message : String(e)); }
   };
@@ -110,7 +121,7 @@ export function TerminalSettings({ settings, projectId, busy, write, draft, edit
           <button aria-label={'删除 ' + p.name} title="删除" disabled={busy || !!draft} onClick={() => setDeleting(p.id)}><Trash2 size={14} /></button>
         </>}
       </div>)}
-      {draft && <form className="terminal-config-form" onSubmit={e => { e.preventDefault(); void save(); }}>
+      {draft && <form ref={revealTerminalForm} className="terminal-config-form" onSubmit={e => { e.preventDefault(); void save(); }}>
         <label>终端名称<input autoFocus value={draft.name} maxLength={60} required onChange={e => edit({ ...draft, name: e.target.value })} /></label>
         <label>初始目录<input value={draft.cwd} placeholder="项目相对路径，默认 ." onChange={e => edit({ ...draft, cwd: e.target.value })} /></label>
         <label className="wide">可执行文件<input required value={draft.executable} placeholder="填写 Shell 程序的绝对路径"

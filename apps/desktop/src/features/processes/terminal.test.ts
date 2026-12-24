@@ -5,6 +5,48 @@ import { findMatches } from "./TerminalFind";
 import { groupSessions, sessionTitle, type Session } from "./terminalSessions";
 import { defaultProfile, terminalOptions } from "./terminalProfiles";
 import { parseProfile } from "../settings/TerminalSettings";
+import { decode, mergeTerminalInput, terminalSender } from "./processUtils";
+
+describe("terminal IPC", () => {
+  function delayed(merge?: (a: string, b: string) => string | undefined) {
+    const sent: string[] = [];
+    const errors: unknown[] = [];
+    let release!: () => void;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    const send = terminalSender<string>(value => {
+      sent.push(value);
+      return sent.length === 1 ? slow : Promise.resolve();
+    }, e => errors.push(e), merge);
+    return { send, sent, errors, release };
+  }
+
+  it("sends the first key immediately and keeps backlogged UTF-8 input ordered", async () => {
+    const { send, sent, errors, release } = delayed(mergeTerminalInput);
+    send("a");
+    const text = "中文😀\x03\r".repeat(100);
+    for (const char of text) send(char);
+    expect(sent).toEqual(["a"]);
+    release();
+    await Promise.resolve();
+    expect(sent).toEqual(["a", text]);
+    expect(errors).toEqual([]);
+    expect(mergeTerminalInput("文".repeat(21845), "\r")).toBeUndefined();
+  });
+
+  it("retains the final cumulative acknowledgment or size while IPC is busy", async () => {
+    const { send, sent, release } = delayed();
+    for (let i = 1; i <= 100; i++) send(String(i));
+    expect(sent).toEqual(["1"]);
+    release();
+    await Promise.resolve();
+    expect(sent).toEqual(["1", "100"]);
+  });
+
+  it("decodes binary terminal output byte for byte", () => {
+    const raw = Uint8Array.from({length: 256}, (_, i) => i);
+    expect(decode(btoa(String.fromCharCode(...raw)))).toEqual(raw);
+  });
+});
 
 function session(id: string, state = "running"): Session {
   return {

@@ -108,7 +108,12 @@ export class TextmateDocument {
   }
 }
 
+// A read-only view may align two revisions or hide rows. Tokenize the original
+// document, mapping only visible rows back into the display document.
+export type TextmateProjection = { doc: Text; sourceLine(displayLine: number): number | undefined };
+
 type Configuration = {
+  styles: Extension;
   grammar: IGrammar;
   registry: Registry;
   marks: Map<number, Decoration>;
@@ -132,10 +137,12 @@ function cachedDocument(config: Configuration, document: Text): TextmateDocument
   return cached;
 }
 
+export function tokenForeground(metadata: number): number { return (metadata >>> 15) & 0x1ff; }
+
 function tokenMark(config: Configuration, metadata: number): Decoration {
   let mark = config.marks.get(metadata);
   if (mark) return mark;
-  const foreground = (metadata >>> 15) & 0x1ff;
+  const foreground = tokenForeground(metadata);
   const fontStyle = (metadata >>> 11) & 0xf;
   const classes = [`cm-tm-fg-${foreground}`];
   if (fontStyle & 1) classes.push('cm-tm-italic');
@@ -154,24 +161,50 @@ class TextmateView {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private background?: LongLineTokenizer;
 
-  constructor(private view: EditorView) {
-    this.config = view.state.facet(configuration);
-    this.document = cachedDocument(this.config, view.state.doc);
+  constructor(private view: EditorView, private projection?: TextmateProjection, source?: Configuration) {
+    this.config = source ?? view.state.facet(configuration);
+    this.document = cachedDocument(this.config, projection?.doc ?? view.state.doc);
     this.refresh();
   }
 
+  private lastSourceLine() {
+    const { state, viewport } = this.view;
+    const last = state.doc.lineAt(viewport.to).number;
+    if (!this.projection) return last;
+    const first = state.doc.lineAt(viewport.from).number;
+    for (let i = last; i >= first; i--) {
+      const n = this.projection.sourceLine(i);
+      if (n) return n;
+    }
+    return 0;
+  }
+
   get ready(): boolean {
-    return !this.config.disposed && !this.config.failed && Math.max(this.document.readyThrough, this.background?.readyThrough ?? 0) >= this.view.state.doc.lineAt(this.view.viewport.to).number;
+    return !this.config.disposed && !this.config.failed && this.readyThrough >= this.lastSourceLine();
+  }
+
+  get readyThrough(): number { return Math.max(this.document.readyThrough, this.background?.readyThrough ?? 0); }
+  tokensFor(line: number) { return this.document.tokensFor(line) ?? this.background?.tokensFor(line); }
+  get colors() { return this.config.registry.getColorMap(); }
+
+  // Share the viewport cache. Never start a worker or scan a large file just for the overview.
+  prefetchOverview(through: number): boolean {
+    const { doc } = this.view.state;
+    const target = Math.min(through, doc.lines);
+    const ready = this.readyThrough;
+    if (!this.ready || this.background || target <= ready) return false;
+    if (target - ready > 4000 || doc.line(target).to - doc.line(ready + 1).from > 256_000) return false;
+    return this.document.tokenizeThrough(target, performance.now() + 2, 512) && this.readyThrough < target;
   }
 
   update(update: ViewUpdate): void {
-    const config = update.state.facet(configuration);
+    const config = this.projection ? this.config : update.state.facet(configuration);
     const configurationChanged = config !== this.config;
     if (configurationChanged) {
       this.stopBackground();
       this.config = config;
       this.document = cachedDocument(config, update.state.doc);
-    } else if (update.docChanged) {
+    } else if (!this.projection && update.docChanged) {
       if (this.background) {
         let first = update.state.doc.lines + 1;
         update.changes.iterChangedRanges((_a, _b, from) => { first = Math.min(first, update.state.doc.lineAt(from).number); });
@@ -189,7 +222,7 @@ class TextmateView {
     this.timer = undefined;
     if (this.config.disposed || this.config.failed) { this.decorations = Decoration.none; return; }
     try {
-      const lastLine = this.view.state.doc.lineAt(this.view.viewport.to).number;
+      const lastLine = this.lastSourceLine();
       // About 4 ms per 1,000 characters in the packaged JS grammar on WKWebView.
       // Stop before a long line can spend a frame inside one synchronous regex pass.
       const shortLines = this.document.tokenizeThrough(lastLine, performance.now() + 8, 2048);
@@ -200,15 +233,17 @@ class TextmateView {
           }, error => this.fail(error));
           this.config.longLines.add(this.background);
         }
-        this.background.advance(this.view.state.doc, lastLine, this.document.readyThrough + 1);
-      } else if (this.background && this.document.readyThrough === this.view.state.doc.lines) this.stopBackground();
+        this.background.advance(this.projection?.doc ?? this.view.state.doc, lastLine, this.document.readyThrough + 1);
+      } else if (this.background && this.document.readyThrough === (this.projection?.doc ?? this.view.state.doc).lines) this.stopBackground();
       const builder = new RangeSetBuilder<Decoration>();
       for (const range of this.view.visibleRanges) {
         const first = this.view.state.doc.lineAt(range.from).number;
         const last = this.view.state.doc.lineAt(range.to).number;
         for (let number = first; number <= last; number++) {
           const line = this.view.state.doc.line(number);
-          const tokens = this.document.tokensFor(number) ?? this.background?.tokensFor(number);
+          const source = this.projection ? this.projection.sourceLine(number) : number;
+          if (!source) continue;
+          const tokens = this.tokensFor(source);
           if (!tokens) continue;
           // CodeMirror can hide most of a long line behind horizontal viewport gaps.
           // Decorate only the visible intervals, including a second interval on the same line.
@@ -253,11 +288,13 @@ class TextmateView {
   }
 }
 
-const textmateView = ViewPlugin.fromClass(TextmateView, { decorations: plugin => plugin.decorations });
+const textmateView = ViewPlugin.define(view => new TextmateView(view), { decorations: plugin => plugin.decorations });
 
 export function textmateHighlightReady(view: EditorView): boolean {
   return view.plugin(textmateView)?.ready ?? true;
 }
+
+export function textmateOverview(view: EditorView) { return view.plugin(textmateView); }
 
 export async function createTextmateLanguage(input: TextmateLanguageInput): Promise<Extension> {
   const workerGrammar: WorkerGrammar = { scope: input.scopeName, theme: textmateTheme(input), grammars: new Map(), injections: new Map() };
@@ -286,11 +323,19 @@ export async function createTextmateLanguage(input: TextmateLanguageInput): Prom
       '.cm-tm-underline.cm-tm-strikethrough': { textDecoration: 'underline line-through' },
     };
     registry.getColorMap().forEach((color, index) => { if (color) styles[`.cm-tm-fg-${index}`] = { color }; });
-    const config: Configuration = { grammar, registry, workerGrammar, longLines: new Set(), marks: new Map(), documents: new WeakMap(), disposed: false, failed: false, onError: input.onError };
-    const extension: Extension = [configuration.of(config), textmateView, EditorView.theme(styles)];
+    const config: Configuration = { styles: EditorView.theme(styles), grammar, registry, workerGrammar, longLines: new Set(), marks: new Map(), documents: new WeakMap(), disposed: false, failed: false, onError: input.onError };
+    const extension: Extension = [configuration.of(config), textmateView, config.styles];
     languageConfigurations.set(extension, config);
     return extension;
   } catch (error) { registry.dispose(); throw error; }
+}
+
+export function projectTextmateLanguage(extension: Extension, projection: TextmateProjection): Extension {
+  const config = languageConfigurations.get(extension);
+  if (!config || config.disposed) return [];
+  return [config.styles, ViewPlugin.define(view => new TextmateView(view, projection, config), {
+    decorations: plugin => plugin.decorations,
+  })];
 }
 
 export function disposeTextmateLanguage(extension: Extension): void {

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Terminal } from "@xterm/xterm";
 import {
-  Check, ChevronDown, ChevronUp, CircleAlert, CircleCheck, Columns2, Copy, Ellipsis,
-  Eraser, Folder, PanelTop, Pencil, Plus, RotateCcw, Search, Settings2,
+  Check, ChevronDown, ChevronUp, CircleAlert, CircleCheck, ClipboardPaste, CodeXml, Columns2, Copy, Ellipsis,
+  Eraser, Folder, PanelTop, Pencil, Plus, RotateCcw, ScrollText, Search, Settings2, SquareDashed,
   Terminal as ShellIcon, Trash2, X,
 } from "lucide-react";
 import { platform } from "../../platform";
@@ -40,6 +40,9 @@ const splitShortcut = mac ? "⌘ \\" : "Ctrl + Shift + 5";
 function details(p: Session) {
   return [p.cwd, "PID " + p.pid, sessionStatus(p)].join("\n");
 }
+function closeAction(p: Session) {
+  return p.logOnly ? "关闭日志" : p.state === "exited" ? "关闭会话" : "结束终端";
+}
 
 export function TerminalPanel({
   projectId, projectName, visible, createRequested, onCreated, newShortcut, onOpenLauncher, onClose, onError, settings, onTerminalSettings,
@@ -73,6 +76,20 @@ export function TerminalPanel({
     if (instance.element?.closest(".terminal-pane[data-active=true]") &&
         !document.querySelector('dialog[open], [aria-modal="true"], [role="menu"]')) focus(id);
   }, [focus]);
+
+  useEffect(() => {
+    const reveal = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (detail.projectId !== projectId) return;
+      setFind(undefined);
+      setMenu(undefined);
+      const terminal = terminals.current.get(detail.terminalSessionId);
+      terminal?.scrollToBottom();
+      if (activeId === detail.terminalSessionId) focus(activeId);
+    };
+    window.addEventListener("horizon:open-terminal", reveal);
+    return () => window.removeEventListener("horizon:open-terminal", reveal);
+  }, [projectId, activeId, focus]);
 
   useEffect(() => {
     if (!createRequested || !visible) return;
@@ -191,11 +208,11 @@ export function TerminalPanel({
     <Columns2 size={16} />
   </button>;
   const closeButton = (p: Session) => {
-    const action = p.state === "exited" ? "关闭会话" : "结束终端";
+    const action = closeAction(p);
     return <button aria-label={action} title={action + " · " + name(p)} disabled={busy}
-      onClick={() => void close(p)}><Trash2 size={16} /></button>;
+      onClick={() => void close(p)}>{p.logOnly ? <X size={16} /> : <Trash2 size={16} />}</button>;
   };
-  const icon = (p: Session) => p.state !== "exited" ? <ShellIcon size={15} />
+  const icon = (p: Session) => p.state !== "exited" ? (p.logOnly ? <ScrollText size={15} /> : <ShellIcon size={15} />)
     : p.exitCode ? <CircleAlert size={15} className="terminal-failed" /> : <CircleCheck size={15} />;
   const menuActions = (p: Session) => <>
     <button role="menuitem" onClick={() => setMenu({ ...menu!, kind: "rename", target: p })}>
@@ -209,7 +226,7 @@ export function TerminalPanel({
         <PanelTop size={15} />移出分屏
       </button>}
     <button role="menuitem" disabled={busy} onClick={() => { dismiss(false); void close(p); }}>
-      <Trash2 size={15} />{p.state === "exited" ? "关闭会话" : "结束终端"}
+      {p.logOnly ? <X size={15} /> : <Trash2 size={15} />}{closeAction(p)}
     </button>
   </>;
   const list = items.length > 1;
@@ -227,12 +244,14 @@ export function TerminalPanel({
         aria-haspopup="menu" onClick={e => show(list ? "sessions" : "actions", e.currentTarget)}>
         {icon(active)}<span>{name(active)}</span>{list && <ChevronDown size={13} />}
       </button>}
-      <button aria-label="新建终端" title={"新建终端" + (newShortcut ? " (" + newShortcut + ")" : "")}
-        disabled={busy} onClick={e => void (e.altKey && active ? split(active) : create())}><Plus size={18} /></button>
-      <button className="terminal-dropdown" aria-label="终端新建选项" title="选择 Shell 和工作目录"
-        aria-haspopup="menu" aria-expanded={menu?.kind === "profiles"} onClick={e => show("profiles", e.currentTarget)}>
-        <ChevronDown size={14} />
-      </button>
+      <div className="split-button">
+        <button aria-label="新建终端" title={"新建终端" + (newShortcut ? " (" + newShortcut + ")" : "")}
+          disabled={busy} onClick={e => void (e.altKey && active ? split(active) : create())}><Plus size={18} /></button>
+        <button className="terminal-dropdown" aria-label="终端新建选项" title="选择 Shell 和工作目录"
+          aria-haspopup="menu" aria-expanded={menu?.kind === "profiles"} onClick={e => show("profiles", e.currentTarget)}>
+          <ChevronDown size={14} />
+        </button>
+      </div>
       {active && <div className="terminal-current-actions">{splitButton(active)}{closeButton(active)}</div>}
       <button aria-label="更多终端操作" title="更多终端操作" aria-haspopup="menu"
         onClick={e => show("actions", e.currentTarget)}><Ellipsis size={17} /></button>
@@ -262,7 +281,7 @@ export function TerminalPanel({
           const id = p.terminalSessionId;
           const shown = panes.includes(p);
           if (!shown && !visited.includes(id)) return null;
-          const readOnly = p.state !== "running" || p.exitCode != null;
+          const readOnly = !!p.logOnly || p.state !== "running" || p.exitCode != null;
           return <div key={id} hidden={!shown} className="terminal-pane" data-active={p === active}
             onFocus={() => { if (p !== active) select(id); }}
             onPointerDown={e => {
@@ -277,7 +296,7 @@ export function TerminalPanel({
               select(id);
               setMenu({ kind: "context", target: p, at: { x: e.clientX, top: e.clientY, bottom: e.clientY, alignLeft: true } });
             }}>
-            <TerminalView options={options} projectId={projectId} sessionId={id} readOnly={readOnly} register={register} onError={report} />
+            <TerminalView options={options} projectId={projectId} sessionId={id} readOnly={readOnly} logOnly={p.logOnly} register={register} onError={report} />
             {readOnly && <div className="terminal-exit" role="status">
               {icon(p)}<span>{sessionStatus(p)} · 只读</span>
               {p.state === "exited" && (p.owner.launchRunId ?
@@ -378,10 +397,10 @@ export function TerminalPanel({
           <button role="menuitem" disabled={!terminal.hasSelection()} onClick={() => {
             void navigator.clipboard.writeText(terminal.getSelection()).catch(report); dismiss(true);
           }}><Copy size={15} />复制<kbd>{mac ? "⌘ C" : "Ctrl + C"}</kbd></button>
-          <button role="menuitem" disabled={target?.state !== "running"} onClick={() => {
+          <button role="menuitem" disabled={target?.logOnly || target?.state !== "running"} onClick={() => {
             void navigator.clipboard.readText().then(text => terminal.paste(text)).catch(report); dismiss(true);
-          }}>粘贴<kbd>{mac ? "⌘ V" : "Ctrl + V"}</kbd></button>
-          <button role="menuitem" onClick={() => { terminal.selectAll(); dismiss(true); }}>全选</button>
+          }}><ClipboardPaste size={15} />粘贴<kbd>{mac ? "⌘ V" : "Ctrl + V"}</kbd></button>
+          <button role="menuitem" onClick={() => { terminal.selectAll(); dismiss(true); }}><SquareDashed size={15} />全选</button>
           <hr />
         </>}
         {terminal && <>
@@ -396,7 +415,7 @@ export function TerminalPanel({
         <button role="menuitem" onClick={() => { dismiss(false); onOpenLauncher(); }}>
           <Settings2 size={15} />启动方案
         </button>
-        <button role="menuitem" onClick={() => { dismiss(false); editor(); }}>返回编辑器<kbd>F6</kbd></button>
+        <button role="menuitem" onClick={() => { dismiss(false); editor(); }}><CodeXml size={15} />返回编辑器<kbd>F6</kbd></button>
       </>}
     </TerminalMenu>}
   </section>;

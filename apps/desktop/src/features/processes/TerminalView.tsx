@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import type { Terminal } from "@xterm/xterm";
 import { call, onEvent } from "../../bridge";
 import type { terminalOptions } from "./terminalProfiles";
-import { decode } from "./processUtils";
+import { decode, mergeTerminalInput, terminalSender } from "./processUtils";
 
 type Output = {
   viewSubscriptionId: string;
@@ -16,6 +16,7 @@ export function TerminalView({
   projectId,
   sessionId,
   readOnly,
+  logOnly = false,
   register,
   options,
   onError,
@@ -23,6 +24,7 @@ export function TerminalView({
   projectId: string;
   sessionId: string;
   readOnly: boolean;
+  logOnly?: boolean;
   options: ReturnType<typeof terminalOptions>;
   register: (id: string, terminal?: Terminal) => void;
   onError: (e: unknown) => void;
@@ -55,8 +57,7 @@ export function TerminalView({
     let appearance: MutationObserver | undefined;
     let viewId = "";
     const pending: Output[] = [];
-    let input = Promise.resolve();
-    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+    let resizeFrame = 0;
     void (async () => {
       const [{ Terminal: Xterm }, { FitAddon }] = await Promise.all([
         import("@xterm/xterm"),
@@ -90,6 +91,7 @@ export function TerminalView({
       terminal = new Xterm({
         cursorBlink: !readOnlyRef.current,
         disableStdin: readOnlyRef.current,
+        convertEol: logOnly,
         ...optionsRef.current,
         cursorInactiveStyle: readOnlyRef.current ? "none" : "outline",
         lineHeight: 1.25,
@@ -102,6 +104,22 @@ export function TerminalView({
       terminal.open(mount.current);
       fit.fit();
       let lastSize = "";
+      const inputError = (e: unknown) => {
+        if (!disposed && !readOnlyRef.current) onError(e);
+      };
+      const input = terminalSender<string>(async data => {
+        if (!disposed && !readOnlyRef.current)
+          await call("terminal_input", { terminalSessionId: sessionId, data }, projectId);
+      }, inputError, mergeTerminalInput);
+      // ACKs are cumulative. Advance only when xterm has parsed this block.
+      const acknowledge = terminalSender<string>(async throughOffset => {
+        if (!disposed)
+          await call("terminal_output_ack", { viewSubscriptionId: viewId, throughOffset }, projectId);
+      }, e => { if (!disposed) onError(e); });
+      const resizePty = terminalSender<{ cols: number; rows: number }>(async size => {
+        if (!disposed && !readOnlyRef.current)
+          await call("terminal_resize", { terminalSessionId: sessionId, ...size }, projectId);
+      }, e => { lastSize = ""; inputError(e); });
       const sendResize = () => {
         if (
           !terminal ||
@@ -114,18 +132,7 @@ export function TerminalView({
         const size = terminal.cols + "x" + terminal.rows;
         if (readOnlyRef.current || size === lastSize) return;
         lastSize = size;
-        void call(
-          "terminal_resize",
-          {
-            terminalSessionId: sessionId,
-            cols: terminal.cols,
-            rows: terminal.rows,
-          },
-          projectId,
-        ).catch(e => {
-          lastSize = "";
-          if (!disposed && !readOnlyRef.current) onError(e);
-        });
+        resizePty({ cols: terminal.cols, rows: terminal.rows });
       };
       const receive = (event: Output) => {
         if (disposed || event.terminalSessionId !== sessionId) return;
@@ -140,17 +147,7 @@ export function TerminalView({
           terminal.writeln("\r\n[较早输出已超出缓存，历史已截断]\r\n");
         }
         terminal.write(bytes, () => {
-          if (!disposed)
-            void call(
-              "terminal_output_ack",
-              {
-                viewSubscriptionId: viewId,
-                throughOffset: String(
-                  BigInt(event.byteOffset) + BigInt(bytes.byteLength),
-                ),
-              },
-              projectId,
-            ).catch(e => { if (!disposed) onError(e); });
+          if (!disposed) acknowledge(String(BigInt(event.byteOffset) + BigInt(bytes.byteLength)));
         });
       };
       detach = await onEvent<Output>("horizon.terminal.v1", receive);
@@ -174,20 +171,9 @@ export function TerminalView({
       }
       terminal.onData((data) => {
         if (disposed || readOnlyRef.current) return;
-        input = input
-          .then(() => {
-            if (disposed || readOnlyRef.current) return;
-            return call(
-              "terminal_input",
-              { terminalSessionId: sessionId, data },
-              projectId,
-            );
-          })
-          .then(() => undefined)
-          .catch(e => { if (!disposed && !readOnlyRef.current) onError(e); });
+        input(data);
       });
-      // ConPTY asks for the cursor position in its initial output. Enable
-      // the reply path before feeding that first chunk to the parser.
+      // Register replies to terminal queries before parsing buffered output.
       for (const event of pending) receive(event);
       pending.length = 0;
       terminal.attachCustomKeyEventHandler((event) => {
@@ -198,8 +184,10 @@ export function TerminalView({
         return true;
       });
       resize = new ResizeObserver(() => {
-        clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(sendResize, 70);
+        if (!resizeFrame) resizeFrame = requestAnimationFrame(() => {
+          resizeFrame = 0;
+          sendResize();
+        });
       });
       resizeTerminal.current = sendResize;
       resize.observe(mount.current!);
@@ -222,7 +210,7 @@ export function TerminalView({
     });
     return () => {
       disposed = true;
-      clearTimeout(resizeTimer);
+      cancelAnimationFrame(resizeFrame);
       resizeTerminal.current = undefined;
       resize?.disconnect();
       appearance?.disconnect();
@@ -237,13 +225,13 @@ export function TerminalView({
           projectId,
         ).catch(() => {});
     };
-  }, [projectId, sessionId, register, onError]);
+  }, [projectId, sessionId, logOnly, register, onError]);
   return (
     <div
       className="process-xterm"
       data-readonly={readOnly}
       ref={mount}
-      aria-label={readOnly ? "终端历史输出（只读）；F6 返回编辑器" : "交互式终端；F6 返回编辑器"}
+      aria-label={logOnly ? "运行日志（只读）；F6 返回编辑器" : readOnly ? "终端历史输出（只读）；F6 返回编辑器" : "交互式终端；F6 返回编辑器"}
     />
   );
 }

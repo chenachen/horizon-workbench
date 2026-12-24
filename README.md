@@ -6,7 +6,7 @@ A lightweight, customizable, AI-ready code workbench for macOS and Windows.
 
 **试用安装：[Windows x64](docs/WINDOWS_TRIAL.md) · [macOS 本机包说明](docs/MACOS_CANDIDATE.md)。**
 
-**当前交付：macOS arm64 首版本机验收完成，Windows x64 试用版已发布。** 八套布局共 528 个适用产品状态通过原生视觉对照，8 个互斥参考条件单列不适用。Windows 点击交互、缩放与文件占用等未测项，以及内存建议值未达的结果，见[验收矩阵](docs/verification/MACOS_ACCEPTANCE.md)和[性能报告](docs/verification/PERFORMANCE.md)。应用代码位于 `apps/desktop/`，共享能力位于 `packages/`；[视觉报告](docs/verification/visual-report.html)保留原设计与实机对照。
+**当前交付：macOS arm64 首版本机验收完成，Windows x64 试用版已发布。** 八套布局共 528 个适用产品状态通过原生视觉对照，8 个互斥参考条件单列不适用。Windows 点击交互、缩放与文件占用等未测项，以及内存建议值未达的结果仍待后续验证。应用代码位于 `apps/desktop/`，共享能力位于 `packages/`；历史验收报告与视觉对照归档已从仓库工作树移除。
 
 ![Horizon Windows 原生欢迎页](docs/verification/results/windows-ci-attempt15-7ccf610-window-png-20261102/native/main-window.png)
 

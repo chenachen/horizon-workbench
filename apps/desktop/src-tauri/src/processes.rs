@@ -91,6 +91,11 @@ struct LaunchStep {
     #[serde(default)]
     on_ready: Option<OnReady>,
 }
+impl LaunchStep {
+    fn uses_pty(&self) -> bool {
+        matches!(self.mode.as_str(), "pty" | "terminal")
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum LaunchCommand {
@@ -164,6 +169,7 @@ struct Output {
     bytes: VecDeque<u8>,
     start: u64,
     end: u64,
+    readers: usize,
 }
 impl Output {
     fn new() -> Self {
@@ -171,6 +177,7 @@ impl Output {
             bytes: VecDeque::new(),
             start: 0,
             end: 0,
+            readers: 0,
         }
     }
     fn push(&mut self, data: &[u8]) {
@@ -256,6 +263,20 @@ struct Run {
     lease_releasing: bool,
 }
 impl Run {
+    fn finish_queued_steps(&mut self, failed: Option<(&str, &str)>) {
+        for step in &mut self.steps {
+            if step["state"] != "queued" {
+                continue;
+            }
+            if let Some((_, reason)) = failed.filter(|(id, _)| step["stepId"] == *id) {
+                step["state"] = json!("failed");
+                step["error"] = json!(reason);
+            } else {
+                step["state"] = json!("skipped");
+            }
+        }
+    }
+
     fn value(&self) -> Value {
         json!({"launchRunId":self.id,"createdAt":self.created_at,"projectId":self.project,"profileId":self.profile.profile_id,"profileRevision":self.profile.revision,"state":self.state,"revision":self.revision,"steps":self.steps})
     }
@@ -406,33 +427,51 @@ pub(crate) fn executable(value: &str) -> Result<PathBuf> {
     if value.starts_with('/') {
         return Err(err("UNSUPPORTED_PLATFORM", "此方案使用 Unix 程序路径；请编辑为 Windows 可执行程序或 PowerShell"));
     }
-    let extensions: Vec<String> = std::env::var("PATHEXT")
-        .unwrap_or_else(|_| ".EXE;.COM;.BAT;.CMD".into())
-        .split(';').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    let mut directories: Vec<_> =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    if let Some(system) = std::env::var_os("SystemRoot") {
+        directories.push(PathBuf::from(&system).join("System32"));
+        directories.push(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0"));
+    }
+    windows_executable(value, &directories, &std::env::var("PATHEXT").unwrap_or_default())
+        .ok_or_else(|| err("DEPENDENCY_UNAVAILABLE", format!("找不到可执行程序：{value}")))
+}
+
+#[cfg(windows)]
+fn windows_executable(value: &str, directories: &[PathBuf], pathext: &str) -> Option<PathBuf> {
+    // Node installs Unix scripts alongside Windows shims. Only consider extensions
+    // that can be started directly, not file associations such as .js or .vbs.
+    const DEFAULT: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+    let mut extensions: Vec<_> = pathext.split(';').filter_map(|ext| {
+        DEFAULT.iter().copied().find(|e| e.eq_ignore_ascii_case(ext.trim()))
+    }).collect();
+    if extensions.is_empty() {
+        extensions.extend(DEFAULT);
+    }
     let find = |path: PathBuf| {
-        if path.is_file() { return Some(path); }
-        if path.extension().is_none() {
-            for extension in &extensions {
-                let candidate = PathBuf::from(format!("{}{}", path.to_string_lossy(), extension));
-                if candidate.is_file() { return Some(candidate); }
+        if let Some(ext) = path.extension() {
+            if path.is_file() {
+                return Some(path);
+            }
+            if DEFAULT.iter().any(|e| ext.eq_ignore_ascii_case(&e[1..])) {
+                return None;
             }
         }
-        None
+        extensions.iter().find_map(|ext| {
+            let mut candidate = path.as_os_str().to_owned();
+            candidate.push(ext);
+            let candidate = PathBuf::from(candidate);
+            candidate.is_file().then_some(candidate)
+        })
     };
-    let path = PathBuf::from(value);
+    let path = Path::new(value);
     if path.is_absolute() {
-        if let Some(path) = find(path) { return Ok(path); }
-    } else if !value.contains('/') && !value.contains(std::path::MAIN_SEPARATOR) {
-        let mut directories: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
-        if let Some(system) = std::env::var_os("SystemRoot") {
-            directories.push(PathBuf::from(&system).join("System32"));
-            directories.push(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0"));
-        }
-        for directory in directories {
-            if let Some(path) = find(directory.join(value)) { return Ok(path); }
-        }
+        return find(path.to_owned());
     }
-    Err(err("DEPENDENCY_UNAVAILABLE", format!("找不到可执行程序：{value}")))
+    if value.is_empty() || value.contains(['/', '\\', ':']) {
+        return None;
+    }
+    directories.iter().filter(|dir| dir.is_absolute()).find_map(|dir| find(dir.join(path)))
 }
 fn shell_arguments(shell: &str, script: &str) -> Vec<String> {
     #[cfg(not(windows))]
@@ -504,7 +543,8 @@ fn export_profile(mut profile: LaunchProfile) -> Value {
     }
     json!({"format":"horizon-launch@1","profile":profile,"redactedEnvKeys":redacted})
 }
-fn detect_scripts(root: &Path) -> Result<Value> {
+fn detect_scripts(root: &Path, terminal_enabled: bool) -> Result<Value> {
+    let mode = if terminal_enabled { "terminal" } else { "pipe" };
     let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
     let mut candidates = vec![];
     let mut warnings = vec![];
@@ -554,7 +594,7 @@ fn detect_scripts(root: &Path) -> Result<Value> {
                                     .unwrap_or(Path::new("."))
                                     .to_string_lossy();
                                 let relative = if relative.is_empty() { "." } else { &relative };
-                                candidates.push(json!({"sourceFile":file.strip_prefix(root).unwrap().to_string_lossy(),"scriptName":name,"originalCommand":command,"cwd":relative,"suggestedStep":{"stepId":id("step"),"title":name,"dependsOn":[],"command":{"kind":"exec","executable":manager,"args":["run",name]},"cwd":relative,"env":{},"secretRefs":{},"mode":"pipe","lifecycle":"service","ready":{"kind":"processStarted"}}}));
+                                candidates.push(json!({"sourceFile":file.strip_prefix(root).unwrap().to_string_lossy(),"scriptName":name,"originalCommand":command,"cwd":relative,"suggestedStep":{"stepId":id("step"),"title":name,"dependsOn":[],"command":{"kind":"exec","executable":manager,"args":["run",name]},"cwd":relative,"env":{},"secretRefs":{},"mode":mode,"lifecycle":"service","ready":{"kind":"processStarted"}}}));
                                 if candidates.len() >= 256 {
                                     break;
                                 }
@@ -637,7 +677,8 @@ fn validate(profile: &LaunchProfile, root: &Path) -> Result<Vec<usize>> {
     let order = topology(profile)?;
     for step in &profile.steps {
         cwd(root, &step.cwd)?;
-        if !["pty", "pipe"].contains(&step.mode.as_str())
+        if (!step.uses_pty() && step.mode != "pipe")
+            || (step.mode == "terminal" && !matches!(step.command, LaunchCommand::Exec { .. }))
             || !["oneshot", "service"].contains(&step.lifecycle.as_str())
         {
             return Err(err("INVALID_ARGUMENT", "无效进程模式"));
@@ -761,10 +802,13 @@ fn plan_value(plan: &Plan) -> Value {
 
 fn flush_views() {
     let mut r = registry().lock().unwrap();
-    let mut in_flight: u64 = r.views.values().map(|v| v.sent.saturating_sub(v.ack)).sum();
-    let processes = r.processes.clone();
+    let Registry { views, processes, .. } = &mut *r;
+    if views.is_empty() {
+        return;
+    }
+    let mut in_flight: u64 = views.values().map(|v| v.sent.saturating_sub(v.ack)).sum();
     let mut dead = vec![];
-    for (id, view) in r.views.iter_mut() {
+    for (id, view) in views.iter_mut() {
         if in_flight >= GLOBAL_WINDOW || view.sent.saturating_sub(view.ack) >= WINDOW {
             continue;
         }
@@ -773,19 +817,22 @@ fn flush_views() {
             continue;
         };
         let p = p.lock().unwrap();
-        let gap = view.sent < p.output.start;
-        let offset = view.sent.max(p.output.start);
+        let start = p.output.start;
+        let gap = view.sent < start;
+        let offset = view.sent.max(start);
+        if offset >= p.output.end {
+            continue;
+        }
         let bytes = p.output.read(
             offset,
             CHUNK
                 .min((WINDOW.saturating_sub(view.sent.saturating_sub(view.ack))) as usize)
                 .min((GLOBAL_WINDOW - in_flight) as usize),
         );
-        if bytes.is_empty() {
-            continue;
-        }
+        // Don't keep the PTY lock during base64 encoding or IPC.
+        drop(p);
         view.seq += 1;
-        let data = json!({"requestId":view.request,"viewSubscriptionId":id,"terminalSessionId":view.process,"seq":view.seq,"byteOffset":offset.to_string(),"bufferStart":p.output.start.to_string(),"encoding":"base64","data":STANDARD.encode(&bytes),"gap":gap});
+        let data = json!({"requestId":view.request,"viewSubscriptionId":id,"terminalSessionId":view.process,"seq":view.seq,"byteOffset":offset.to_string(),"bufferStart":start.to_string(),"encoding":"base64","data":STANDARD.encode(&bytes),"gap":gap});
         let sent = if let Some(ch) = &view.channel {
             ch.send(data).is_ok()
         } else {
@@ -802,7 +849,7 @@ fn flush_views() {
         in_flight += bytes.len() as u64;
     }
     for id in dead {
-        r.views.remove(&id);
+        views.remove(&id);
     }
 }
 struct Redactor {
@@ -838,6 +885,7 @@ fn read_output(
     process: Arc<Mutex<Process>>,
     secrets: Vec<Vec<u8>>,
 ) {
+    process.lock().unwrap().output.readers += 1;
     thread::spawn(move || {
         let mut buf = [0; 16384];
         let mut redactor = Redactor {
@@ -853,17 +901,21 @@ fn read_output(
                     break;
                 }
                 Ok(n) => {
-                    process
-                        .lock()
-                        .unwrap()
-                        .output
-                        .push(&redactor.feed(&buf[..n], false));
+                    let filtered;
+                    let bytes = if redactor.secrets.is_empty() {
+                        &buf[..n]
+                    } else {
+                        filtered = redactor.feed(&buf[..n], false);
+                        &filtered[..]
+                    };
+                    process.lock().unwrap().output.push(bytes);
                     flush_views();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
+        process.lock().unwrap().output.readers -= 1;
     });
 }
 
@@ -1082,7 +1134,7 @@ fn spawn_process(
         state: "running".into(),
         revision: 1,
         exit: None,
-        is_terminal: resolved.step.mode == "pty",
+        is_terminal: resolved.step.uses_pty(),
         #[cfg(unix)]
         stop_groups: vec![],
         #[cfg(windows)]
@@ -1092,7 +1144,7 @@ fn spawn_process(
         killer: None,
         output: Output::new(),
     };
-    if resolved.step.mode == "pty" {
+    if resolved.step.uses_pty() {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -1101,9 +1153,25 @@ fn spawn_process(
                 pixel_height: 0,
             })
             .map_err(io)?;
-        let mut command = CommandBuilder::new(&resolved.executable);
+        // cmd.exe treats verbatim drive paths as UNC paths and changes to the Windows directory.
+        let (program, directory) = (resolved.executable.as_path(), resolved.cwd.as_path());
+        #[cfg(windows)]
+        let (program, directory) = (dunce::simplified(program), dunce::simplified(directory));
+        let mut command = CommandBuilder::new(program);
+        #[cfg(windows)]
+        if resolved.step.mode == "terminal" && program.file_name().is_some_and(|s| s.eq_ignore_ascii_case("cmd.exe")) {
+            // Only the generated cmd.exe /c payload needs cmd quoting. Keep
+            // custom profile flags and explicit shell scripts on their own paths.
+            let LaunchCommand::Exec { args, .. } = &resolved.step.command else { unreachable!() };
+            let (flags, argv) = resolved.args.split_at(resolved.args.len() - args.len() - 1);
+            command.args(flags);
+            command.cmd_command(argv);
+        } else {
+            command.args(&resolved.args);
+        }
+        #[cfg(unix)]
         command.args(&resolved.args);
-        command.cwd(&resolved.cwd);
+        command.cwd(directory);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env("PATH", &command_path);
@@ -1156,7 +1224,16 @@ fn spawn_process(
             .stderr(Stdio::piped());
         #[cfg(unix)] { use std::os::unix::process::CommandExt; command.process_group(0); }
         #[cfg(windows)] crate::windows_process::prepare_command(&mut command);
-        let mut child = command.spawn().map_err(io)?;
+        let mut child = command.spawn().map_err(|error| {
+            #[cfg(windows)]
+            if let Some(code @ (193 | 216)) = error.raw_os_error() {
+                return err("IO_ERROR", format!(
+                    "Windows 无法运行「{}」，请检查程序格式或使用对应的 Windows 启动脚本（错误 {code}）",
+                    resolved.executable.display()
+                ));
+            }
+            io(error)
+        })?;
         process.pid = child.id();
         #[cfg(windows)]
         {
@@ -1385,7 +1462,7 @@ fn process_snapshot(project_id: Option<&str>, active_only: bool) -> Value {
                             value["requiresExtensions"] =
                                 json!(if p.is_terminal
                                     || p.run.as_ref().and_then(|id| r.runs.get(id)).is_some_and(
-                                        |run| run.profile.steps.iter().any(|s| s.mode == "pty")
+                                        |run| run.profile.steps.iter().any(LaunchStep::uses_pty)
                                     ) {
                                     vec![p.extension.as_str(), "horizon.terminal"]
                                 } else {
@@ -1418,7 +1495,7 @@ pub fn stop_extension(extension_id: &str, project_id: Option<&str>) -> Result<Va
             if project_id.is_none_or(|id| id == run.project)
                 && (extension_id == "horizon.launch"
                     || (extension_id == "horizon.terminal"
-                        && run.profile.steps.iter().any(|s| s.mode == "pty")))
+                        && run.profile.steps.iter().any(LaunchStep::uses_pty)))
                 && !["stopped", "failed"].contains(&run.state.as_str())
             {
                 run.state = "stopping".into();
@@ -1752,13 +1829,13 @@ fn port_belongs_to_processes(port: u16, processes: Vec<u32>) -> bool {
     let Ok(owners) = crate::windows_process::tcp_listener_pids(port) else { return false; };
     !owners.is_empty() && owners.iter().all(|pid| jobs.iter().any(|job| job.contains_pid(*pid).unwrap_or(false)))
 }
-fn run_start_allowed(run_id: &str) -> bool {
-    registry()
-        .lock()
-        .unwrap()
-        .runs
-        .get(run_id)
-        .is_some_and(|r| r.state == "starting")
+fn check_starting(run_id: &str) -> Result<()> {
+    let registry = registry().lock().unwrap();
+    match registry.runs.get(run_id).map(|run| run.state.as_str()) {
+        Some("starting") => Ok(()),
+        Some("partial") => Err(err("PROCESS_EXITED", "启动期间依赖进程退出")),
+        _ => Err(err("CANCELLED", "运行组已停止")),
+    }
 }
 fn wait_ready(
     step: &Resolved,
@@ -1767,9 +1844,7 @@ fn wait_ready(
     request: &str,
     run_id: &str,
 ) -> Result<bool> {
-    if !run_start_allowed(run_id) {
-        return Err(err("CANCELLED", "运行组已停止或依赖进程退出"));
-    }
+    check_starting(run_id)?;
     let timeout_ms = match &step.step.ready {
         Ready::Tcp { timeout_ms, .. }
         | Ready::Http { timeout_ms, .. }
@@ -1790,9 +1865,10 @@ fn wait_ready(
         .map_err(io)?;
     let start = Instant::now();
     loop {
-        if state.is_cancelled(request) || !run_start_allowed(run_id) {
+        if state.is_cancelled(request) {
             return Err(err("CANCELLED", "启动已取消"));
         }
+        check_starting(run_id)?;
         let (exited, code, text) = {
             let p = process.lock().unwrap();
             (
@@ -1890,6 +1966,18 @@ fn checked_plan(state: &HostState, project: &str, params: &Value) -> Result<Plan
     if current.revision != plan.profile.revision || sources(&plan.steps)? != plan.sources {
         return Err(err("STALE_VERSION", "方案或脚本来源已变化，请重新审阅"));
     }
+    if current.steps.iter().any(|s| s.mode == "terminal") {
+        let settings = crate::settings::terminal_settings(state, Some(project))?;
+        let root = state.project_root(project)?;
+        for step in current.steps.iter().filter(|s| s.mode == "terminal") {
+            let resolved = terminal_profiles::resolve_command(&settings, &root, step.clone())?;
+            if !plan.steps.iter().any(|s| s.step.step_id == step.step_id
+                && s.executable == resolved.executable && s.args == resolved.args
+                && s.cwd == resolved.cwd && s.step.env == resolved.step.env) {
+                return Err(err("STALE_VERSION", "默认终端配置已变化，请重新审阅启动命令"));
+            }
+        }
+    }
     for (id, version) in &plan.extension_versions {
         if crate::extensions::manifest(state, id)?["version"].as_str() != Some(version.as_str()) {
             return Err(err(
@@ -1902,7 +1990,7 @@ fn checked_plan(state: &HostState, project: &str, params: &Value) -> Result<Plan
     for ext in &plan.profile.required_extensions {
         crate::extensions::validate_requirement(state, &ext.id, &ext.version_range, Some(project))?;
     }
-    if plan.steps.iter().any(|s| s.step.mode == "pty") {
+    if plan.steps.iter().any(|s| s.step.uses_pty()) {
         crate::extensions::extension_gate(state, "horizon.terminal", Some(project))?;
     }
     Ok(plan)
@@ -1969,7 +2057,7 @@ fn start_plan_with_url_opener(
         .map(|e| e.id.clone())
         .collect();
     requirements.push("horizon.launch".into());
-    if plan.steps.iter().any(|s| s.step.mode == "pty") {
+    if plan.steps.iter().any(|s| s.step.uses_pty()) {
         requirements.push("horizon.terminal".into());
     }
     requirements.sort();
@@ -1982,7 +2070,10 @@ fn start_plan_with_url_opener(
     ) {
         Ok(lease) => lease,
         Err(e) => {
-            update_run(&run_id, app, |run| run.state = "failed".into());
+            update_run(&run_id, app, |run| {
+                run.finish_queued_steps(None);
+                run.state = "failed".into();
+            });
             return Err(e);
         }
     };
@@ -2012,8 +2103,12 @@ fn start_plan_with_url_opener(
     let mut failure = None;
     for step in &plan.steps {
         let lifecycle = lifecycle_lock().lock().unwrap();
-        if state.is_cancelled(request) || !run_start_allowed(&run_id) {
-            failure = Some(err("CANCELLED", "启动已取消"));
+        if state.is_cancelled(request) {
+            failure = Some((None, err("CANCELLED", "启动已取消")));
+            break;
+        }
+        if let Err(error) = check_starting(&run_id) {
+            failure = Some((None, error));
             break;
         }
         let mut execution = step.clone();
@@ -2023,7 +2118,7 @@ fn start_plan_with_url_opener(
                     execution.step.env.insert(key.clone(), secret);
                 }
                 Err(e) => {
-                    failure = Some(e);
+                    failure = Some((Some(step.step.step_id.as_str()), e));
                     break;
                 }
             }
@@ -2045,7 +2140,7 @@ fn start_plan_with_url_opener(
         let process_id = match spawned {
             Ok(p) => p,
             Err(e) => {
-                failure = Some(e);
+                failure = Some((Some(step.step.step_id.as_str()), e));
                 break;
             }
         };
@@ -2061,7 +2156,7 @@ fn start_plan_with_url_opener(
                 s["state"] = json!("starting");
                 s["processInstanceId"] = json!(process_id);
                 s["pid"] = json!(process_pid);
-                if step.step.mode == "pty" {
+                if step.step.uses_pty() {
                     s["terminalSessionId"] = json!(process_id);
                     s["openTerminal"] = json!(step
                         .step
@@ -2115,12 +2210,15 @@ fn start_plan_with_url_opener(
                         s["error"] = json!("进程未就绪；请查看日志");
                     }
                 });
-                failure = Some(e);
+                failure = Some((None, e));
                 break;
             }
         }
     }
-    if let Some(e) = failure {
+    if let Some((failed_step, e)) = failure {
+        update_run(&run_id, app, |run| {
+            run.finish_queued_steps(failed_step.map(|id| (id, e.message.as_str())));
+        });
         if plan.profile.failure_policy == "stopStarted"
             || state.is_cancelled(request)
             || e.code == "CANCELLED"
@@ -2143,6 +2241,7 @@ fn start_plan_with_url_opener(
         return Err(e);
     }
     update_run(&run_id, app, |run| {
+        if run.state != "starting" { return; }
         run.state = if plan.steps.iter().all(|s| s.step.lifecycle == "oneshot") {
             "stopped"
         } else {
@@ -2536,11 +2635,17 @@ fn handle(
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(p.output.start);
             let bytes = p.output.read(offset, CHUNK);
+            let (start, end) = (p.output.start, p.output.end);
+            let next = offset.max(start) + bytes.len() as u64;
+            // The child may exit before stderr, stdout or a PTY drains its tail.
+            let eof = p.state == "exited" && p.output.readers == 0 && next >= end;
+            drop(p);
             Ok(
-                json!({"data":STANDARD.encode(&bytes),"encoding":"base64","byteOffset":offset.max(p.output.start).to_string(),"nextOffset":(offset.max(p.output.start)+bytes.len() as u64).to_string(),"bufferStart":p.output.start.to_string(),"bufferEnd":p.output.end.to_string(),"gap":offset<p.output.start}),
+                json!({"data":STANDARD.encode(&bytes),"encoding":"base64","byteOffset":offset.max(start).to_string(),"nextOffset":next.to_string(),"bufferStart":start.to_string(),"bufferEnd":end.to_string(),"gap":offset<start,"eof":eof}),
             )
         }
-        "launch_detect" => detect_scripts(&root),
+        "launch_detect" => detect_scripts(&root,
+            crate::extensions::extension_gate(state, "horizon.terminal", Some(&project)).is_ok()),
         "launch_profile_list" => Ok(json!({"items":profiles(state,&project)?})),
         "launch_profile_pick" => {
             let purpose = field(p, "purpose")?;
@@ -2634,11 +2739,20 @@ fn handle(
                 return Err(err("STALE_VERSION", "方案已变化"));
             }
             let order = validate(&profile, &root)?;
+            if profile.steps.iter().any(LaunchStep::uses_pty) {
+                crate::extensions::extension_gate(state, "horizon.terminal", Some(&project))?;
+            }
+            let terminal_settings = profile.steps.iter().any(|s| s.mode == "terminal")
+                .then(|| crate::settings::terminal_settings(state, Some(&project))).transpose()?;
             let mut steps = vec![];
             for index in order {
                 let step = profile.steps[index].clone();
                 for reference in step.secret_refs.values() {
                     state.credential_secret(reference)?;
+                }
+                if step.mode == "terminal" {
+                    steps.push(terminal_profiles::resolve_command(terminal_settings.as_ref().unwrap(), &root, step)?);
+                    continue;
                 }
                 let (program, args) = match &step.command {
                     LaunchCommand::Exec { executable, args } => (executable.clone(), args.clone()),
@@ -2661,9 +2775,6 @@ fn handle(
                     Some(&project),
                 )?;
             }
-            if steps.iter().any(|s| s.step.mode == "pty") {
-                crate::extensions::extension_gate(state, "horizon.terminal", Some(&project))?;
-            }
             preflight(&steps, active_run(&project, &profile.profile_id).as_deref())?;
             let sources = sources(&steps)?;
             let mut requirements: Vec<String> = profile
@@ -2672,7 +2783,7 @@ fn handle(
                 .map(|ext| ext.id.clone())
                 .collect();
             requirements.push("horizon.launch".into());
-            if steps.iter().any(|step| step.step.mode == "pty") {
+            if steps.iter().any(|step| step.step.uses_pty()) {
                 requirements.push("horizon.terminal".into());
             }
             requirements.sort();
@@ -2689,7 +2800,7 @@ fn handle(
                     extension_actions.push(json!({"id":id,"action":"activate"}));
                 }
             }
-            let snapshot = json!({"profile":profile,"sources":sources,"extensionVersions":extension_versions,"resolved":steps.iter().map(|s|json!([s.executable,s.args,s.cwd])).collect::<Vec<_>>()});
+            let snapshot = json!({"profile":profile,"sources":sources,"extensionVersions":extension_versions,"resolved":steps.iter().map(|s|json!([s.executable,s.args,s.cwd,s.step.env])).collect::<Vec<_>>()});
             let hash = digest(&serde_json::to_vec(&snapshot).map_err(io)?);
             let mut r = registry().lock().unwrap();
             let plan = Plan {
@@ -3685,7 +3796,7 @@ mod tests {
             br#"{"scripts":{"bad":"exit 1"}}"#,
         )
         .unwrap();
-        let found = detect_scripts(dir.path()).unwrap();
+        let found = detect_scripts(dir.path(), true).unwrap();
         assert_eq!(found["candidates"].as_array().unwrap().len(), 1);
         assert_eq!(
             found["candidates"][0]["suggestedStep"]["command"]["executable"],
@@ -3778,6 +3889,67 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    #[test]
+    fn windows_shims_follow_path_and_pathext_without_selecting_unix_scripts() {
+        let temp = tempfile::tempdir().unwrap();
+        let bins = [temp.path().join("tools"), temp.path().join("node bin")];
+        for bin in &bins {
+            fs::create_dir(bin).unwrap();
+        }
+        for name in ["pnpm", "npm", "npx", "yarn", "corepack"] {
+            fs::write(bins[0].join(name), "#!/bin/sh\n").unwrap();
+            fs::write(bins[1].join(name), "#!/bin/sh\n").unwrap();
+            fs::write(bins[1].join(format!("{name}.js")), []).unwrap();
+            let shim = bins[1].join(format!("{name}.cmd"));
+            fs::write(&shim, []).unwrap();
+            for extensions in ["", ".JS;.EXE;.CMD", ".Cmd;.Bat"] {
+                assert_eq!(windows_executable(name, &bins, extensions).as_ref(), Some(&shim));
+            }
+            assert_eq!(executable(shim.to_str().unwrap()).unwrap(), shim);
+            assert_eq!(executable(bins[1].join(name).to_str().unwrap()).unwrap(), shim);
+        }
+        fs::write(bins[1].join("pnpm.exe"), []).unwrap();
+        assert_eq!(windows_executable("pnpm", &bins, ".EXE;.CMD"), Some(bins[1].join("pnpm.exe")));
+        assert_eq!(windows_executable("pnpm", &bins, ".CMD;.EXE"), Some(bins[1].join("pnpm.cmd")));
+        fs::write(bins[0].join("pnpm.bat"), []).unwrap();
+        assert_eq!(windows_executable("pnpm", &bins, ".EXE;.CMD;.BAT"), Some(bins[0].join("pnpm.bat")));
+        assert_eq!(windows_executable("pnpm.cmd", &bins, ".EXE"), Some(bins[1].join("pnpm.cmd")));
+        assert!(windows_executable("npm", &bins[..1], ".EXE;.CMD").is_none());
+        assert!(windows_executable(r"..\tools\pnpm", &bins, ".BAT").is_none());
+    }
+
+    #[test]
+    fn windows_batch_launch_preserves_args_and_project_cwd() {
+        let directory = tempfile::tempdir().unwrap();
+        let bin = directory.path().join("node bin");
+        let root = directory.path().join("project folder");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        fs::write(bin.join("pnpm"), "#!/bin/sh\n").unwrap();
+        fs::write(bin.join("pnpm.cmd"), concat!(
+            "@echo off\r\n",
+            "if exist package.json echo HORIZON_CWD_OK:%~1:%~2:%~3\r\n",
+            "set /p answer=\r\n"
+        )).unwrap();
+        let program = windows_executable("pnpm", &[bin], ".EXE;.CMD").unwrap();
+        let args: Vec<String> = vec!["run".into(), "dev".into(), "two words".into()];
+        for mode in ["pipe", "pty"] {
+            let project = id("batch-test");
+            let _cleanup = OwnedPtyCleanup(project.clone());
+            let step = serde_json::from_value(json!({
+                "stepId":"dev","title":"dev","dependsOn":[], "cwd":".",
+                "command":{"kind":"exec","executable":"pnpm","args":args},
+                "mode":mode, "lifecycle":"service","ready":{"kind":"processStarted"}
+            })).unwrap();
+            let resolved = Resolved { step, executable: program.clone(), args: args.clone(), cwd: cwd(&root, ".").unwrap() };
+            let pid = spawn_process(&resolved, &project, "horizon.launch", None, None, None).unwrap();
+            let process = process_for(&pid, Some(&project)).unwrap();
+            wait_for_output(&process, "HORIZON_CWD_OK:run:dev:two words", Duration::from_secs(8), &mut false);
+            assert_eq!(stop_process(&process, true, None).unwrap()["exited"], true);
+        }
+    }
 
     struct OwnedPtyCleanup(String);
     impl Drop for OwnedPtyCleanup {

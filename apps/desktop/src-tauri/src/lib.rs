@@ -56,6 +56,7 @@ async fn confirm_form_discard(app: &AppHandle) -> Result<bool, HostError> {
 
 fn is_write(method:&str)->bool{
     matches!(method,"workspace_create"|"workspace_update"|"workspace_remove"|"project_register"|"project_update"|"project_close_apply"|"file_create"|"file_rename"|"file_trash"|"document_mark_dirty"|"document_checkpoint"|"document_reload"|"document_save"|"document_save_as"|"document_relocate_apply"|"document_close"|"settings_patch"|"credential_set"|"credential_remove"|"recovery_export"|"data_export"|"data_clear_apply"|"git_mutate"|"git_clone"|"app_exit_apply")
+        || method == "git_auto_fetch"
         || method.starts_with("extension_")&&["apply","enable","override","resume","restore","activate","set_policy"].iter().any(|suffix|method.ends_with(suffix))
         || method.starts_with("appearance_")&&["patch","apply","import","remove","save","delete","export"].iter().any(|suffix|method.ends_with(suffix))
         || method.starts_with("launch_")&&["save","delete","start","stop","restart"].iter().any(|suffix|method.ends_with(suffix))
@@ -79,6 +80,20 @@ fn validate(state:&HostState,window:&WebviewWindow,call:&Call)->Result<(),HostEr
     if is_write(&call.method)&&call.idempotency_key.as_ref().is_none_or(|k|k.is_empty()||k.len()>128){return Err(HostError::new("INVALID_ARGUMENT","写操作缺少 idempotencyKey"));}
     gate(state,call)
 }
+// Validate once inside an immediately available lock. If a request has to
+// queue, reject invalid callers early and recheck scope and policy after waiting.
+async fn lock_validated<'a>(state: &'a HostState, window: &WebviewWindow, call: &Call)
+    -> Result<tokio::sync::MutexGuard<'a, ()>, HostError> {
+    let guard = match state.write_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            validate(state, window, call)?;
+            state.write_lock.lock().await
+        }
+    };
+    validate(state, window, call)?;
+    Ok(guard)
+}
 fn call_digest(call:&Call)->String{state::digest(serde_json::to_vec(&json!({"method":call.method,"scope":call.scope,"params":call.params})).unwrap())}
 fn cached(state:&HostState,call:&Call)->Result<Option<Value>,HostError>{
     let Some(key)=&call.idempotency_key else{return Ok(None)};let mut cache=state.idempotency.lock().unwrap();cache.retain(|_,item|item.at.elapsed().as_secs()<600);
@@ -90,11 +105,15 @@ fn cache(state:&HostState,call:&Call,result:&Value){if let Some(key)=&call.idemp
 async fn horizon_call(app:AppHandle,window:WebviewWindow,call:Call)->Value{
     let request_id=call.request_id.clone();let state=app.state::<Arc<HostState>>().inner().clone();
     let result=async{
-        validate(&state,&window,&call)?;
-        let _serial=if is_write(&call.method){Some(state.write_lock.lock().await)}else{None};
-        if is_write(&call.method){validate(&state,&window,&call)?;}
-        if is_write(&call.method){if let Some(data)=cached(&state,&call)?{return Ok(data);}}
-        let result=dispatch(state.clone(),app,call.clone(),None).await?;if is_write(&call.method){cache(&state,&call,&result);}Ok(result)
+        if !is_write(&call.method) {
+            validate(&state, &window, &call)?;
+            return dispatch(state, app, call, None).await;
+        }
+        let _serial = lock_validated(&state, &window, &call).await?;
+        if let Some(data) = cached(&state, &call)? { return Ok(data); }
+        let result = dispatch(state.clone(), app, call.clone(), None).await?;
+        cache(&state, &call, &result);
+        Ok(result)
     }.await;reply(&request_id,result)
 }
 
@@ -102,9 +121,7 @@ async fn horizon_call(app:AppHandle,window:WebviewWindow,call:Call)->Value{
 async fn horizon_start(app:AppHandle,window:WebviewWindow,call:Call,channel:Channel<Value>)->Value{
     let request_id=call.request_id.clone();let state=app.state::<Arc<HostState>>().inner().clone();
     let accepted=async{
-        validate(&state,&window,&call)?;
-        let _serial=state.write_lock.lock().await;
-        validate(&state,&window,&call)?;
+        let _serial = lock_validated(&state, &window, &call).await?;
         if let Some(data)=cached(&state,&call)?{return Ok(data);}
         state.trim_task_cache();
         let task_id=state::id();
@@ -136,8 +153,8 @@ async fn horizon_subscribe(app:AppHandle,window:WebviewWindow,call:Call,channel:
         if call.method=="task_attach"{
             allowed(&call.params,&["taskId","afterSeq"])?;let mut tasks=state.tasks.lock().unwrap();let task=tasks.get_mut(string(&call.params,"taskId")?).ok_or_else(||HostError::new("NOT_FOUND","任务不存在或已过期"))?;task_scope(&call,task)?;
             let after=call.params["afterSeq"].as_u64().ok_or_else(||HostError::new("INVALID_ARGUMENT","缺少afterSeq"))?;if after>task.seq{return Err(HostError::new("INVALID_ARGUMENT","游标超过任务序列"));}
-            let first=task.events.front().and_then(|e|e["seq"].as_u64()).unwrap_or(task.seq+1);let reset=after+1<first;
-            if !reset{for event in task.events.iter().filter(|e|e["seq"].as_u64().unwrap()>after){channel.send(event.clone()).map_err(|e|HostError::new("IO_ERROR",e.to_string()))?;}}
+            let first=task.events.front().and_then(|(e,_)|e["seq"].as_u64()).unwrap_or(task.seq+1);let reset=after+1<first;
+            if !reset{for (event,_) in task.events.iter().filter(|(e,_)|e["seq"].as_u64().unwrap()>after){channel.send(event.clone()).map_err(|e|HostError::new("IO_ERROR",e.to_string()))?;}}
             task.channel=Some(channel);task.ack=after;return Ok(json!({"subscriptionId":state::id(),"task":task_snapshot(task),"resetRequired":reset,"nextSeq":task.seq+1}));
         }
         if call.method!="service_subscribe"{return dispatch(state,app,call,Some(channel)).await;}
@@ -231,7 +248,7 @@ async fn close_apply(state:Arc<HostState>,app:AppHandle,call:Call)->Result<Value
     state.plans.lock().unwrap().remove(string(&call.params,"planId")?);
     if exit{state.allow_shutdown();app.exit(0);return Ok(json!({"closed":true}));}
     let project=project.ok_or_else(||HostError::new("INVALID_ARGUMENT","缺少项目"))?;extensions::sleep_project(&state,project).await?;state.release_project_resources(project)?;let remove=plan["action"]=="remove";let mut reg=state.registry.lock().unwrap();
-    if remove{reg.projects.retain(|p|p["id"]!=project);reg.roots.remove(project);reg.sessions.remove(project);let paths=reg.paths.iter().filter(|(_,record)|record.0==project).map(|(id,_)|id.clone()).collect::<std::collections::HashSet<_>>();reg.paths.retain(|id,_|!paths.contains(id));reg.external_file_grants.retain(|id|!paths.contains(id));state.path_index.lock().unwrap().retain(|(owner,_),_|owner!=project);for workspace in &mut reg.workspaces{let ids=workspace["projectIds"].as_array_mut().unwrap();let before=ids.len();ids.retain(|id|*id!=project);if before!=ids.len(){workspace["revision"]=json!(workspace["revision"].as_u64().unwrap_or(0)+1);}}if let Some(active)=reg.sessions.get_mut("__app"){if active["activeProjectId"]==project{active["activeProjectId"]=Value::Null;}if let Some(remembered)=active["workspaceProjects"].as_object_mut(){remembered.retain(|_,id|*id!=project);}}}
+    if remove{reg.projects.retain(|p|p["id"]!=project);reg.roots.remove(project);reg.sessions.remove(project);reg.remove_project_paths(project);for workspace in &mut reg.workspaces{let ids=workspace["projectIds"].as_array_mut().unwrap();let before=ids.len();ids.retain(|id|*id!=project);if before!=ids.len(){workspace["revision"]=json!(workspace["revision"].as_u64().unwrap_or(0)+1);}}if let Some(active)=reg.sessions.get_mut("__app"){if active["activeProjectId"]==project{active["activeProjectId"]=Value::Null;}if let Some(remembered)=active["workspaceProjects"].as_object_mut(){remembered.retain(|_,id|*id!=project);}}}
     else if let Some(p)=reg.projects.iter_mut().find(|p|p["id"]==project){p["state"]=json!("sleeping");}
     if let Some(active)=reg.sessions.get_mut("__app"){if active["activeProjectId"]==project{active["activeProjectId"]=Value::Null;}}
     drop(reg);state.invalidate_project_scope(project);state.persist()?;
@@ -303,6 +320,14 @@ fn install_page_zoom_menu(app: &AppHandle) -> Result<(), Box<dyn std::error::Err
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(){
     tauri::Builder::default().plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("horizon-wallpaper", |context, request, responder| {
+            let state = if context.webview_label() == "main" {
+                context.app_handle().try_state::<Arc<HostState>>().map(|s| s.inner().clone())
+            } else { None };
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(appearance::wallpaper_response(state.as_deref(), &request));
+            });
+        })
         .setup(|app|{
             let state=Arc::new(HostState::new(app.path().app_data_dir()?)?);
             extensions::initialize(&state)?;

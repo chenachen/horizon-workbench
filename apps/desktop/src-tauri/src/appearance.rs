@@ -106,6 +106,17 @@ fn load(state: &HostState) -> Result<Store, HostError> {
             "外观配置版本不受支持",
         ));
     }
+    // Normalize on read without changing the saved revision until the next edit.
+    for fields in std::iter::once(&mut store.global).chain(store.projects.values_mut()) {
+        if let Some(bg) = fields.get_mut("background") {
+            normalize_rotation_interval(bg);
+        }
+    }
+    for preset in &mut store.presets {
+        if let Some(bg) = preset.pointer_mut("/values/background") {
+            normalize_rotation_interval(bg);
+        }
+    }
     if store.schema_version == 1 {
         let active = state.registry.lock().unwrap().sessions.get("__app")
             .and_then(|session| session["activeProjectId"].as_str()).map(str::to_owned);
@@ -358,6 +369,19 @@ fn detach_background(background: &mut Value, id: &str) {
 
 const PRESET_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
+fn normalize_rotation_interval(background: &mut Value) {
+    let Some(rotation) = background.get_mut("rotation").and_then(Value::as_object_mut) else { return };
+    if rotation.contains_key("intervalSeconds") { return; }
+    if let Some(minutes @ 1..=1440) = rotation.get("intervalMinutes").and_then(Value::as_u64) {
+        rotation.remove("intervalMinutes");
+        rotation.insert("intervalSeconds".into(), json!(minutes * 60));
+    }
+}
+pub(crate) fn valid_background_percentages(value: &Value) -> bool {
+    [&value["position"]["x"], &value["position"]["y"], &value["opacity"], &value["overlay"]]
+        .into_iter()
+        .all(|field| field.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
+}
 fn validate_background(value: &Value) -> Result<(), HostError> {
     crate::protocol::allowed(
         value,
@@ -371,9 +395,9 @@ fn validate_background(value: &Value) -> Result<(), HostError> {
         return Err(invalid("图片引用无效"));
     }
     if let Some(rotation) = value.get("rotation") {
-        crate::protocol::allowed(rotation, &["mode", "intervalMinutes", "assetIds"])?;
+        crate::protocol::allowed(rotation, &["mode", "intervalSeconds", "assetIds"])?;
         if !matches!(rotation["mode"].as_str(), Some("startup" | "sequence" | "shuffle"))
-            || !matches!(rotation["intervalMinutes"].as_u64(), Some(1..=1440))
+            || !matches!(rotation["intervalSeconds"].as_u64(), Some(1..=86_400))
         {
             return Err(invalid("壁纸切换方式或间隔无效"));
         }
@@ -395,15 +419,8 @@ fn validate_background(value: &Value) -> Result<(), HostError> {
         return Err(invalid("图片显示方式无效"));
     }
     crate::protocol::allowed(&value["position"], &["x", "y"])?;
-    for (v, min, max) in [
-        (&value["position"]["x"], 0., 1.),
-        (&value["position"]["y"], 0., 1.),
-        (&value["opacity"], 0., 0.4),
-        (&value["overlay"], 0.4, 1.),
-    ] {
-        if !v.as_f64().is_some_and(|n| n >= min && n <= max) {
-            return Err(invalid("图片参数超出范围"));
-        }
+    if !valid_background_percentages(value) {
+        return Err(invalid("图片参数超出范围"));
     }
     Ok(())
 }
@@ -428,8 +445,10 @@ fn validate_change(
         }
         "background" => {
             crate::protocol::allowed(field, &["kind"])?;
-            validate_background(value)?;
-            Ok(("background".into(), value.clone()))
+            let mut background = value.clone();
+            normalize_rotation_interval(&mut background); // Also handles imported presets.
+            validate_background(&background)?;
+            Ok(("background".into(), background))
         }
         "geometry" => {
             crate::protocol::allowed(field, &["kind", "layoutId", "key"])?;
@@ -587,6 +606,56 @@ fn asset_path(state: &HostState, id: &str) -> Result<PathBuf, HostError> {
         .join("appearance-assets")
         .join(format!("{id}.png")))
 }
+
+fn background_bytes(state: &HostState, store: &Store, id: &str, thumbnail: bool) -> Result<Vec<u8>, HostError> {
+    let mut path = asset_path(state, id)?;
+    if !store.assets.contains_key(id) {
+        return Err(HostError::new("NOT_FOUND", "背景图片缺失，请重新选择"));
+    }
+    if thumbnail {
+        let preview = path.with_file_name(format!("{id}-preview.png"));
+        if preview.exists() { path = preview; }
+    }
+    if !fs::symlink_metadata(&path)?.is_file() || fs::symlink_metadata(path.parent().unwrap())?.is_symlink() {
+        return Err(invalid("图片引用无效"));
+    }
+    Ok(fs::read(path)?)
+}
+
+// The wallpaper protocol accepts only an imported content hash, never a user path.
+pub(crate) fn wallpaper_response(
+    state: Option<&HostState>, request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{header, Method, Response, StatusCode};
+    let mut response = Response::builder()
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "private, no-store");
+    if let Some(origin) = request.headers().get(header::ORIGIN) {
+        let trusted = matches!(origin.as_bytes(), b"http://tauri.localhost" | b"https://tauri.localhost" | b"tauri://localhost")
+            || (cfg!(debug_assertions) && origin == "http://127.0.0.1:1420");
+        if !trusted {
+            return response.status(StatusCode::FORBIDDEN).body(Vec::new()).unwrap();
+        }
+        response = response.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    if request.method() != Method::GET || request.uri().query().is_some() {
+        return response.status(StatusCode::BAD_REQUEST).body(Vec::new()).unwrap();
+    }
+    let token = request.uri().path().strip_prefix('/').unwrap_or_default();
+    let preview = token.strip_prefix("thumb-");
+    let bytes = state.and_then(|state| {
+        let store = {
+            let _lock = STORAGE_LOCK.lock().ok()?;
+            load(state).ok()?
+        };
+        background_bytes(state, &store, preview.unwrap_or(token), preview.is_some()).ok()
+    });
+    match bytes {
+        Some(bytes) => response.header(header::CONTENT_TYPE, "image/png").body(bytes).unwrap(),
+        None => response.status(StatusCode::NOT_FOUND).body(Vec::new()).unwrap(),
+    }
+}
+
 fn import_progress(
     state: &HostState,
     request: Option<&str>,
@@ -1042,16 +1111,7 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
         }
         "appearance_background_read" => {
             let id = string(params, "previewToken")?;
-            if !store.assets.contains_key(id) {
-                return Err(HostError::new("NOT_FOUND", "背景图片缺失，请重新选择"));
-            }
-            let path = asset_path(&state, id)?;
-            let thumbnail = path.with_file_name(format!("{id}-preview.png"));
-            let bytes = fs::read(if params["thumbnail"] == true && thumbnail.exists() {
-                thumbnail
-            } else {
-                path
-            })?;
+            let bytes = background_bytes(&state, &store, id, params["thumbnail"] == true)?;
             Ok(json!({"dataUrl":format!("data:image/png;base64,{}",STANDARD.encode(bytes))}))
         }
         "appearance_background_remove" => {
@@ -1304,28 +1364,92 @@ fn dispatch_sync(state: Arc<HostState>, app: AppHandle, call: Call) -> Result<Va
 mod tests {
     use super::*;
     #[test]
+    fn wallpaper_protocol_only_serves_registered_png_assets() {
+        use tauri::http::{Request, StatusCode};
+        let data = tempfile::tempdir().unwrap();
+        let state = HostState::new(data.path().join("data")).unwrap();
+        let id = "a".repeat(64);
+        let path = asset_path(&state, &id).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"original").unwrap();
+        let request = |token: &str| Request::get(format!("/{token}"))
+            .header("origin", "http://tauri.localhost").body(Vec::new()).unwrap();
+        let get = |token: &str| wallpaper_response(Some(&state), &request(token));
+        assert_eq!(get(&id).status(), StatusCode::NOT_FOUND);
+        let mut store = Store::default();
+        store.assets.insert(id.clone(), json!({"id":id}));
+        save(&state, &mut store).unwrap();
+        let response = get(&id);
+        assert_eq!(response.headers()["content-type"], "image/png");
+        assert_eq!(response.headers()["access-control-allow-origin"], "http://tauri.localhost");
+        assert_eq!(response.body(), b"original");
+        fs::write(path.with_file_name(format!("{id}-preview.png")), b"preview").unwrap();
+        assert_eq!(get(&format!("thumb-{id}")).body(), b"preview");
+        assert_eq!(wallpaper_response(None, &request(&id)).status(), StatusCode::NOT_FOUND);
+        let mut external = request(&id);
+        external.headers_mut().insert("origin", "https://example.org".parse().unwrap());
+        assert_eq!(wallpaper_response(Some(&state), &external).status(), StatusCode::FORBIDDEN);
+        for token in ["../appearance.json", "%2f", "a.png", &format!("{id}?extra")] {
+            assert!(!get(token).status().is_success());
+        }
+        store.assets.clear();
+        save(&state, &mut store).unwrap();
+        assert_eq!(get(&id).status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn rotation_seconds_survive_restart_and_legacy_presets_keep_their_duration() {
+        let data = tempfile::tempdir().unwrap();
+        let state = HostState::new(data.path().join("data")).unwrap();
+        let id = "a".repeat(64);
+        let mut bg = background();
+        bg["assetId"] = json!(id);
+        bg["rotation"] = json!({"mode":"sequence","intervalMinutes":1,"assetIds":[id]});
+        let mut store = Store::default();
+        store.global.insert("background".into(), bg.clone());
+        store.presets.push(json!({"values":{"background":bg}}));
+        save(&state, &mut store).unwrap();
+        let mut loaded = load(&state).unwrap();
+        assert_eq!(loaded.revision, store.revision);
+        let rotation = &loaded.global["background"]["rotation"];
+        assert_eq!(rotation["intervalSeconds"], 60);
+        assert!(rotation.get("intervalMinutes").is_none());
+        assert_eq!(loaded.presets[0]["values"]["background"]["rotation"], *rotation);
+        let field = json!({"kind":"background"});
+        bg["rotation"]["intervalMinutes"] = json!(1440);
+        let (_, mut imported) = validate_change(&state, &field, &bg).unwrap();
+        assert_eq!(imported["rotation"]["intervalSeconds"], 86_400);
+        for seconds in [1, 12] {
+            imported["rotation"]["intervalSeconds"] = json!(seconds);
+            validate_background(&imported).unwrap();
+            loaded.global.insert("background".into(), imported.clone());
+            save(&state, &mut loaded).unwrap();
+            assert_eq!(load(&state).unwrap().global["background"], imported);
+        }
+    }
+    #[test]
     fn rotations_validate_references_and_preserve_single_image_settings() {
         let mut bg = background();
         let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
         bg["assetId"] = json!(a);
         assert_eq!(background_ids(&bg), [a.as_str()]);
-        bg["rotation"] = json!({"mode":"shuffle", "intervalMinutes":7, "assetIds":[a,b,c]});
+        bg["rotation"] = json!({"mode":"shuffle", "intervalSeconds":7, "assetIds":[a,b,c]});
         validate_background(&bg).unwrap();
         for ids in [json!([]), json!([b,c]), json!([a,a]), json!([a,"file.png"])] {
             let mut broken = bg.clone();
             broken["rotation"]["assetIds"] = ids;
             assert!(validate_background(&broken).is_err());
         }
-        for interval in [0, 1441] {
+        for interval in [0, 86_401] {
             let mut broken = bg.clone();
-            broken["rotation"]["intervalMinutes"] = json!(interval);
+            broken["rotation"]["intervalSeconds"] = json!(interval);
             assert!(validate_background(&broken).is_err());
         }
         detach_background(&mut bg, &a);
         assert_eq!(bg["assetId"], b);
         assert_eq!(background_ids(&bg), [b.as_str(), c.as_str()]);
         detach_background(&mut bg, &c);
-        assert_eq!(bg["rotation"], json!({"mode":"shuffle", "intervalMinutes":7, "assetIds":[b]}));
+        assert_eq!(bg["rotation"], json!({"mode":"shuffle", "intervalSeconds":7, "assetIds":[b]}));
         validate_background(&bg).unwrap();
         assert_eq!(background_ids(&bg), [b.as_str()]);
         detach_background(&mut bg, &b);
@@ -1404,11 +1528,29 @@ mod tests {
         );
     }
     #[test]
+    fn background_percentages_roundtrip_through_preferences_and_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HostState::new(dir.path().into()).unwrap();
+        let mut store = Store::default();
+        let mut prefs = defaults();
+        for (opacity, overlay) in [(1., 0.), (0.99, 0.01), (0., 1.)] {
+            prefs["background"]["opacity"] = json!(opacity);
+            prefs["background"]["overlay"] = json!(overlay);
+            let fields = flatten_preferences(&state, &prefs).unwrap();
+            store.global.insert("background".into(), fields["background"].clone());
+            save(&state, &mut store).unwrap();
+            assert_eq!(load(&state).unwrap().global["background"], prefs["background"]);
+        }
+    }
+    #[test]
     fn backgrounds_reject_remote_paths_and_out_of_range_values() {
-        let mut bg = background();
-        assert!(validate_background(&bg).is_ok());
-        bg["opacity"] = json!(0.9);
-        assert!(validate_background(&bg).is_err());
+        for field in ["opacity", "overlay"] {
+            for value in [json!(-0.01), json!(1.01), json!("1"), Value::Null] {
+                let mut bg = background();
+                bg[field] = value;
+                assert!(validate_background(&bg).is_err());
+            }
+        }
         assert!(!valid_id("../image"));
     }
     #[test]

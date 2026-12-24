@@ -29,7 +29,9 @@ export function AgentPanel({ projectId, projectName, onError, onRevealEditor }: 
   useEffect(() => { const release = retainAgentView(projectId); void loadAgent(projectId); return release; }, [projectId]);
   useEffect(() => { setReview(null); setFullMessage(null); setContext(false); setHistory(false); }, [projectId]);
   const isRunning = running(state.status);
-  useEffect(() => { if (following && list.current) list.current.scrollTop = list.current.scrollHeight; }, [state.revision, following]);
+  useEffect(() => {
+    if (following && !state.viewingHistory && list.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [following, state.viewingHistory, state.messages, state.tools, state.permission, state.reviewId, state.error, isRunning]);
   const fail = (e: unknown) => { const message = errorMessage(e); agentView.patch(projectId, { error: message }); onError?.(message); };
   const connection = state.connections.find(c => c.connectionId === state.connectionId);
   const authenticationError = connection?.authState === 'needsAuthentication' || /401|403|unauthorized|authentication/i.test(state.error ?? '');

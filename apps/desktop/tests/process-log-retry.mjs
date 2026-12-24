@@ -14,12 +14,12 @@ const bundled = await build({
   bundle: true, format: 'esm', platform: 'browser', target: 'es2022', jsx: 'automatic',
   write: false, outfile: '/tmp/process-log-retry.js', loader: { '.css': 'empty' },
   plugins: [{ name: 'process-log-fixture', setup(builder) {
-    builder.onLoad({ filter: /\/features\/processes\/index\.tsx$/ }, async args => ({
+    builder.onLoad({ filter: /[\\/]features[\\/]processes[\\/]index\.tsx$/ }, async args => ({
       contents: await readFile(args.path, 'utf8') + '\nexport { ProcessLog };\n',
       loader: 'tsx', resolveDir: path.dirname(args.path),
     }));
     builder.onResolve({ filter: /^\.\.\/\.\.\/bridge$/ }, args =>
-      /\/features\/processes\/index\.tsx$/.test(args.importer)
+      /[\\/]features[\\/]processes[\\/]index\.tsx$/.test(args.importer)
         ? { path: args.path, namespace: 'fixture' } : undefined);
     builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `
       export const call = (...args) => window.processLogHarness.request(...args);
@@ -45,8 +45,8 @@ const bundled = await build({
           reject(error) { h.pending--; reject(error); },
         }));
       },
-      reply(index, bytes, nextOffset, bufferEnd = nextOffset, gap = false) {
-        h.reads[index].resolve({ data: btoa(String.fromCharCode(...bytes)), nextOffset, bufferEnd, gap });
+      reply(index, bytes, nextOffset, bufferEnd = nextOffset, gap = false, eof = false) {
+        h.reads[index].resolve({ data: btoa(String.fromCharCode(...bytes)), nextOffset, bufferEnd, gap, eof });
       },
       fail(index, message = 'temporary read failure') { h.reads[index].reject(new Error(message)); },
       render() {
@@ -87,8 +87,8 @@ const snapshot = () => page.evaluate(() => ({
   pending: window.processLogHarness.pending, peakPending: window.processLogHarness.peakPending,
 }));
 const log = () => page.locator('.process-log').textContent();
-const reply = (index, bytes, nextOffset, bufferEnd = nextOffset, gap = false) =>
-  page.evaluate(args => window.processLogHarness.reply(...args), [index, bytes, nextOffset, bufferEnd, gap]);
+const reply = (index, bytes, nextOffset, bufferEnd = nextOffset, gap = false, eof = false) =>
+  page.evaluate(args => window.processLogHarness.reply(...args), [index, bytes, nextOffset, bufferEnd, gap, eof]);
 try {
   await page.clock.install({ time: new Date('2026-11-15T00:00:00Z') });
   await page.goto('http://127.0.0.1:' + server.address().port);
@@ -180,6 +180,18 @@ try {
   assert.equal((await snapshot()).reads.length, 9);
   assert.equal((await snapshot()).reports.length, 1);
   phase('project/process switch ignores old completion and starts an isolated stream');
+
+  await page.evaluate(() => window.processLogHarness.render());
+  await waitReads(10);
+  await reply(9, [65, 228], '2', '5');
+  await waitFor(() => document.querySelector('.process-log').textContent === 'A');
+  await page.clock.runFor(100);
+  await waitReads(11);
+  await reply(10, [184, 173, 66], '5', '5', false, true);
+  await waitFor(() => document.querySelector('.process-log').textContent === 'A中B');
+  await page.clock.runFor(60000);
+  assert.equal((await snapshot()).reads.length, 11);
+  phase('drains the final page and stops polling after EOF');
 
   assert.deepEqual(pageErrors, []);
   evidence.passed = true;

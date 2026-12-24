@@ -19,6 +19,8 @@ fn repo() -> TempDir {
     let d = TempDir::new().unwrap();
     git(d.path(), &["init", "-b", "main"]);
     git(d.path(), &["config", "user.name", "Horizon Test"]);
+    // Preserve the fixture bytes, including tests with deliberate CRLF content.
+    git(d.path(), &["config", "core.autocrlf", "false"]);
     git(
         d.path(),
         &["config", "user.email", "horizon-test@example.invalid"],
@@ -44,6 +46,248 @@ fn mutate(root: &Path, mut p: Value) -> Result<Value, horizon_git::Error> {
     p["expectedRepoToken"] = status(root)["repoToken"].clone();
     call(root, "git_mutate", p)
 }
+fn selected(snapshot: &Value, operation: &str, paths: &[&str]) -> Value {
+    let tokens: Vec<_> = paths.iter().map(|path| {
+        snapshot["files"].as_array().unwrap().iter().find(|f| f["path"] == *path)
+            .unwrap()["fileToken"].as_str().unwrap()
+    }).collect();
+    json!({"operation":operation,"paths":paths,"expectedRepoToken":snapshot["repoToken"],"expectedFileTokens":tokens})
+}
+
+#[test]
+fn selected_writes_ignore_unrelated_changes_and_keep_the_index_version() {
+    let d = repo();
+    let r = d.path();
+    fs::write(r.join("a"), "A").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "base"]);
+    fs::write(r.join("a"), "B").unwrap();
+    let stage = selected(&status(r), "stage", &["a"]);
+    fs::write(r.join("unrelated"), "new").unwrap();
+    let staged = call(r, "git_mutate", stage).unwrap();
+    assert_eq!(staged["snapshot"]["files"].as_array().unwrap().len(), 2);
+    assert_eq!(git(r, &["show", ":a"]), "B");
+    fs::write(r.join("a"), "C").unwrap();
+    let discard = selected(&status(r), "discard", &["a"]);
+    git(r, &["add", "unrelated"]);
+    let restored = call(r, "git_mutate", discard).unwrap();
+    assert_eq!(restored["perFile"][0]["state"], "applied");
+    assert_eq!(fs::read_to_string(r.join("a")).unwrap(), "B");
+    let unstage = selected(&restored["snapshot"], "unstage", &["a"]);
+    fs::write(r.join("unrelated"), "edited").unwrap();
+    let result = call(r, "git_mutate", unstage).unwrap();
+    assert_eq!(git(r, &["show", ":a"]), "A");
+    assert_eq!(git(r, &["show", ":unrelated"]), "new");
+    assert_eq!(result["snapshot"]["repoToken"], status(r)["repoToken"]);
+}
+
+#[test]
+fn selected_batch_restores_only_literal_index_paths_and_unstages_renames() {
+    let d = repo();
+    let r = d.path();
+    let names = ["a[1]", "a1", "to remove", "old"];
+    for name in names {
+        fs::write(r.join(name), name).unwrap();
+    }
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "base"]);
+    fs::write(r.join("a[1]"), "staged").unwrap();
+    git(r, &["add", "--", "a[1]"]);
+    fs::write(r.join("a[1]"), "working").unwrap();
+    fs::write(r.join("a1"), "keep").unwrap();
+    fs::remove_file(r.join("to remove")).unwrap();
+    let request = selected(&status(r), "discard", &["a[1]", "to remove"]);
+    let result = call(r, "git_mutate", request).unwrap();
+    assert_eq!(result["perFile"].as_array().unwrap().len(), 2);
+    assert!(result["perFile"].as_array().unwrap().iter().all(|f| f["state"] == "applied"));
+    assert_eq!(fs::read_to_string(r.join("a[1]")).unwrap(), "staged");
+    assert_eq!(fs::read_to_string(r.join("to remove")).unwrap(), "to remove");
+    assert_eq!(fs::read_to_string(r.join("a1")).unwrap(), "keep");
+    git(r, &["mv", "old", "renamed"]);
+    let request = selected(&status(r), "unstage", &["renamed"]);
+    fs::write(r.join("a1"), "other edit").unwrap();
+    call(r, "git_mutate", request).unwrap();
+    assert_eq!(git(r, &["diff", "--cached", "--name-only"]), "a[1]");
+    assert!(r.join("renamed").is_file());
+}
+
+#[test]
+fn reviewed_files_require_matching_content_index_and_exact_selection() {
+    let d = repo();
+    let r = d.path();
+    for name in ["a", "b"] {
+        fs::write(r.join(name), "base").unwrap();
+    }
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "base"]);
+    for name in ["a", "b"] {
+        fs::write(r.join(name), "edit").unwrap();
+    }
+    let s = status(r);
+    let mut swapped = selected(&s, "discard", &["a", "b"]);
+    swapped["paths"] = json!(["b","a"]);
+    assert_eq!(call(r, "git_mutate", swapped).unwrap_err().code, "STALE_VERSION");
+    let mut missing = selected(&s, "stage", &["a"]);
+    missing["paths"] = json!(["a","b"]);
+    assert_eq!(call(r, "git_mutate", missing).unwrap_err().code, "INVALID_ARGUMENT");
+    fs::write(r.join("b"), "late").unwrap();
+    for op in ["discard", "stage"] {
+        let err = call(r, "git_mutate", selected(&s, op, &["a","b"])).unwrap_err();
+        assert_eq!(err.code, "STALE_VERSION");
+    }
+    assert_eq!(fs::read_to_string(r.join("a")).unwrap(), "edit");
+    assert_eq!(git(r, &["diff", "--cached", "--name-only"]), "");
+    git(r, &["add","b"]);
+    fs::write(r.join("b"), "working").unwrap();
+    let s = status(r);
+    fs::write(r.join("b"), "other index").unwrap();
+    git(r, &["add","b"]);
+    fs::write(r.join("b"), "working").unwrap();
+    for op in ["discard", "unstage"] {
+        let err = call(r, "git_mutate", selected(&s, op, &["b"])).unwrap_err();
+        assert_eq!(err.code, "STALE_VERSION");
+    }
+    assert_eq!(git(r, &["show", ":b"]), "other index");
+    assert_eq!(fs::read_to_string(r.join("b")).unwrap(), "working");
+}
+
+#[test]
+fn a_newly_tracked_file_cannot_be_trashed_by_a_stale_confirmation() {
+    let d = repo();
+    let r = d.path();
+    fs::write(r.join("new file"), "first").unwrap();
+    let s = status(r);
+    fs::write(r.join("new file"), "later").unwrap();
+    assert_eq!(call(r, "git_mutate", selected(&s, "discard", &["new file"])).unwrap_err().code, "STALE_VERSION");
+    let s = status(r);
+    call(r, "git_mutate", selected(&s, "stage", &["new file"])).unwrap();
+    assert_eq!(call(r, "git_mutate", selected(&s, "discard", &["new file"])).unwrap_err().code, "STALE_VERSION");
+    assert_eq!(fs::read_to_string(r.join("new file")).unwrap(), "later");
+}
+#[test]
+fn previews_and_file_scoped_diffs_preserve_sides_and_reject_stale_versions() {
+    let dir = repo();
+    let root = dir.path();
+    let name = "nested/有 空格.txt";
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join(name), "base\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+    fs::write(root.join(name), "staged\n").unwrap();
+    git(root, &["add", "."]);
+    fs::write(root.join(name), "disk\ndiff --git a/file b/file\n").unwrap();
+    fs::write(root.join("new"), "new file\n").unwrap();
+    fs::write(root.join("binary"), [0, 1, 2]).unwrap();
+    fs::write(root.join("big"), "a".repeat(160_000)).unwrap();
+    let before = status(root);
+    let token = |path: &str| before["files"].as_array().unwrap().iter()
+        .find(|item| item["path"] == path).unwrap()["fileToken"].clone();
+    for base in ["indexToWorktree", "headToIndex"] {
+        let preview = call(root, "git_diff_previews", json!({
+            "paths":["new", name, "binary", "big"], "base":base
+        })).unwrap();
+        let items = preview["items"].as_array().unwrap();
+        assert_eq!(items.len(), if base == "headToIndex" { 1 } else { 2 });
+        for item in items {
+            let path = item["path"].as_str().unwrap();
+            assert!(item.get("diffId").is_none());
+            assert_eq!(item["fileToken"], token(path));
+            let mut params = json!({"path":path, "base":base, "fullContext":true,
+                "expectedRepoToken":before["repoToken"]});
+            let regular = call(root, "git_diff", params.clone()).unwrap();
+            assert_eq!(item["patch"], regular["patch"]);
+            params["expectedFileToken"] = token(path);
+            let fast = call(root, "git_diff", params).unwrap();
+            assert_eq!(fast["patch"], regular["patch"]);
+            assert_eq!(fast["fileToken"], token(path));
+        }
+    }
+    fs::write(root.join("new"), "unrelated\n").unwrap();
+    let mut params = json!({"path":name, "base":"indexToWorktree", "fullContext":true,
+        "expectedRepoToken":before["repoToken"], "expectedFileToken":token(name)});
+    assert!(call(root, "git_diff", params.clone()).is_ok());
+    params["fullContext"] = json!(false);
+    assert_eq!(call(root, "git_diff", params.clone()).unwrap_err().code, "STALE_VERSION");
+    params["fullContext"] = json!(true);
+    fs::write(root.join(name), "changed\n").unwrap();
+    assert_eq!(call(root, "git_diff", params).unwrap_err().code, "STALE_VERSION");
+    for paths in [vec!["../escape"], vec!["new"; 17]] {
+        assert!(call(root, "git_diff_previews", json!({"base":"indexToWorktree", "paths":paths})).is_err());
+    }
+}
+
+#[test]
+fn nested_diff_uses_git_paths_and_rejects_an_outdated_snapshot() {
+    let d = repo();
+    let r = d.path();
+    fs::create_dir(r.join("src")).unwrap();
+    let path = Path::new("src").join("new file.ts");
+    fs::write(r.join(&path), "one\n").unwrap();
+    fs::write(r.join("other.ts"), "two\n").unwrap();
+    let snapshot = status(r);
+    let params = json!({
+        "path": path, "base": "indexToWorktree", "fullContext": true,
+        "expectedRepoToken": snapshot["repoToken"]
+    });
+    let diff = call(r, "git_diff", params.clone()).unwrap();
+    assert!(diff["patch"].as_str().unwrap().contains("+one"));
+    assert_eq!(diff["repoToken"], snapshot["repoToken"]);
+
+    fs::write(r.join("other.ts"), "new\n").unwrap();
+    assert_eq!(call(r, "git_diff", params).unwrap_err().code, "STALE_VERSION");
+}
+
+#[test]
+fn long_index_selections_keep_literal_scope_and_roundtrip_snapshots() {
+    let d = repo();
+    let r = d.path();
+    let dir = Path::new("src").join("nested space");
+    fs::create_dir_all(r.join(&dir)).unwrap();
+    let files = (0..270)
+        .map(|i| dir.join(format!("item[{i}] {}.txt", "x".repeat(105))))
+        .collect::<Vec<_>>();
+    for path in &files {
+        fs::write(r.join(path), "first").unwrap();
+    }
+    let other = dir.join(format!("item0 {}.txt", "x".repeat(105)));
+    fs::write(r.join(&other), "keep out of index").unwrap();
+    let stage = json!({"operation":"stage","paths":files});
+    let unstage = json!({"operation":"unstage","paths":files});
+    let first = mutate(r, stage.clone()).unwrap();
+    assert_eq!(first["snapshot"]["repoToken"], status(r)["repoToken"]);
+    assert_eq!(git(r, &["ls-files"]).lines().count(), files.len());
+    assert_eq!(mutate(r, unstage.clone()).unwrap()["snapshot"]["head"]["state"], "unborn");
+    assert!(git(r, &["ls-files"]).is_empty());
+    mutate(r, stage.clone()).unwrap();
+    mutate(r, json!({"operation":"commit","paths":files,"message":"initial"})).unwrap();
+    fs::remove_file(r.join(&files[0])).unwrap();
+    fs::write(r.join(&files[1]), "edited").unwrap();
+    git(r, &["add", "--", other.to_str().unwrap()]);
+    let staged = mutate(r, stage).unwrap();
+    assert_eq!(staged["snapshot"]["files"].as_array().unwrap().len(), 3);
+    let last = mutate(r, unstage).unwrap();
+    assert_eq!(last["snapshot"]["repoToken"], status(r)["repoToken"]);
+    assert_eq!(
+        git(r, &["diff", "--cached", "--name-only"]),
+        other.to_str().unwrap().replace('\\', "/")
+    );
+    assert!(!r.join(&files[0]).exists());
+    assert_eq!(fs::read_to_string(r.join(&files[1])).unwrap(), "edited");
+}
+
+#[test]
+fn malformed_index_selections_fail_before_writing() {
+    let d = repo();
+    let r = d.path();
+    fs::write(r.join("a"), "one").unwrap();
+    fs::write(r.join("b"), "two").unwrap();
+    for paths in [json!(["a", ""]), json!(["a\0b"]), json!([])] {
+        let error = mutate(r, json!({"operation":"stage","paths":paths})).unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+    }
+    assert!(git(r, &["ls-files"]).is_empty());
+}
+
 #[test]
 fn staged_and_disk_are_separate_and_commit_uses_only_index() {
     let d = repo();
@@ -264,6 +508,14 @@ fn histories_branches_deleted_files_and_conflict_sources() {
     let s = status(r);
     assert_eq!(s["files"][0]["kind"], "unmerged");
     assert_eq!(s["operation"], "merge");
+    git(r, &["remote", "add", "origin", "."]);
+    for params in [
+        json!({"operation":"switch","branch":"other"}),
+        json!({"operation":"createBranch","name":"busy","startOid":"HEAD","switchAfter":true}),
+        json!({"operation":"pull","remote":"origin","branch":"other","strategy":"ffOnly"}),
+    ] {
+        assert_eq!(mutate(r, params).unwrap_err().code, "RESOURCE_BUSY");
+    }
     assert_eq!(
         mutate(r, json!({"operation":"stage","paths":["a"]}))
             .unwrap_err()
@@ -745,6 +997,177 @@ fn rename_unstage_handles_both_paths_and_history_survives_deletion() {
 }
 
 #[test]
+fn fast_branch_list_and_tracking_switch_use_the_exact_ref() {
+    let d = repo();
+    let r = d.path();
+    git(r, &["commit", "--allow-empty", "-m", "base"]);
+    git(r, &["remote", "add", "origin", "."]);
+    git(r, &["update-ref", "refs/remotes/origin/feature/demo", "HEAD"]);
+    git(r, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feature/demo"]);
+    git(r, &["tag", "main"]);
+    let list = call(r, "git_branches", json!({"refsOnly":true})).unwrap();
+    assert!(list.get("repoToken").is_none());
+    assert_eq!(list["items"], call(r, "git_branches", json!({})).unwrap()["items"]);
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    assert_eq!(list["items"][0]["name"], "main");
+    assert_eq!(list["items"][1]["name"], "origin/feature/demo");
+    let track = json!({"operation":"switch","branch":"feature/demo","trackRemote":"origin"});
+    assert!(mutate(r, json!({"operation":"switch","branch":"feature/demo"})).is_err());
+    assert_eq!(mutate(r, json!({"operation":"switch","branch":"feature/demo","trackRemote":"missing"})).unwrap_err().code, "INVALID_ARGUMENT");
+    fs::write(r.join("pending"), "keep").unwrap();
+    let switched = mutate(r, track.clone()).unwrap();
+    assert_eq!(fs::read_to_string(r.join("pending")).unwrap(), "keep");
+    assert_eq!(switched["snapshot"]["files"][0]["kind"], "untracked");
+    assert_eq!(switched["snapshot"]["head"]["name"], "feature/demo");
+    assert_eq!(switched["snapshot"]["upstream"]["name"], "origin/feature/demo");
+    mutate(r, json!({"operation":"switch","branch":"main"})).unwrap();
+    assert!(mutate(r, track).is_err());
+    assert_eq!(status(r)["head"]["name"], "main");
+}
+
+#[test]
+fn toolbar_pulls_even_when_behind_is_zero_and_rejects_ambiguous_or_stale_targets() {
+    let remote = TempDir::new().unwrap();
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    let a = repo();
+    let b = repo();
+    for dir in [&a, &b] {
+        git(dir.path(), &["remote", "add", "team/dev", remote.path().to_str().unwrap()]);
+    }
+    let upstream = "team/dev/release/test";
+    git(a.path(), &["commit", "--allow-empty", "-m", "base"]);
+    git(a.path(), &["push", "-u", "team/dev", "main:release/test"]);
+    let r = b.path();
+    git(r, &["fetch", "team/dev"]);
+    git(r, &["switch", "-c", "work", "--track", upstream]);
+    git(a.path(), &["commit", "--allow-empty", "-m", "new"]);
+    mutate(a.path(), json!({"operation":"push","upstream":upstream,"sourceRef":"main"})).unwrap();
+    assert_eq!(status(r)["upstream"]["behind"], 0);
+    let pull = json!({"operation":"pull","upstream":upstream,"sourceRef":"work","strategy":"ffOnly"});
+    git(r, &["config", "pull.rebase", "true"]);
+    fs::write(r.join("local"), "staged").unwrap();
+    git(r, &["add", "local"]);
+    fs::write(r.join("local"), "edited").unwrap();
+    let updated = mutate(r, pull.clone()).unwrap();
+    assert_eq!(git(r, &["show", ":local"]), "staged");
+    assert_eq!(fs::read_to_string(r.join("local")).unwrap(), "edited");
+    assert_eq!(updated["snapshot"]["head"]["oid"], git(a.path(), &["rev-parse", "HEAD"]));
+    assert_eq!(updated["snapshot"]["head"]["name"], "work");
+    assert_eq!(mutate(r, json!({"operation":"fetch","upstream":"team/dev/other","sourceRef":"work"})).unwrap_err().code, "STALE_VERSION");
+    mutate(r, json!({"operation":"fetch","upstream":upstream,"sourceRef":"work"})).unwrap();
+    // Recent Git versions reject overlapping names in "remote add", but
+    // existing configs can still contain them.
+    git(r, &["config", "remote.team.url", "."]);
+    assert_eq!(mutate(r, pull).unwrap_err().code, "GIT_TARGET_REQUIRED");
+}
+
+#[test]
+fn background_fetch_only_updates_the_verified_tracking_ref() {
+    let source = repo();
+    let remote = source.path();
+    git(remote, &["commit", "--allow-empty", "-m", "base"]);
+    let local = repo();
+    let r = local.path();
+    git(r, &["remote", "add", "team/dev", remote.to_str().unwrap()]);
+    git(r, &["fetch", "team/dev"]);
+    git(r, &["switch", "-c", "work", "--track", "team/dev/main"]);
+    let initial = git(r, &["rev-parse", "HEAD"]);
+    fs::write(r.join("staged"), "keep").unwrap();
+    git(r, &["add", "staged"]);
+    let index = fs::read(r.join(".git/index")).unwrap();
+    let fetch_head = fs::read(r.join(".git/FETCH_HEAD")).unwrap();
+    git(remote, &["commit", "--allow-empty", "-m", "next"]);
+    git(remote, &["branch", "unrelated"]);
+    git(remote, &["tag", "extra"]);
+    let fetch = |source: &str, upstream: &str| {
+        call(r, "git_auto_fetch", json!({"sourceRef":source,"upstream":upstream}))
+    };
+    assert_eq!(fetch("wrong", "team/dev/main").unwrap_err().code, "STALE_VERSION");
+    assert_eq!(fetch("work", "team/dev/unrelated").unwrap_err().code, "STALE_VERSION");
+    git(r, &["config", "remote.team.url", remote.to_str().unwrap()]);
+    assert_eq!(fetch("work", "team/dev/main").unwrap_err().code, "GIT_TARGET_REQUIRED");
+    git(r, &["config", "--remove-section", "remote.team"]);
+    assert_eq!(git(r, &["rev-parse", "team/dev/main"]), initial);
+    assert_eq!(fetch("work", "team/dev/main").unwrap(), json!({"changed":true}));
+    assert_eq!(fetch("work", "team/dev/main").unwrap(), json!({"changed":false}));
+    assert_eq!(fs::read(r.join(".git/index")).unwrap(), index);
+    assert_eq!(fs::read(r.join(".git/FETCH_HEAD")).unwrap(), fetch_head);
+    assert_eq!(git(r, &["rev-parse", "HEAD"]), initial);
+    assert_eq!(status(r)["upstream"]["behind"], 1);
+    assert!(git(r, &["branch", "-r", "--list", "team/dev/unrelated"]).is_empty());
+    assert!(git(r, &["tag", "--list"]).is_empty());
+}
+
+#[test]
+fn fetch_limits_the_upstream_and_defers_auto_gc_until_idle() {
+    let source = repo();
+    let a = source.path();
+    git(a, &["commit", "--allow-empty", "-m", "base"]);
+    git(a, &["branch", "release/test"]);
+    let local = repo();
+    let r = local.path();
+    git(r, &["remote", "add", "team/dev", a.to_str().unwrap()]);
+    git(r, &["config", "fetch.unpackLimit", "1"]);
+    git(r, &["fetch", "--no-auto-maintenance", "team/dev"]);
+    git(r, &["switch", "-c", "work", "--track", "team/dev/release/test"]);
+    let initial = git(r, &["rev-parse", "HEAD"]);
+    git(a, &["commit", "--allow-empty", "-m", "next"]);
+    git(a, &["branch", "-f", "release/test"]);
+    git(a, &["branch", "unrelated"]);
+    git(a, &["tag", "release/test"]);
+    git(r, &["config", "gc.autoPackLimit", "1"]);
+    git(r, &["config", "gc.autoDetach", "false"]);
+    git(r, &["config", "maintenance.auto", "true"]);
+    git(r, &["config", "maintenance.gc.enabled", "true"]);
+
+    let result = mutate(r, json!({"operation":"fetch","upstream":"team/dev/release/test","sourceRef":"work"})).unwrap();
+    assert_eq!(result["snapshot"]["upstream"]["behind"], 1);
+    assert_eq!(git(r, &["rev-parse", "HEAD"]), initial);
+    assert_eq!(git(r, &["rev-parse", "team/dev/main"]), initial);
+    assert!(git(r, &["branch", "-r", "--list", "team/dev/unrelated"]).is_empty());
+    assert!(git(r, &["tag", "--list"]).is_empty());
+
+    let packs = || fs::read_dir(r.join(".git/objects/pack")).unwrap()
+        .filter_map(Result::ok).filter(|f| f.path().extension().is_some_and(|s| s == "pack")).count();
+    assert_eq!(packs(), 2, "foreground fetch should not repack");
+    git(r, &["config", "maintenance.auto", "false"]);
+    call(r, "git_maintenance", json!({})).unwrap();
+    assert_eq!(packs(), 2, "maintenance.auto=false should be respected");
+    git(r, &["config", "maintenance.auto", "true"]);
+    call(r, "git_maintenance", json!({})).unwrap();
+    assert_eq!(packs(), 1, "auto maintenance should repack when due");
+
+    mutate(r, json!({"operation":"fetch","remote":"team/dev","branch":"main"})).unwrap();
+    assert_eq!(git(r, &["rev-parse", "team/dev/main"]), git(a, &["rev-parse", "HEAD"]));
+    assert!(git(r, &["branch", "-r", "--list", "team/dev/unrelated"]).is_empty());
+    mutate(r, json!({"operation":"fetch","remote":"team/dev"})).unwrap();
+    assert_eq!(git(r, &["rev-parse", "team/dev/unrelated"]), git(a, &["rev-parse", "HEAD"]));
+    assert_eq!(git(r, &["tag", "--list"]), "release/test");
+    assert_eq!(git(r, &["rev-parse", "HEAD"]), initial);
+}
+
+#[test]
+fn remote_and_branch_preflight_blocks_invalid_writes() {
+    let d = repo();
+    let r = d.path();
+    git(r, &["commit", "--allow-empty", "-m", "base"]);
+    git(r, &["remote", "add", "origin", "."]);
+    for params in [
+        json!({"operation":"fetch","remote":"missing"}),
+        json!({"operation":"fetch","remote":"origin","branch":"bad:ref"}),
+        json!({"operation":"fetch","remote":"origin","branch":"--all"}),
+        json!({"operation":"pull","remote":"origin","branch":"--all","strategy":"ffOnly"}),
+        json!({"operation":"push","remote":"origin","sourceRef":"main","targetRef":"bad:ref"}),
+        json!({"operation":"push","remote":"origin","sourceRef":"a b","targetRef":"main"}),
+        json!({"operation":"createBranch","name":"bad..name","startOid":"HEAD"}),
+        json!({"operation":"switch","branch":"-"}),
+    ] {
+        assert_eq!(mutate(r, params).unwrap_err().code, "INVALID_ARGUMENT");
+    }
+    assert_eq!(status(r)["head"]["name"], "main");
+}
+
+#[test]
 fn local_remote_fetch_pull_push_and_non_fast_forward() {
     let remote = TempDir::new().unwrap();
     git(remote.path(), &["init", "--bare", "-b", "main"]);
@@ -754,21 +1177,22 @@ fn local_remote_fetch_pull_push_and_non_fast_forward() {
     git(a.path(), &["commit", "-m", "A"]);
     git(
         a.path(),
-        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        &["remote", "add", "fixture", remote.path().to_str().unwrap()],
     );
-    mutate(a.path(),json!({"operation":"push","remote":"origin","sourceRef":"main","targetRef":"main","setUpstream":true})).unwrap();
+    mutate(a.path(),json!({"operation":"push","remote":"fixture","sourceRef":"main","targetRef":"main","setUpstream":true})).unwrap();
+    assert_eq!(git(remote.path(), &["rev-parse", "HEAD"]), git(a.path(), &["rev-parse", "HEAD"]));
     let b = repo();
     git(
         b.path(),
-        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        &["remote", "add", "fixture", remote.path().to_str().unwrap()],
     );
-    mutate(b.path(), json!({"operation":"fetch","remote":"origin"})).unwrap();
+    mutate(b.path(), json!({"operation":"fetch","remote":"fixture"})).unwrap();
     git(
         b.path(),
         &[
             "symbolic-ref",
-            "refs/remotes/origin/HEAD",
-            "refs/remotes/origin/main",
+            "refs/remotes/fixture/HEAD",
+            "refs/remotes/fixture/main",
         ],
     );
     let branch_list = call(b.path(), "git_branches", json!({})).unwrap();
@@ -779,18 +1203,18 @@ fn local_remote_fetch_pull_push_and_non_fast_forward() {
         .filter(|item| item["remote"] == true)
         .map(|item| item["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(remote_names, vec!["origin/main"]);
+    assert_eq!(remote_names, vec!["fixture/main"]);
     mutate(
         b.path(),
-        json!({"operation":"pull","remote":"origin","branch":"main","strategy":"ffOnly"}),
+        json!({"operation":"pull","remote":"fixture","branch":"main","strategy":"ffOnly"}),
     )
     .unwrap();
     fs::write(a.path().join("a"), "remote update").unwrap();
     git(a.path(), &["commit", "-am", "update"]);
-    mutate(a.path(),json!({"operation":"push","remote":"origin","sourceRef":"main","targetRef":"main","setUpstream":false})).unwrap();
+    mutate(a.path(),json!({"operation":"push","remote":"fixture","sourceRef":"main","targetRef":"main","setUpstream":false})).unwrap();
     mutate(
         b.path(),
-        json!({"operation":"pull","remote":"origin","branch":"main","strategy":"ffOnly"}),
+        json!({"operation":"pull","remote":"fixture","branch":"main","strategy":"ffOnly"}),
     )
     .unwrap();
     assert_eq!(
@@ -799,15 +1223,15 @@ fn local_remote_fetch_pull_push_and_non_fast_forward() {
     );
     fs::write(a.path().join("a"), "advance A").unwrap();
     git(a.path(), &["commit", "-am", "advance A"]);
-    mutate(a.path(),json!({"operation":"push","remote":"origin","sourceRef":"main","targetRef":"main","setUpstream":false})).unwrap();
+    mutate(a.path(),json!({"operation":"push","remote":"fixture","sourceRef":"main","targetRef":"main","setUpstream":false})).unwrap();
     fs::write(b.path().join("a"), "advance B").unwrap();
     git(b.path(), &["commit", "-am", "advance B"]);
     let before = git(b.path(), &["rev-parse", "HEAD"]);
-    assert_eq!(mutate(b.path(),json!({"operation":"push","remote":"origin","sourceRef":"main","targetRef":"main","setUpstream":false})).unwrap_err().code,"GIT_NON_FAST_FORWARD");
+    assert_eq!(mutate(b.path(),json!({"operation":"push","remote":"fixture","sourceRef":"main","targetRef":"main","setUpstream":false})).unwrap_err().code,"GIT_NON_FAST_FORWARD");
     assert_eq!(
         mutate(
             b.path(),
-            json!({"operation":"pull","remote":"origin","branch":"main","strategy":"ffOnly"})
+            json!({"operation":"pull","remote":"fixture","branch":"main","strategy":"ffOnly"})
         )
         .unwrap_err()
         .code,
@@ -816,7 +1240,7 @@ fn local_remote_fetch_pull_push_and_non_fast_forward() {
     assert_eq!(git(b.path(), &["rev-parse", "HEAD"]), before);
     let remote_before = git(remote.path(), &["rev-parse", "HEAD"]);
     git(b.path(), &["branch", "+main"]);
-    assert_eq!(mutate(b.path(),json!({"operation":"push","remote":"origin","sourceRef":"+main","targetRef":"main","setUpstream":false})).unwrap_err().code,"GIT_NON_FAST_FORWARD");
+    assert_eq!(mutate(b.path(),json!({"operation":"push","remote":"fixture","sourceRef":"+main","targetRef":"main","setUpstream":false})).unwrap_err().code,"GIT_NON_FAST_FORWARD");
     assert_eq!(git(remote.path(), &["rev-parse", "HEAD"]), remote_before);
 }
 
@@ -890,27 +1314,80 @@ fn index_lock_is_reported_and_never_removed_automatically() {
 }
 
 #[test]
-fn dirty_branch_switch_is_refused_without_stashing() {
+fn branch_switch_keeps_unrelated_index_and_disk_changes_without_stashing() {
     let d = repo();
     let r = d.path();
     fs::write(r.join("a"), "A").unwrap();
     git(r, &["add", "."]);
     git(r, &["commit", "-m", "A"]);
     fs::write(r.join("a"), "B").unwrap();
-    assert_eq!(mutate(r,json!({"operation":"createBranch","name":"switch-now","startOid":"HEAD","switchAfter":true})).unwrap_err().code,"RESOURCE_BUSY");
+    git(r, &["add", "a"]);
+    fs::write(r.join("a"), "C").unwrap();
     mutate(r,json!({"operation":"createBranch","name":"review-only","startOid":"HEAD","switchAfter":false})).unwrap();
     assert_eq!(status(r)["head"]["name"], "main");
-    assert_eq!(
-        mutate(r, json!({"operation":"switch","branch":"review-only"}))
-            .unwrap_err()
-            .code,
-        "RESOURCE_BUSY"
-    );
-    assert_eq!(fs::read_to_string(r.join("a")).unwrap(), "B");
-    assert!(git(r, &["stash", "list"]).is_empty());
-    git(r, &["restore", "a"]);
+    mutate(r,json!({"operation":"createBranch","name":"switch-now","startOid":"HEAD","switchAfter":true})).unwrap();
+    assert_eq!(status(r)["head"]["name"], "switch-now");
     mutate(r, json!({"operation":"switch","branch":"review-only"})).unwrap();
     assert_eq!(status(r)["head"]["name"], "review-only");
+    assert_eq!(git(r, &["show", ":a"]), "B");
+    assert_eq!(fs::read_to_string(r.join("a")).unwrap(), "C");
+    assert!(git(r, &["stash", "list"]).is_empty());
+}
+
+#[test]
+fn fast_forward_restores_ignore_rules_without_removing_local_reports() {
+    let d = repo();
+    let r = d.path();
+    git(r, &["commit", "--allow-empty", "-m", "old release"]);
+    git(r, &["branch", "release"]);
+    git(r, &["remote", "add", "origin", "."]);
+    let reports = r.join("tests/.e2e");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(r.join("tests/.gitignore"), ".e2e/\n").unwrap();
+    git(r, &["add", "tests/.gitignore"]);
+    git(r, &["commit", "-m", "ignore local reports"]);
+    for i in 0..249 {
+        fs::write(reports.join(format!("{i}.json")), "{}").unwrap();
+    }
+    assert!(status(r)["files"].as_array().unwrap().is_empty());
+    let switched = mutate(r, json!({"operation":"switch","branch":"release"})).unwrap();
+    assert_eq!(switched["snapshot"]["files"].as_array().unwrap().len(), 249);
+    let pulled = mutate(r, json!({"operation":"pull","remote":"origin","branch":"main","strategy":"ffOnly"})).unwrap();
+    assert_eq!(pulled["snapshot"]["head"]["oid"], git(r, &["rev-parse", "main"]));
+    assert!(pulled["snapshot"]["files"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_dir(&reports).unwrap().count(), 249);
+    assert_eq!(fs::read_to_string(reports.join("0.json")).unwrap(), "{}");
+}
+
+#[test]
+fn git_rejects_overwrites_and_reports_paths_without_auto_stashing() {
+    let d = repo();
+    let r = d.path();
+    fs::write(r.join("tracked.txt"), "base").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "base"]);
+    git(r, &["switch", "-c", "other"]);
+    fs::write(r.join("tracked.txt"), "incoming").unwrap();
+    fs::write(r.join("new file.txt"), "incoming").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "incoming"]);
+    git(r, &["switch", "main"]);
+    let before = git(r, &["rev-parse", "HEAD"]);
+    fs::write(r.join("new file.txt"), "local").unwrap();
+    let error = mutate(r, json!({"operation":"switch","branch":"other"})).unwrap_err();
+    assert!(error.message.contains("new file.txt"), "{error:?}");
+    assert_eq!(status(r)["head"]["name"], "main");
+    assert_eq!(fs::read_to_string(r.join("new file.txt")).unwrap(), "local");
+
+    fs::remove_file(r.join("new file.txt")).unwrap();
+    fs::write(r.join("tracked.txt"), "local").unwrap();
+    git(r, &["remote", "add", "origin", "."]);
+    git(r, &["config", "merge.autoStash", "true"]);
+    let error = mutate(r, json!({"operation":"pull","remote":"origin","branch":"other","strategy":"ffOnly"})).unwrap_err();
+    assert!(error.message.contains("tracked.txt"), "{error:?}");
+    assert_eq!(git(r, &["rev-parse", "HEAD"]), before);
+    assert_eq!(fs::read_to_string(r.join("tracked.txt")).unwrap(), "local");
+    assert!(git(r, &["stash", "list"]).is_empty());
 }
 
 #[test]

@@ -11,6 +11,27 @@ impl Fixture{
     fn command(&self,method:&str,params:Value)->Result<Value,horizon_host::HostError>{files::dispatch(self.state.clone(),self.call(method,params))}
 }
 
+#[test]fn corrupt_backup_index_does_not_block_saving_or_version_history(){
+    let f=Fixture::new();let file=f.file("notes.txt","before");let opened=f.open(&file);let meta=&opened["meta"];
+    let dir=f._data.path().join("save-backups");fs::create_dir_all(&dir).unwrap();fs::write(dir.join("broken.json"),"{").unwrap();
+    f.command("document_save",json!({"documentId":meta["documentId"],"editorRevision":1,"expectedDiskRevision":meta["baseDiskRevision"],"text":"after","encoding":"utf8","eol":"lf"})).unwrap();
+    let versions=f.command("document_versions",json!({"documentId":meta["documentId"]})).unwrap();
+    assert_eq!(versions["items"].as_array().unwrap().len(),1);
+    assert_eq!(fs::read_to_string(f.project_dir.path().join("notes.txt")).unwrap(),"after");
+}
+
+#[test]fn rename_keeps_dirty_descendants_and_project_root_in_place(){
+    let f=Fixture::new();let file=f.file("dir/notes.txt","before");let opened=f.open(&file);
+    f.command("document_mark_dirty",json!({"documentId":opened["meta"]["documentId"],"editorRevision":1,"dirty":true})).unwrap();
+    for (dir,code) in [("dir","RESOURCE_BUSY"),("","PERMISSION_DENIED")] {
+        let path=f.project_dir.path().join(dir).canonicalize().unwrap();
+        let folder=f.state.file_ref(&f.project,&path).unwrap();
+        let err=f.command("file_rename",json!({"entryId":folder["fileId"],"newName":"other","expectedRevision":files::disk_revision(&path).unwrap()})).unwrap_err();
+        assert_eq!(err.code,code);
+    }
+    assert!(f.project_dir.path().join("dir/notes.txt").exists());
+}
+
 #[test]fn save_is_conditional_and_preserves_bom_eol(){
     let f=Fixture::new();let file=f.file("hello.txt",b"\xef\xbb\xbfhello\r\n");let opened=f.open(&file);let meta=&opened["meta"];
     let saved=f.command("document_save",json!({"documentId":meta["documentId"],"editorRevision":1,"expectedDiskRevision":meta["baseDiskRevision"],"text":"你好\n","encoding":"utf8bom","eol":"crlf"})).unwrap();
@@ -65,7 +86,72 @@ impl Fixture{
     assert_eq!(f.state.document_meta(meta["documentId"].as_str().unwrap()).unwrap()["baseDiskRevision"],meta["baseDiskRevision"]);
 }
 
-#[test]fn rename_does_not_overwrite_collision(){let f=Fixture::new();let a=f.file("a.txt","a");f.file("b.txt","b");let rev=files::disk_revision(&f.project_dir.path().join("a.txt")).unwrap();assert!(f.command("file_rename",json!({"entryId":a["fileId"],"newName":"b.txt","expectedRevision":rev})).is_err());assert_eq!(fs::read_to_string(f.project_dir.path().join("b.txt")).unwrap(),"b");}
+#[test]
+fn rename_distinguishes_an_existing_file_from_a_deleted_open_destination() {
+    let f = Fixture::new();
+    let a = f.file("a.txt", "a");
+    let b = f.file("b.txt", "b");
+    let rename = || f.command("file_rename", json!({
+        "entryId":a["fileId"], "newName":"b.txt",
+        "expectedRevision":files::disk_revision(&f.project_dir.path().join("a.txt")).unwrap()
+    }));
+    assert_eq!(rename().unwrap_err().code, "FILE_LOCKED");
+    f.open(&b);
+    let error = rename().unwrap_err();
+    assert_eq!(error.code, "FILE_LOCKED");
+    assert!(error.message.contains("同名"));
+    let dest = f.project_dir.path().join("b.txt");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "b");
+    fs::remove_file(&dest).unwrap();
+    assert_eq!(rename().unwrap_err().code, "RESOURCE_BUSY");
+    assert!(!dest.exists());
+}
+
+#[test]
+fn folder_rename_blocks_only_drafts_whose_id_would_be_displaced() {
+    let f = Fixture::new();
+    f.file("new/note.txt", "before");
+    let dir = f.project_dir.path().join("new");
+    let folder = f.state.file_ref(&f.project, &dir).unwrap();
+    let old = f.file("old/note.txt", "old");
+    let unrelated = f.file("old/other.txt", "other");
+    fs::remove_dir_all(f.project_dir.path().join("old")).unwrap();
+    let rename = |draft: &Value| f.command("file_rename", json!({
+        "entryId":folder["fileId"], "newName":"old", "recoveryFileIds":[draft["fileId"]],
+        "expectedRevision":files::disk_revision(&dir).unwrap()
+    }));
+    assert_eq!(rename(&old).unwrap_err().code, "RESOURCE_BUSY");
+    let result = rename(&unrelated).unwrap();
+    assert_eq!(result["displacedEntryIds"], json!([old["fileId"]]));
+    assert!(f.state.registered_file_ref(&f.project, unrelated["fileId"].as_str().unwrap()).is_ok());
+}
+
+#[test]
+fn rename_retires_only_displaced_session_entries_across_restart() {
+    let f = Fixture::new();
+    let a = f.file("a.txt", "a");
+    let b = f.file("b.txt", "b");
+    let other = f.file("sub/b.txt", "other");
+    projects::dispatch(f.state.clone(), f.call("session_update", json!({
+        "tabs":[{"fileId":a["fileId"]},{"fileId":b["fileId"]},{"fileId":other["fileId"]}],
+        "activeFileId":a["fileId"]
+    }))).unwrap();
+    f.open(&a);
+    fs::remove_file(f.project_dir.path().join("b.txt")).unwrap();
+    let result = f.command("file_rename", json!({
+        "entryId":a["fileId"],"newName":"b.txt",
+        "expectedRevision":files::disk_revision(&f.project_dir.path().join("a.txt")).unwrap()
+    })).unwrap();
+    assert_eq!(result["displacedEntryIds"], json!([b["fileId"]]));
+    assert_eq!(result["file"]["fileId"], a["fileId"]);
+    let restored = Arc::new(HostState::new(f._data.path().into()).unwrap());
+    for state in [f.state.clone(), restored] {
+        let session = projects::dispatch(state.clone(), f.call("session_get", json!({}))).unwrap();
+        assert_eq!(session["tabs"], json!([{"fileId":a["fileId"]},{"fileId":other["fileId"]}]));
+        assert_eq!(session["activeFileId"], a["fileId"]);
+        projects::dispatch(state, f.call("session_update", json!({"tabs":session["tabs"]}))).unwrap();
+    }
+}
 
 #[cfg(target_os="macos")]
 #[test]fn file_trash_uses_native_trash_without_finder(){
@@ -84,6 +170,7 @@ impl Fixture{
     let restarted=Arc::new(HostState::new(f._data.path().into()).unwrap());let recovery=files::dispatch(restarted,f.call("recovery_read",json!({"checkpointId":meta["documentId"]}))).unwrap();assert_eq!(recovery["text"],"崩溃前草稿");assert_eq!(fs::read_to_string(f.project_dir.path().join("draft.md")).unwrap(),"disk");
 }
 
+#[cfg(unix)]
 #[test]fn non_utf8_paths_are_lossless_and_project_ids_are_scoped(){
     use std::os::unix::ffi::OsStringExt;
     let f=Fixture::new();let name=std::ffi::OsString::from_vec(vec![b'a',0xff,b'.',b't']);let path=f.project_dir.path().join(name);
@@ -93,6 +180,7 @@ impl Fixture{
     let listing=f.command("directory_list",json!({"directoryId":null})).unwrap();assert_eq!(listing["entries"][0]["nativeNameLossless"],false);
 }
 
+#[cfg(unix)]
 #[test]fn project_symlink_cannot_escape(){
     let f=Fixture::new();let outside=tempfile::tempdir().unwrap();fs::write(outside.path().join("secret"),"outside").unwrap();std::os::unix::fs::symlink(outside.path().join("secret"),f.project_dir.path().join("link")).unwrap();let file=f.state.file_ref(&f.project,&f.project_dir.path().join("link")).unwrap();assert_eq!(f.state.resolve_file(&f.project,file["fileId"].as_str().unwrap()).unwrap_err().code,"PERMISSION_DENIED");
 }
@@ -155,7 +243,7 @@ impl Fixture{
 
 #[test]fn diagnostic_export_writes_anonymous_editor_samples_and_native_measurement(){
     let f=Fixture::new();let output=tempfile::tempdir().unwrap();let token=f.state.register_selection(output.path().into());
-    let sample=json!({"id":7,"cache":"warm","startedAtMs":1_793_385_000_000u64,"durationMs":12.25,"languageReadyMs":4.5,"highlightReadyMs":18.75,"byteLength":204800,"editorRevision":3,"viewId":2,"language":"tsx"});
+    let sample=json!({"id":7,"cache":"warm","startedAtMs":1_793_385_000_000u64,"durationMs":12.25,"languageReadyMs":4.5,"highlightReadyMs":18.75,"byteLength":204800,"editorRevision":3,"viewId":2,"language":"typescript"});
     let mut call=f.call("data_export",json!({"categories":["diagnostics"],"destinationSelectionToken":token,"name":"diagnostics.json","frontendDiagnostics":{"editor":{"schemaVersion":1,"viewCount":1,"openP95Ms":12.25,"opens":[sample]}}}));call.scope=json!({"kind":"app"});
     let receipt=settings::dispatch(f.state.clone(),call).unwrap();let bytes=fs::read(output.path().join("diagnostics.json")).unwrap();assert_eq!(receipt["bytesWritten"],bytes.len().to_string());let exported:Value=serde_json::from_slice(&bytes).unwrap();let editor=&exported["diagnostics"]["frontend"]["editor"];
     assert_eq!(editor["opens"],json!([sample]));assert_eq!(editor["openP95Ms"],12.25);assert!(editor["measurement"].as_str().unwrap().ends_with("Pixel paint is not directly observed."));
@@ -173,7 +261,7 @@ impl Fixture{
     let f=Fixture::new();let file=f.file("private-source.txt","do not export document text");f.open(&file);
     f.state.subscriptions.lock().unwrap().insert("private-subscription".into(),state::Subscription{request_id:"private-request".into(),scope:json!({"kind":"project","projectId":f.project}),topics:vec!["horizon.document.v1".into()],channel:tauri::ipc::Channel::new(|_|Ok(())),seq:0});
     for(task_id,terminal)in [("private-active",None),("private-completed",Some(json!({"state":"succeeded"})))]{f.state.tasks.lock().unwrap().insert(task_id.into(),state::TaskRecord{id:task_id.into(),call:f.call("search_start",json!({"query":"private-query"})),state:if terminal.is_some(){"succeeded"}else{"running"}.into(),cancelled:false,seq:0,ack:0,events:Default::default(),ring_bytes:0,channel:None,terminal,updated:std::time::Instant::now()});}
-    f.state.cache_paths(&f.project,Arc::new(vec![f.project_dir.path().join("private-source.txt")]),false);f.state.search_results.lock().unwrap().insert("private-completed".into(),vec![json!({"lineText":"private-result"})]);f.state.idempotency.lock().unwrap().insert("private-idempotency".into(),state::IdempotencyRecord{digest:"private-digest".into(),result:json!({"text":"private-result"}),bytes:25,at:std::time::Instant::now()});f.state.plans.lock().unwrap().insert("private-plan".into(),json!({"text":"private-plan-content"}));
+    horizon_host::search::dispatch(f.state.clone(),f.call("path_query",json!({"query":"","warmup":true}))).unwrap();f.state.search_results.lock().unwrap().insert("private-completed".into(),vec![json!({"lineText":"private-result"})]);f.state.idempotency.lock().unwrap().insert("private-idempotency".into(),state::IdempotencyRecord{digest:"private-digest".into(),result:json!({"text":"private-result"}),bytes:25,at:std::time::Instant::now()});f.state.plans.lock().unwrap().insert("private-plan".into(),json!({"text":"private-plan-content"}));
     let output=tempfile::tempdir().unwrap();let token=f.state.register_selection(output.path().into());let mut call=f.call("data_export",json!({"categories":["diagnostics"],"destinationSelectionToken":token,"name":"counts.json"}));call.scope=json!({"kind":"app"});settings::dispatch(f.state.clone(),call).unwrap();let bytes=fs::read(output.path().join("counts.json")).unwrap();let exported:Value=serde_json::from_slice(&bytes).unwrap();let diagnostics=&exported["diagnostics"];
     assert_eq!(diagnostics["taskRecords"],json!({"total":2,"active":1,"completedCached":1}));assert_eq!(diagnostics["subscriptions"],1);assert_eq!(diagnostics["openDocuments"],1);assert_eq!(diagnostics["watchers"],1);
     for field in ["pathSearchProjects","pathSearchPaths","searchResultTasks","searchResultItems","idempotencyEntries","operationPlans"]{assert_eq!(diagnostics["caches"][field],1,"{field}");}

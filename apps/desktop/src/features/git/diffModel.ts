@@ -24,13 +24,13 @@ export type FoldRow = {
   hiddenLines: number;
 };
 
-function textColumns(text: string) {
-  let columns = 0;
-  for (const character of text) {
-    if (character === '\t') columns += 4 - columns % 4;
-    else columns += character.codePointAt(0)! > 255 ? 2 : 1;
-  }
-  return columns;
+// Unchanged lines already describe both panes. Reuse them in the layout
+// instead of allocating a second row for every line before a distant change.
+class ContextLine implements DiffLine, DiffRow {
+  readonly kind = 'context';
+  constructor(readonly text: string, readonly oldLine: number, readonly newLine: number, readonly sourceIndex: number) {}
+  get oldText() { return this.text; }
+  get newText() { return this.text; }
 }
 
 type DiffModel = {
@@ -46,14 +46,12 @@ type DiffModel = {
 // advance that state; a page may end in the middle of a header or a source line.
 export class DiffParser {
   readonly model: DiffModel;
-  readonly maxColumns: { old: number; new: number };
   private position: { old: number; next: number; oldRemaining: number; newRemaining: number; change?: number };
   private fragment: string;
 
   constructor(previous?: DiffParser) {
     this.model = previous ? { ...previous.model, lines: previous.model.lines.slice() } :
       { lines: [], changes: 0, added: 0, removed: 0, oldLines: 0, newLines: 0 };
-    this.maxColumns = previous ? { ...previous.maxColumns } : { old: 0, new: 0 };
     this.position = previous ? { ...previous.position } : { old: 0, next: 0, oldRemaining: 0, newRemaining: 0 };
     this.fragment = previous?.fragment ?? '';
   }
@@ -87,11 +85,9 @@ export class DiffParser {
       if (!pos.oldRemaining && !pos.newRemaining) continue;
       const kind = line[0];
       if (kind !== ' ' && kind !== '-' && kind !== '+') continue;
-      const content = line.slice(1), width = textColumns(content);
-      if (kind !== '+') this.maxColumns.old = Math.max(this.maxColumns.old, width);
-      if (kind !== '-') this.maxColumns.new = Math.max(this.maxColumns.new, width);
+      const content = line.slice(1);
       if (kind === ' ') {
-        model.lines.push({ kind: 'context', text: content, oldLine: pos.old, newLine: pos.next });
+        model.lines.push(new ContextLine(content, pos.old, pos.next, model.lines.length));
         model.oldLines = Math.max(model.oldLines, pos.old++);
         model.newLines = Math.max(model.newLines, pos.next++);
         pos.oldRemaining--; pos.newRemaining--;
@@ -132,11 +128,17 @@ export function layoutDiffRows(lines: DiffLine[], split: boolean, previous?: Dif
   const rows = extend ? previous.rows.slice() : [];
   let group = extend && previous.group ? { ...previous.group } : undefined;
   for (let i = extend ? previous.count : 0; i < lines.length; i++) {
-    const line = lines[i], left = line.kind !== 'added', right = line.kind !== 'removed';
+    const line = lines[i], { changeIndex } = line;
+    if (line instanceof ContextLine && line.sourceIndex === i) {
+      rows.push(line);
+      group = undefined;
+      continue;
+    }
+    const left = line.kind !== 'added', right = line.kind !== 'removed';
     const row: DiffRow = { kind: line.kind, sourceIndex: i, oldLine: line.oldLine, newLine: line.newLine,
-      oldText: left ? line.text : undefined, newText: right ? line.text : undefined, changeIndex: line.changeIndex };
-    if (!split || line.changeIndex === undefined) { rows.push(row); group = undefined; continue; }
-    if (group?.id !== line.changeIndex) group = { id: line.changeIndex, start: rows.length, removed: 0, added: 0 };
+      oldText: left ? line.text : undefined, newText: right ? line.text : undefined, changeIndex };
+    if (!split || changeIndex === undefined) { rows.push(row); group = undefined; continue; }
+    if (group?.id !== changeIndex) group = { id: changeIndex, start: rows.length, removed: 0, added: 0 };
     const slot = group.start + (left ? group.removed++ : group.added++);
     const paired = rows[slot];
     if (paired) {

@@ -34,6 +34,6 @@ Run `npx vitest run packages/editor/src/store.test.ts` and `npm run desktop:chec
 
 Run `node packages/editor/tests/long-line-highlighting.mjs` for the Chromium typing benchmark and worker lifecycle checks. On macOS add `--webkit` to run the same cases in WKWebView. The timing covers synchronous editing. The test then waits for highlighting to finish before taking the next sample.
 
-Native GUI acceptance is tracked separately under `docs/verification/`; unit tests do not establish IME, accessibility, visual fidelity or desktop performance acceptance.
+Native GUI acceptance is tracked separately (historical evidence archives have been removed from the working tree); unit tests do not establish IME, accessibility, visual fidelity or desktop performance acceptance.
 
 `getEditorDiagnostics()` returns a bounded local history of real open intents and view lifetimes. `horizon:editor-timing` emits updates for the same measurement ID. `durationMs` is a visible-layout/rAF proxy; `languageReadyMs` is module readiness; `highlightReadyMs` waits for the viewport syntax tree and a visible frame. All durations share the open start. This does not directly observe pixel paint.

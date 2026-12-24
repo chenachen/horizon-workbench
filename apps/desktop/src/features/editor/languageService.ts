@@ -24,6 +24,8 @@ type Session = {
   transport: NativeLanguageTransport; ready: Promise<void>; restoring?: Promise<void>; closed: boolean; error?: Error;
 };
 
+// One LSP client owns the response channel for this WebView lifetime.
+const clientId = crypto.randomUUID();
 const sessions = new Map<string, Session>();
 const bindings = new Map<string, PendingBinding>();
 const generations = new Map<string, number>();
@@ -253,7 +255,7 @@ async function connect(buffer: EditorBuffer, choice: ServiceChoice, generation: 
   const reply = await invoke<Reply<Connection>>('horizon_subscribe', { call: {
     protocolVersion: 1, requestId: crypto.randomUUID(), method: 'language_server_connect',
     scope: { kind: 'project', projectId: buffer.projectId, projectEpoch: getProjectEpoch(buffer.projectId) },
-    params: { fileId: buffer.fileId, serverId: choice.definition.id, expectedRevision: choice.state.revision }, idempotencyKey: crypto.randomUUID(),
+    params: { clientId, fileId: buffer.fileId, serverId: choice.definition.id, expectedRevision: choice.state.revision }, idempotencyKey: crypto.randomUUID(),
   }, channel });
   if (!reply.ok) throw Object.assign(new Error(reply.error.message), { code: reply.error.code });
   info = reply.data;
@@ -398,6 +400,14 @@ export function normalizeDefinitions(result: Definition | DefinitionLink[] | nul
     unique.set(JSON.stringify([uri, range]), { uri, range });
   }
   return [...unique.values()];
+}
+
+// A context menu must not activate plugins or start a server just to check availability.
+export function canGoToDefinition(view: EditorView): boolean {
+  const context = [...views].find(item => item.view === view && !item.disposed);
+  if (!context || !nativeAvailable() || bindings.get(context.buffer.key)?.error || !chooseService(context.buffer)) return false;
+  const session = context.current?.session;
+  return !session || session.closed || !!session.client.serverCapabilities?.definitionProvider;
 }
 
 export async function getDefinitions(view: EditorView, pos = view.state.selection.main.head): Promise<DefinitionTarget[]> {

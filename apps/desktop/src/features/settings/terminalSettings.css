@@ -31,6 +31,10 @@
 .terminal-config-form textarea { resize: vertical; line-height: 1.55; }
 .terminal-config-form .wide { grid-column: 1 / -1; }
 .terminal-config-form .settings-button-row { justify-content: end; margin-top: 0; }
-@media (max-width: 670px) {
+@media (max-height: 620px) {
+  .terminal-config-form { padding: 10px; gap: 8px; }
+  .terminal-config-form label { gap: 3px; }
+}
+@media (max-width: 500px) {
   .terminal-config-form { grid-template-columns: minmax(0, 1fr); }
 }

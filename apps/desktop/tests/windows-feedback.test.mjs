@@ -4,12 +4,12 @@ import { pathName } from '../src/pathName.ts';
 import { projectAfterRemoval } from '../src/workspace.ts';
 
 for (const [path, expected] of [
-  [String.raw`D:\project\amzup-micro-app`, 'amzup-micro-app'],
-  ['D:\\project\\amzup-micro-app\\', 'amzup-micro-app'],
-  [String.raw`\\?\D:\project\amzup-micro-app-5`, 'amzup-micro-app-5'],
+  [String.raw`D:\project\sample-app`, 'sample-app'],
+  ['D:\\project\\sample-app\\', 'sample-app'],
+  [String.raw`\\?\D:\project\sample-app-5`, 'sample-app-5'],
   [String.raw`\\server\share\本地项目`, '本地项目'],
   ['/Users/dev/project/', 'project'],
-  ['D:/project/amzup-micro-app', 'amzup-micro-app'],
+  ['D:/project/sample-app', 'sample-app'],
   ['D:\\', 'D:'],
 ]) {
   test(`folder label: ${path}`, () => assert.equal(pathName(path), expected));

@@ -18,8 +18,15 @@ export interface ProjectSession {
   layout: { panels: Record<string, { visible: boolean; activeViewId: string | null }>; focusMode: boolean; focusRestore: Record<string, boolean> | null };
 }
 export interface Bootstrap { protocolVersion: 1; schemaHash: string; workspaces: Workspace[]; projects: Project[]; availableServices: string[]; activeProjectId?: string; activeWorkspaceId?: string }
+export function needsStopConfirmation(reviewed: StopPlan, current: StopPlan) {
+  return current.documents.some(doc => !reviewed.documents.some(previous =>
+    previous.documentId === doc.documentId && previous.editorRevision === doc.editorRevision
+    && previous.file.fileId === doc.file.fileId && previous.state === doc.state))
+    || current.resources.some(resource => !reviewed.resources.some(previous => previous.resourceId === resource.resourceId));
+}
+
 export interface StopPlan {
   planId: string; digest: string; planDigest?: string; dirtyDocuments: string[];
-  documents: Array<{ documentId: string; state: string; file: { projectId: string; fileId: string; displayPath: string } }>;
+  documents: Array<{ documentId: string; editorRevision: number; state: string; file: { projectId: string; fileId: string; displayPath: string } }>;
   resources: Array<{ resourceId: string; ownerExtensionId: string; kind: string; state: string; actions: string[]; projectId?: string; owner?: { projectId: string }; title?: string; pid?: number }>;
 }

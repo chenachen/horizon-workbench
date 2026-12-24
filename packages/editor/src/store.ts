@@ -4,7 +4,7 @@ import { beginEditorOpen } from './metrics';
 import { clampSelection, editorTextLength } from './selection';
 
 export type RestoreTicket = { readonly epoch: number; readonly generation: number };
-type OpenIntent = { fileId: string; preview: boolean; line?: number; column?: number };
+type OpenIntent = { fileId: string; preview: boolean; line?: number; column?: number; version: number };
 type PendingOpen = { ticket: RestoreTicket; intent?: OpenIntent; promise: Promise<EditorBuffer | undefined> };
 const fileAccessError = (error: unknown): FileAccessError => ({ code: typeof error === 'object' && error && 'code' in error ? String(error.code) : 'IO_ERROR', message: errorMessage(error) });
 
@@ -24,6 +24,7 @@ export class EditorStore {
   private diskComparisons = new WeakMap<DiskComparison, EditorBuffer>();
   private checkpoints = new Map<string, Promise<void>>();
   private opens = new Map<string, PendingOpen>();
+  private latestReload = new WeakMap<EditorBuffer, RestoreTicket>();
   private navigation = new Map<string, OpenIntent>();
   private draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private maxDraftTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -40,6 +41,14 @@ export class EditorStore {
   subscribeRekeys = (listener: (previousKey: string, buffer: EditorBuffer, preserveHistory: boolean) => void) => { this.rekeyListeners.add(listener); return () => { this.rekeyListeners.delete(listener); }; };
   getSnapshot = () => this.snapshot;
   getBuffer = (projectId: string, fileId: string) => this.buffers.get(bufferKey(projectId, fileId));
+  private nextNavigation(project: EditorProject) {
+    return project.navigationVersion = (project.navigationVersion ?? 0) + 1;
+  }
+  private selectFile(project: EditorProject, fileId: string, version = this.nextNavigation(project)) {
+    project.activeFileId = fileId;
+    project.activationVersion = version;
+    project.recentFileIds = [fileId, ...(project.recentFileIds ?? []).filter(id => id !== fileId)].slice(0, 100);
+  }
   getActive = (projectId = this.snapshot.activeProjectId ?? '') => { const file = this.projects.get(projectId)?.activeFileId; return file ? this.getBuffer(projectId, file) : undefined; };
   getProjectLoadState = (projectId: string): 'restoring' | 'opening' | undefined => {
     const restoring = this.restoringSessions.get(projectId);
@@ -85,6 +94,7 @@ export class EditorStore {
     // The activation response carries paths and positions. Reuse the evicted-tab
     // path to defer reading every other document until it is selected.
     const activeAtStart = project.activeFileId, navigation = this.navigation.get(projectId);
+    const restoreVersion = this.nextNavigation(project);
     const tabOrder = new Set<string>();
     for (const tab of session.tabs) {
       const { fileId } = tab;
@@ -109,7 +119,7 @@ export class EditorStore {
       }
       if (!this.projectIsLive(projectId, ticket)) return;
       if (target && project.activeFileId === activeAtStart && this.navigation.get(projectId) === navigation && this.getBuffer(projectId, target)) {
-        project.activeFileId = target;
+        this.selectFile(project, target, restoreVersion);
       }
       project.restored = true; if (this.pendingSessions.get(projectId) === session) this.pendingSessions.delete(projectId);
     } finally {
@@ -122,11 +132,13 @@ export class EditorStore {
     if (!projectId || !this.projects.has(projectId) || this.detachedProjects.has(projectId)) return;
     const key = bufferKey(projectId, fileId), project = this.projects.get(projectId)!;
     const ticket = this.captureRestoreTicket(projectId, project.epoch)!;
-    const intent = options.activate === false ? undefined : { fileId, preview: !!options.preview, line: options.line, column: options.column };
-    if (intent) this.navigation.set(projectId, intent);
     let buffer = this.buffers.get(key);
     if (options.activate !== false) beginEditorOpen(projectId, fileId, buffer && !buffer.evicted && buffer.mode !== 'unavailable' ? 'warm' : 'cold');
     if (buffer && !buffer.evicted && buffer.mode !== 'unavailable') { if (!options.preview) buffer.preview = false; if (options.activate !== false) this.activate(fileId, projectId); if (options.line !== undefined) { buffer.reveal = { line: options.line, column: options.column ?? 0, nonce: Date.now() }; this.emit(); } return buffer; }
+    const intent = options.activate === false ? undefined : {
+      fileId, preview: !!options.preview, line: options.line, column: options.column, version: this.nextNavigation(project),
+    };
+    if (intent) this.navigation.set(projectId, intent);
     const existing = this.opens.get(key);
     if (existing && existing.ticket.epoch === ticket.epoch && existing.ticket.generation === ticket.generation) { if (intent) existing.intent = intent; return existing.promise; }
     if (buffer?.accessError) { buffer.loading = true; this.emit(); }
@@ -143,7 +155,7 @@ export class EditorStore {
         if (!this.projectIsLive(projectId, ticket)) return;
         if (activation()?.preview && (!buffer || (buffer.preview && this.buffers.get(key) === buffer))) {
           const previous = project.tabs.map(f => this.getBuffer(projectId, f)).find(b => b?.fileId !== fileId && b?.preview && !b.dirty && !b.saving);
-          if (previous) await this.close(previous.fileId, 'saved', projectId);
+          if (previous) await this.closeTab(previous.fileId, 'saved', projectId, true);
           if (!this.projectIsLive(projectId, ticket)) return;
         }
         // The tab may be closed while reading. Release the cold handle, unless
@@ -179,7 +191,8 @@ export class EditorStore {
         const location = pending?.intent ?? options;
         if (location.line !== undefined) buffer.reveal = { line: location.line, column: location.column ?? 0, nonce: Date.now() };
         this.buffers.set(key, buffer); if (!project.tabs.includes(fileId)) project.tabs.push(fileId);
-        if (activation()) project.activeFileId = fileId;
+        const active = activation();
+        if (active) this.selectFile(project, fileId, active.version);
         this.emit(null); this.persistSession(projectId); this.evictClean();
         return buffer;
       } catch (error) {
@@ -192,7 +205,8 @@ export class EditorStore {
         if (buffer) {
           if (file?.projectId === projectId && file.fileId === fileId && file.displayPath) buffer.path = file.displayPath;
           buffer.loading = false; buffer.accessError = fileAccessError(error);
-          if (activation()) project.activeFileId = fileId;
+          const active = activation();
+          if (active) { project.activeFileId = fileId; project.activationVersion = active.version; }
           this.emit(null); this.persistSession(projectId); return buffer;
         }
         this.reportError(error); return undefined;
@@ -215,9 +229,13 @@ export class EditorStore {
       return result.plan;
     } catch (error) { this.cancelFileRelocation(fileId, projectId); throw error; }
   };
+  setProposalPending(buffer: EditorBuffer, pending: boolean) {
+    buffer.proposalPending = pending;
+    this.emit();
+  }
   cancelFileRelocation = (fileId: string, projectId: string) => {
     const buffer = this.getBuffer(projectId, fileId);
-    if (buffer?.proposalPending) { buffer.proposalPending = false; this.emit(); }
+    if (buffer?.proposalPending) this.setProposalPending(buffer, false);
   };
   retryFileAccess = async (fileId: string, projectId: string): Promise<boolean> => {
     const buffer = this.getBuffer(projectId, fileId);
@@ -241,6 +259,7 @@ export class EditorStore {
     if (other && other !== buffer) throw new Error('选择的文件已在另一个标签中打开，请先处理并关闭那个标签。');
     try {
       const result = await this.transport.call<FileRelocationResult>('document_relocate_apply', { planId: plan.planId, digest: plan.digest, choice }, projectId);
+      this.clearDraftTimers(buffer.key);
       const previousKey = buffer.key;
       let next: EditorBuffer;
       if (choice === 'keepBuffer' && result.opened.mode === 'editor') {
@@ -253,7 +272,8 @@ export class EditorStore {
       next.error = undefined; next.accessError = undefined; next.checkpointError = undefined; next.proposalPending = false; buffer.proposalPending = false;
       this.buffers.delete(previousKey); this.buffers.set(next.key, next);
       project.tabs = project.tabs.map(id => id === fileId ? next.fileId : id);
-      if (project.activeFileId === fileId) project.activeFileId = next.fileId;
+      project.recentFileIds = project.recentFileIds?.filter(id => id !== fileId);
+      if (project.activeFileId === fileId) this.selectFile(project, next.fileId);
       this.rekeyListeners.forEach(listener => listener(previousKey, next, choice === 'keepBuffer'));
       this.emit(null); this.persistSession(projectId); await this.flushSessions(projectId);
       return next;
@@ -268,7 +288,18 @@ export class EditorStore {
       savedVersion: result.mode === 'editor' ? result.meta.editorRevision : 0, contentVersion: 0, selection: { anchor: 0, head: 0 }, scrollTop: 0,
       getText: () => text, cursor: result.mode === 'chunked' ? result.cursor : undefined, checkpointVersion: -1, lastUsed: Date.now() };
   }
-  activate = (fileId: string, projectId = this.snapshot.activeProjectId ?? '') => { const p = this.projects.get(projectId), b = this.getBuffer(projectId, fileId); if (!p || !b) return; if (b.evicted) { void this.openFile(fileId, { projectId, preview: b.preview }); return; } const intent = { fileId, preview: b.preview }; this.navigation.set(projectId, intent); const pending = this.opens.get(bufferKey(projectId, fileId)); if (pending) pending.intent = intent; beginEditorOpen(projectId, fileId, 'warm'); p.activeFileId = fileId; b.lastUsed = Date.now(); this.evictClean(); this.emit(); this.persistSession(projectId); };
+  activate = (fileId: string, projectId = this.snapshot.activeProjectId ?? '') => {
+    const p = this.projects.get(projectId), b = this.getBuffer(projectId, fileId);
+    if (!p || !b) return;
+    if (b.evicted) { void this.openFile(fileId, { projectId, preview: b.preview }); return; }
+    const intent = { fileId, preview: b.preview, version: this.nextNavigation(p) };
+    this.navigation.set(projectId, intent);
+    const pending = this.opens.get(bufferKey(projectId, fileId));
+    if (pending) pending.intent = intent;
+    beginEditorOpen(projectId, fileId, 'warm');
+    this.selectFile(p, fileId, intent.version);
+    b.lastUsed = Date.now(); this.evictClean(); this.emit(); this.persistSession(projectId);
+  };
   keep = (fileId: string, projectId = this.snapshot.activeProjectId ?? '') => { const pending = this.opens.get(bufferKey(projectId, fileId)); if (pending?.intent) pending.intent.preview = false; const b = this.getBuffer(projectId, fileId); if (b) { b.preview = false; this.emit(); this.persistSession(projectId); } };
   nextTab = (direction: 1 | -1, projectId = this.snapshot.activeProjectId ?? '') => { const project = this.projects.get(projectId); if (!project?.tabs.length) return; const index = Math.max(0, project.tabs.indexOf(project.activeFileId ?? '')); this.activate(project.tabs[(index + direction + project.tabs.length) % project.tabs.length], projectId); };
   moveTab = (fileId: string, direction: 1 | -1, projectId = this.snapshot.activeProjectId ?? '') => { const project = this.projects.get(projectId); if (!project) return; const index = project.tabs.indexOf(fileId), target = index + direction; if (index < 0 || target < 0 || target >= project.tabs.length) return; [project.tabs[index], project.tabs[target]] = [project.tabs[target], project.tabs[index]]; this.emit(); this.persistSession(projectId); };
@@ -290,7 +321,16 @@ export class EditorStore {
     }
     this.editListeners.forEach(listener => listener(b.key));
     if (wasDirty !== b.dirty) { this.emit(); if (!b.closing) void this.markDirty(b, b.dirty); }
-    if (!b.dirty) { for (const timers of [this.draftTimers, this.maxDraftTimers]) { const timer = timers.get(b.key); if (timer) clearTimeout(timer); timers.delete(b.key); } b.checkpointError = undefined; return; }
+    if (!b.dirty) { this.clearDraftTimers(b.key); b.checkpointError = undefined; return; }
+    this.scheduleCheckpoint(b);
+  };
+  private clearDraftTimers(key: string) {
+    for (const timers of [this.draftTimers, this.maxDraftTimers]) {
+      clearTimeout(timers.get(key));
+      timers.delete(key);
+    }
+  }
+  private scheduleCheckpoint(b: EditorBuffer) {
     const old = this.draftTimers.get(b.key); if (old) clearTimeout(old);
     this.draftTimers.set(b.key, setTimeout(() => { this.draftTimers.delete(b.key); void this.checkpoint(b).catch(this.reportError); }, 2000));
     if (!this.maxDraftTimers.has(b.key)) this.maxDraftTimers.set(b.key, setTimeout(() => { this.maxDraftTimers.delete(b.key); void this.checkpoint(b).catch(this.reportError); }, 10000));
@@ -352,7 +392,9 @@ export class EditorStore {
     finally { this.processingCloseQueue = false; }
   }
   cancelClose = () => { this.closeQueue = []; this.snapshot = { ...this.snapshot, pendingClose: null }; this.emit(); };
-  close = async (fileId: string, decision: 'saved' | 'discard', projectId = this.snapshot.activeProjectId ?? '') => {
+  close = (fileId: string, decision: 'saved' | 'discard', projectId = this.snapshot.activeProjectId ?? '') =>
+    this.closeTab(fileId, decision, projectId, false);
+  private async closeTab(fileId: string, decision: 'saved' | 'discard', projectId: string, replacingPreview: boolean) {
     const b = this.getBuffer(projectId, fileId), p = this.projects.get(projectId); if (!b || !p) return true;
     const ticket = this.captureRestoreTicket(projectId, p.epoch)!;
     const ownsBuffer = () => this.projectIsLive(projectId, ticket) && this.getBuffer(projectId, fileId) === b;
@@ -409,27 +451,56 @@ export class EditorStore {
       }
     }
     if (!ownsBuffer()) return false;
-    const i = p.tabs.indexOf(fileId); p.tabs = p.tabs.filter(f => f !== fileId); if (p.activeFileId === fileId) p.activeFileId = p.tabs[i] ?? p.tabs[i - 1] ?? null;
-    const timer = this.draftTimers.get(b.key); if (timer) clearTimeout(timer); this.draftTimers.delete(b.key);
-    const maxTimer = this.maxDraftTimers.get(b.key); if (maxTimer) clearTimeout(maxTimer); this.maxDraftTimers.delete(b.key);
+    const i = p.tabs.indexOf(fileId);
+    p.tabs = p.tabs.filter(f => f !== fileId);
+    if (p.activeFileId === fileId) {
+      p.activeFileId = p.tabs[i] ?? p.tabs[i - 1] ?? null;
+      if (!replacingPreview) p.activationVersion = this.nextNavigation(p);
+    }
+    this.clearDraftTimers(b.key);
     const pendingRead = this.opens.get(b.key);
     if (pendingRead) pendingRead.intent = undefined;
     this.buffers.delete(b.key); this.snapshot = { ...this.snapshot, pendingClose: null };
     if (this.closeQueue[0]?.projectId === projectId && this.closeQueue[0]?.fileId === fileId) this.closeQueue.shift();
-    this.emit(); this.persistSession(projectId); if (this.closeQueue.length && !this.processingCloseQueue) void this.advanceCloseQueue(); return true;
-  };
+    // openFile publishes the replacement (or the final state on cancellation).
+    // Publishing the temporary neighbour here would load it and reveal it in the tree.
+    if (!replacingPreview) this.emit();
+    this.persistSession(projectId);
+    if (this.closeQueue.length && !this.processingCloseQueue) void this.advanceCloseQueue();
+    return true;
+  }
   reload = async (fileId: string, discardLocal: boolean, projectId = this.snapshot.activeProjectId ?? '') => {
-    const b = this.getBuffer(projectId, fileId); if (!b?.meta || b.closing || (b.dirty && !discardLocal)) return;
-    const version = b.version;
+    const b = this.getBuffer(projectId, fileId), project = this.projects.get(projectId);
+    if (!b?.meta || !project || (b.dirty && !discardLocal)) return;
+    const ticket = this.captureRestoreTicket(projectId, project.epoch)!;
+    const idle = () => !b.closing && !b.saving && !b.proposalPending && !b.composing;
+    if (!idle() || !this.projectIsLive(projectId, ticket)) return;
+    // Two change events can both read the same buffer. Only the latest read
+    // may replace it, even when the earlier response arrives first.
+    this.latestReload.set(b, ticket);
+    const ownsBuffer = () => this.latestReload.get(b) === ticket && this.projectIsLive(projectId, ticket) && this.buffers.get(b.key) === b;
+    const version = b.version, documentId = b.meta.documentId;
+    const canReload = () => ownsBuffer() && b.version === version && idle();
     try {
-      if (b.dirty) await this.transport.call('document_mark_dirty', { documentId: b.meta.documentId, editorRevision: b.version, dirty: true }, projectId);
-      const stat = await this.transport.call<{ revision: NonNullable<EditorBuffer['revision']> }>('file_stat', { fileId }, projectId);
-      if (b.version !== version || b.composing) return;
-      const result = await this.transport.call<OpenDocument>('document_reload', { documentId: b.meta.documentId, expectedEditorRevision: version, expectedDiskRevision: stat.revision, discardLocal }, projectId);
-      if (b.version !== version) { b.conflict = true; await this.transport.call('document_mark_dirty', { documentId: b.meta.documentId, editorRevision: b.version, dirty: true }, projectId); this.emit(); return; }
+      if (b.dirty) await this.transport.call('document_mark_dirty', { documentId, editorRevision: version, dirty: true }, projectId);
+      if (!canReload()) return;
+      const stat = await this.transport.call<{ revision: DiskRevision }>('file_stat', { fileId }, projectId);
+      if (!canReload()) return;
+      // The host reuses documentId. Finish the old draft before reload removes it.
+      this.clearDraftTimers(b.key);
+      await this.checkpoints.get(b.key);
+      if (!canReload()) return;
+      const result = await this.transport.call<OpenDocument>('document_reload', { documentId, expectedEditorRevision: version, expectedDiskRevision: stat.revision, discardLocal }, projectId);
+      if (!ownsBuffer()) return;
+      if (b.version !== version) { b.conflict = true; await this.markDirty(b, true); this.emit(); return; }
       const fresh = this.fromOpen(projectId, fileId, result, b.preview); fresh.selection = clampSelection(b.selection, editorTextLength(fresh.getText())); fresh.scrollTop = b.scrollTop; fresh.contentVersion = b.contentVersion + 1;
       this.buffers.set(b.key, fresh); this.emit();
-    } catch (error) { b.error = errorMessage(error); b.accessError = fileAccessError(error); b.conflict = b.dirty; this.emit(); }
+    } catch (error) {
+      if (!ownsBuffer()) return;
+      b.error = errorMessage(error); b.accessError = fileAccessError(error); b.conflict = b.dirty; this.emit();
+    } finally {
+      if (ownsBuffer() && b.dirty && b.checkpointVersion !== b.version && !this.draftTimers.has(b.key)) this.scheduleCheckpoint(b);
+    }
   };
   externalChanged = async (projectId: string, entityId?: string) => { for (const b of this.buffers.values()) {
     if (b.projectId !== projectId || (entityId && entityId !== projectId && b.fileId !== entityId && b.meta?.documentId !== entityId) || b.closing || b.saving || b.proposalPending || !b.meta || b.evicted) continue;
@@ -468,9 +539,52 @@ export class EditorStore {
     if (checkpointId !== b.checkpointId) await this.transport.call('recovery_resolve', { checkpointId, replacementDocumentId: b.meta.documentId }, projectId);
   };
   setExpanded = (projectId: string, id: string, expanded: boolean) => { const p = this.projects.get(projectId); if (!p) return; if (expanded) p.expanded.add(id); else p.expanded.delete(id); this.persistSession(projectId); };
+  collapseFolders = (projectId: string) => {
+    const project = this.projects.get(projectId);
+    if (!project?.expanded.size) return;
+    project.expanded.clear();
+    this.persistSession(projectId);
+  };
   setSearchDraft = (projectId: string, text: string) => { const p = this.projects.get(projectId); if (p) { p.searchDraft = text; this.persistSession(projectId); } };
   rename = (projectId: string, fileId: string, path: string) => { const b = this.getBuffer(projectId, fileId); if (b) { b.path = path; if (b.meta) b.meta.file.displayPath = path; this.emit(); } };
-  renamePath = (projectId: string, oldPath: string, newPath: string) => { for (const b of this.buffers.values()) if (b.projectId === projectId && (b.path === oldPath || b.path.startsWith(`${oldPath}/`))) { b.path = newPath + b.path.slice(oldPath.length); if (b.meta) b.meta.file.displayPath = b.path; } this.emit(); };
+  renamePath = (projectId: string, oldPath: string, newPath: string, displacedEntryIds: string[] = [], separator = '/') => {
+    const project = this.projects.get(projectId);
+    if (!project) return;
+    const renamed = (path: string) => path === oldPath || path.startsWith(oldPath + separator)
+      ? newPath + path.slice(oldPath.length) : path;
+    const displaced = new Set(displacedEntryIds);
+    for (const b of this.buffers.values()) {
+      if (b.projectId !== projectId) continue;
+      const path = renamed(b.path);
+      if (path === b.path) continue;
+      b.path = path;
+      if (b.meta) b.meta.file.displayPath = path;
+    }
+    // The file tree can be used before the editor plugin is activated.
+    const pending = this.pendingSessions.get(projectId);
+    if (pending) {
+      pending.tabs = pending.tabs.filter(tab => !displaced.has(tab.fileId));
+      for (const tab of pending.tabs) if (tab.displayPath) tab.displayPath = renamed(tab.displayPath);
+      if (pending.activeFileId && displaced.has(pending.activeFileId)) pending.activeFileId = null;
+    }
+    if (displaced.size) {
+      // The host rejects collisions with open documents. Restored tabs may
+      // still reference a retired ID without ever having opened a document.
+      for (const id of displaced) {
+        project.expanded.delete(id);
+        const b = this.getBuffer(projectId, id);
+        if (b && !b.meta && !b.dirty && !b.recoveryPending) this.buffers.delete(b.key);
+      }
+      project.tabs = project.tabs.filter(id => this.getBuffer(projectId, id));
+      project.recentFileIds = project.recentFileIds?.filter(id => !displaced.has(id));
+      if (project.activeFileId && !project.tabs.includes(project.activeFileId)) {
+        project.activeFileId = project.tabs[0] ?? null;
+        project.activationVersion = this.nextNavigation(project);
+      }
+      this.persistSession(projectId);
+    }
+    this.emit();
+  };
   private persistSession(projectId: string) {
     if (this.restoringSessions.has(projectId) || this.detachedProjects.has(projectId)) return;
     const old = this.sessionTimers.get(projectId); if (old) clearTimeout(old);
@@ -494,7 +608,7 @@ export class EditorStore {
     let count = clean.length, bytes = clean.reduce((total, b) => total + Number(b.meta?.baseDiskRevision.byteLength ?? 0), 0);
     for (const b of clean) { if (count <= this.cleanLimit && bytes <= this.cleanBytesLimit) break; if (b === active) continue; b.getText = () => ''; b.contentIdentity = undefined; b.savedContentIdentity = undefined; b.evicted = true; bytes -= Number(b.meta?.baseDiskRevision.byteLength ?? 0); count--; }
   }
-  disposeProject = async (projectId?: string) => { await this.flushDrafts(projectId); for (const b of this.buffers.values()) { if (projectId && b.projectId !== projectId) continue; if (b.dirty) { const text = b.getText(); b.getText = () => text; } else { b.getText = () => ''; b.evicted = true; } for (const timers of [this.draftTimers, this.maxDraftTimers]) { const timer = timers.get(b.key); if (timer) clearTimeout(timer); timers.delete(b.key); } } this.emit(); };
+  disposeProject = async (projectId?: string) => { await this.flushDrafts(projectId); for (const b of this.buffers.values()) { if (projectId && b.projectId !== projectId) continue; if (b.dirty) { const text = b.getText(); b.getText = () => text; } else { b.getText = () => ''; b.evicted = true; } this.clearDraftTimers(b.key); } this.emit(); };
   /** Call only after the host has resolved its stop plan and released document IDs. */
   hostClosedProject = (projectId?: string, decision: 'retainCheckpoint' | 'discard' = 'retainCheckpoint') => {
     for (const id of projectId ? [projectId] : this.projects.keys()) {
@@ -505,7 +619,7 @@ export class EditorStore {
     }
     for (const b of this.buffers.values()) {
       if (projectId && b.projectId !== projectId) continue;
-      for (const timers of [this.draftTimers, this.maxDraftTimers]) { const timer = timers.get(b.key); if (timer) clearTimeout(timer); timers.delete(b.key); }
+      this.clearDraftTimers(b.key);
       if (b.dirty && decision === 'retainCheckpoint' && !b.checkpointId) { b.error = '宿主已停止，但缺少恢复草稿回执；当前文本已保留。'; continue; }
       b.recoveryPending = decision === 'retainCheckpoint' && (b.dirty || b.recoveryPending === true);
       b.getText = () => ''; b.contentIdentity = undefined; b.savedContentIdentity = undefined; b.evicted = true; b.saving = false; b.composing = false; b.dirty = false; b.meta = undefined;

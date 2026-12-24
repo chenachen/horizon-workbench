@@ -1,4 +1,4 @@
-import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
 export interface HorizonErrorData {
@@ -34,6 +34,9 @@ const projectEpochs = new Map<string, number>();
 export function setProjectEpoch(projectId: string, epoch: number) { projectEpochs.set(projectId, epoch); }
 export function getProjectEpoch(projectId: string) { return projectEpochs.get(projectId) ?? 1; }
 export const nativeAvailable = () => isTauri();
+export function wallpaperUrl(token: string, thumbnail = false) {
+  return convertFileSrc(thumbnail ? `thumb-${token}` : token, 'horizon-wallpaper');
+}
 function request(method: string, params: unknown, projectId?: string) {
   return { protocolVersion: 1, requestId: crypto.randomUUID(), method,
     scope: projectId ? { kind: 'project', projectId, projectEpoch: getProjectEpoch(projectId) } : { kind: 'app' },

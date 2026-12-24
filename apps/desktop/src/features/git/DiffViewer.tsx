@@ -1,24 +1,29 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Columns2, FileCode2, FoldVertical, List, Minus, Plus, UnfoldVertical, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Plus } from 'lucide-react';
 import { call, errorMessage, start, subscribe, type TaskHandle } from '../../bridge';
 import { usePluginEnabled } from '../plugins/service';
 import { useSettings } from '../settings/AppearanceProvider';
 import { GitModal } from './Modal';
 import { DirtyStageDialog, dirtyFiles } from './DirtyStageDialog';
-import { stageDiff, useGitWrite } from './write';
+import { stageDiff, useGitWriteLocked } from './write';
 import { FullFileDiff, type FullFileDiffHandle } from './FullFileDiff';
+import { DiffHeader } from './DiffHeader';
 import { DiffParser } from './diffModel';
-import type { DiffSelection, GitDiff, GitSnapshot } from './types';
+import { reviewKey } from './reviewTabs';
+import { clearPreviews, forgetPreview, previewToken, rememberPreview, useDiffPreview } from './diffPreviews';
+import type { DiffBase, DiffSelection, GitDiff, GitSnapshot } from './types';
 
-const SOURCE: Record<string, [string, string]> = { indexToWorktree: ['暂存区', '磁盘文件'], headToIndex: ['HEAD', '暂存区'], commitToParent: ['父提交', '所选提交'] };
+const SOURCE: Record<DiffBase, [string, string]> = { indexToWorktree: ['暂存区', '磁盘文件'], headToIndex: ['HEAD', '暂存区'], commitToParent: ['父提交', '所选提交'] };
 type PatchPage = { patch: string; nextCursor: string | null };
 
-export type DiffSelectionProps = { projectId: string; selection: DiffSelection; snapshot: GitSnapshot; onClose(): void; onRefreshSnapshot?: (snapshot: GitSnapshot) => void; onOpenFile?: (file: DiffSelection['file']) => void };
-export function DiffViewer(props: DiffSelectionProps) { return <GitModal title={props.selection.file.displayPath} wide onClose={props.onClose}><GitDiffSurface {...props} /></GitModal>; }
+export type DiffSelectionProps = { projectId: string; selection: DiffSelection; snapshot: GitSnapshot; onClose(): void; onRefreshSnapshot?: (snapshot: GitSnapshot) => void; onSelectDiff?: (selection: DiffSelection) => void; onOpenFile?: (file: DiffSelection['file']) => void };
+export function DiffViewer(props: DiffSelectionProps) { return <GitModal title={props.selection.file.displayPath} wide hideHeader onClose={props.onClose}><GitDiffSurface {...props} /></GitModal>; }
 type DiffViewState = {
   key: string;
+  fileToken?: string;
   diff: GitDiff | null;
-  parser: DiffParser;
+  parser?: DiffParser;
+  navigation?: { index: number };
   nextCursor: string | null;
   paging: boolean;
   loading: boolean;
@@ -27,31 +32,54 @@ type DiffViewState = {
   contextNotice: string;
 };
 const EMPTY_VIEW: DiffViewState = {
-  key: '', diff: null, parser: new DiffParser(), nextCursor: null, paging: false,
+  key: '', diff: null, nextCursor: null, paging: false,
   loading: true, error: '', stale: false, contextNotice: '',
 };
 
-export function GitDiffSurface({ projectId, selection: requestedSelection, snapshot, onClose, onOpenFile, onRefreshSnapshot }: DiffSelectionProps) {
+export function GitDiffSurface({ projectId, selection: requestedSelection, snapshot, onClose, onOpenFile, onSelectDiff, onRefreshSnapshot }: DiffSelectionProps) {
   const enabled = usePluginEnabled('horizon.git', projectId);
-  const requestedKey = JSON.stringify([projectId, snapshot.repoId, requestedSelection.file.fileId, requestedSelection.base, requestedSelection.commitOid, requestedSelection.parentOid, requestedSelection.originalPath]);
+  const requestedKey = reviewKey(projectId, snapshot.repoId, requestedSelection);
   const [historyFile, setHistoryFile] = useState<{ key: string; fileId: string } | null>(null);
   const historyItem = historyFile?.key === requestedKey ? requestedSelection.commitFiles?.find(item => item.file.fileId === historyFile.fileId) : undefined;
-  const selection = historyItem ? { ...requestedSelection, ...historyItem } : requestedSelection;
-  const selectionKey = JSON.stringify([projectId, snapshot.repoId, selection.file.fileId, selection.base, selection.commitOid, selection.parentOid, selection.originalPath]);
+  const selectHistoryItem = (item: NonNullable<DiffSelection['commitFiles']>[number]) => ({
+    ...requestedSelection, file: item.file, originalPath: item.originalPath,
+  });
+  const selection = historyItem ? selectHistoryItem(historyItem) : requestedSelection;
+  const selectionKey = historyItem ? reviewKey(projectId, snapshot.repoId, selection) : requestedKey;
   const [view, setView] = useState<DiffViewState>(EMPTY_VIEW);
   const current = view.key === selectionKey ? view : EMPTY_VIEW;
   const { diff, nextCursor, paging, loading, error, stale, contextNotice } = current;
-  const { model, maxColumns } = useMemo(() => current.parser.visible(), [current.parser]);
+  const selectedStatus = useMemo(() => snapshot.files.find(item => item.file.fileId === selection.file.fileId), [snapshot.files, selection.file.fileId]);
+  const reliable = !snapshot.truncated && selectedStatus?.kind !== 'unmerged';
+  const hasIndex = !!selectedStatus && !['.', ' ', '?'].includes(selectedStatus.index);
+  const hasDisk = !!selectedStatus && !['.', ' '].includes(selectedStatus.worktree);
+  const indexSide = selection.base === 'headToIndex';
+  const canToggleStage = reliable && (indexSide ? hasIndex : hasDisk);
+  const sameFile = reliable && !!current.fileToken && current.fileToken === selectedStatus?.fileToken;
+  const verified = !!diff && (diff.repoToken === snapshot.repoToken || sameFile);
+  const reviewedOnly = selection.base !== 'commitToParent' && reliable && !canToggleStage && !!diff && diff.repoToken !== snapshot.repoToken;
+  const fileVersion = reliable && selection.base !== 'commitToParent' ? previewToken(selectedStatus) : undefined;
+  const preview = useDiffPreview(selectionKey, fileVersion ?? snapshot.repoToken, enabled && loading && !diff && !stale);
+  const visibleDiff = diff ?? preview;
+  // A verified first page normally has exactly the preview text. Keep the same
+  // lines so CodeMirror doesn't rebuild decorations and syntax on confirmation.
+  const parsed = useMemo(() => {
+    if (current.parser) return current.parser;
+    const parser = new DiffParser();
+    if (visibleDiff?.patch) parser.append(visibleDiff.patch, !visibleDiff.nextCursor);
+    return parser;
+  }, [current.parser, visibleDiff?.patch, visibleDiff?.nextCursor]);
+  const { model } = useMemo(() => parsed.visible(), [parsed]);
   const fullFile = useRef<FullFileDiffHandle>(null);
   const [hideUnchanged, setHideUnchanged] = useState(false);
-  const [navigation, setNavigation] = useState({ key: '', index: 0 });
-  const activeChange = navigation.key === selectionKey ? Math.min(navigation.index, Math.max(0, model.changes - 1)) : 0;
+  const { navigation } = current;
+  const activeChange = Math.min(navigation?.index ?? 0, Math.max(0, model.changes - 1));
   useLayoutEffect(() => {
-    if (navigation.key === selectionKey) fullFile.current?.revealChange(navigation.index);
-  }, [navigation, selectionKey]);
+    if (navigation) fullFile.current?.revealChange(navigation.index);
+  }, [navigation]);
   const [staging, setStaging] = useState(false);
   const [confirmation, setConfirmation] = useState<{ key: string; repoToken: string } | null>(null);
-  const write = useGitWrite(projectId);
+  const writeLocked = useGitWriteLocked(projectId);
   const { settings, refresh: refreshSettings } = useSettings();
   const [split, setSplit] = useState(() => settings?.effective['git.diffView'] !== 'inline');
   const [savingMode, setSavingMode] = useState(false);
@@ -67,8 +95,8 @@ export function GitDiffSurface({ projectId, selection: requestedSelection, snaps
     try {
       const current = await call<{ revision: number }>('settings_get', {});
       await call('settings_patch', { scope: 'global', expectedRevision: current.revision, set: { 'git.diffView': next ? 'split' : 'inline' }, unset: [] });
-      await refreshSettings();
-      window.dispatchEvent(new Event('horizon:settings-changed'));
+      const refreshed = await refreshSettings();
+      window.dispatchEvent(new CustomEvent('horizon:settings-changed', { detail: { refreshedProject: refreshed ? null : undefined } }));
     } catch (cause) { setSplit(previous); updateView({ error: errorMessage(cause) }); }
     finally { savingModeRef.current = false; setSavingMode(false); }
   };
@@ -99,19 +127,38 @@ export function GitDiffSurface({ projectId, selection: requestedSelection, snaps
       return { ...retained, key: selectionKey, loading: true, paging: false, error: '', contextNotice: '', stale: retained.stale || changed };
     });
     try {
+      // During rapid navigation the cached text is already visible. Avoid
+      // spawning verification processes for files the user has passed over.
+      if (!fresh && preview && fileVersion) {
+        await new Promise(resolve => window.setTimeout(resolve, 70));
+        if (version !== request.current) return;
+      }
       const repository = fresh ? await call<GitSnapshot>('git_status', { refresh: true }, projectId) : snapshot;
       if (version !== request.current) return;
-      const handle = await start<GitDiff>('git_diff', { repoId: repository.repoId, fileId: selection.file.fileId, base: selection.base, fullContext: true, commitOid: selection.commitOid, parentOid: selection.parentOid, originalPath: selection.originalPath, expectedRepoToken: selection.base === 'commitToParent' ? undefined : repository.repoToken }, undefined, projectId);
+      const selected = fresh ? repository.files.find(f => f.file.fileId === selection.file.fileId) : selectedStatus;
+      const expectedFileToken = selection.base !== 'commitToParent' && !repository.truncated && !selection.originalPath
+        ? previewToken(selected) : undefined;
+      const handle = await start<GitDiff>('git_diff', {
+        repoId: repository.repoId, fileId: selection.file.fileId, base: selection.base, fullContext: true,
+        commitOid: selection.commitOid, parentOid: selection.parentOid, originalPath: selection.originalPath,
+        expectedRepoToken: selection.base === 'commitToParent' ? undefined : repository.repoToken, expectedFileToken,
+      }, undefined, projectId);
       if (version !== request.current) { void handle.cancel().catch(() => {}); return; }
       readTask.current = handle;
       const value = await handle.result;
       if (version !== request.current) return;
-      const parser = new DiffParser();
-      parser.append(value.patch ?? '', !value.nextCursor);
-      setView({ ...EMPTY_VIEW, key: selectionKey, diff: value, parser, nextCursor: value.nextCursor, loading: false });
+      const fileToken = selection.base !== 'commitToParent' && value.repoToken === repository.repoToken
+        ? selected?.fileToken : undefined;
+      setView({ ...EMPTY_VIEW, key: selectionKey, diff: value, fileToken, nextCursor: value.nextCursor, loading: false });
+      if (value.repoToken === repository.repoToken) {
+        rememberPreview(projectId, selectionKey, expectedFileToken ?? repository.repoToken, value);
+      }
       if (fresh) onRefreshSnapshot?.(repository);
     } catch (cause) {
-      if (version === request.current) updateView({ error: errorMessage(cause) });
+      if (version === request.current) {
+        forgetPreview(selectionKey);
+        updateView({ error: errorMessage(cause) });
+      }
     } finally {
       if (version === request.current) {
         readTask.current = null;
@@ -122,40 +169,67 @@ export function GitDiffSurface({ projectId, selection: requestedSelection, snaps
   const repoToken = selection.base === 'commitToParent' ? undefined : snapshot.repoToken;
   useEffect(() => {
     setConfirmation(null);
-    if (enabled) {
+    if (enabled && reviewedOnly) {
+      // The new status already proves this side is clean. Keep the reviewed
+      // version read-only instead of queueing a whole-file read behind the write.
+      setAddingContext(false);
+      updateView({ stale: true, loading: false, paging: false, error: '', contextNotice: '' });
+    } else if (enabled && sameFile && !loading && !error) {
+      // An unrelated write advanced the repository version. The viewed path,
+      // both Git blobs, modes and disk content still match the verified diff.
+      setAddingContext(false);
+      updateView({ stale: false, paging: false });
+    } else if (enabled) {
       const loaded = view.key === selectionKey && !view.loading && !view.stale && view.diff?.repoToken === snapshot.repoToken;
       if (!loaded) void load();
     }
-    else setView({ ...EMPTY_VIEW, key: selectionKey, loading: false });
+    else {
+      clearPreviews(projectId);
+      setView({ ...EMPTY_VIEW, key: selectionKey, loading: false });
+    }
     return () => { request.current++; pageRequest.current = null; void readTask.current?.cancel().catch(() => {}); readTask.current = null; void contextTask.current?.cancel().catch(() => {}); contextTask.current = null; };
   }, [enabled, selectionKey, repoToken]);
   useEffect(() => {
     if (!enabled || selection.base === 'commitToParent') return;
     let active = true;
     let close: (() => Promise<unknown>) | undefined;
-    void subscribe(['horizon.git.v1'], () => { if (active) updateView({ stale: true }); }, projectId)
+    void subscribe<{ entityRevision?: number }>(['horizon.git.v1'], event => {
+      if (!active || (event?.entityRevision ?? Infinity) <= snapshot.generation) return;
+      // Unrelated previews are keyed by their own file versions. The next
+      // snapshot will reject only entries whose index or disk content changed.
+      forgetPreview(selectionKey);
+      request.current++;
+      pageRequest.current = null;
+      void readTask.current?.cancel().catch(() => {});
+      void contextTask.current?.cancel().catch(() => {});
+      setAddingContext(false);
+      updateView({ stale: true, loading: false, paging: false });
+    }, projectId)
       .then(subscription => { if (active) close = subscription.close; else void subscription.close(); }).catch(() => {});
     return () => { active = false; void close?.(); };
-  }, [enabled, selectionKey]);
+  }, [enabled, selectionKey, snapshot.generation]);
   const remainingChanges = (parser: DiffParser) => !diff || diff.added === undefined || diff.removed === undefined ||
     parser.model.added < diff.added || parser.model.removed < diff.removed;
-  const readMore = async (goal: 'page' | 'next' | 'last' = 'page') => {
+  const readMore = async (goal: 'page' | 'first' | 'next' | 'last' = 'page') => {
     if (!enabled || !diff || !nextCursor || loading || pageRequest.current) return;
-    const ticket = Symbol(), parser = new DiffParser(current.parser);
+    const ticket = Symbol(), parser = new DiffParser(parsed);
     pageRequest.current = ticket;
     updateView({ paging: true, error: '' });
     const wanted = model.changes ? activeChange + 1 : 0;
     let cursor: string | null = nextCursor;
     try {
       do {
-        const page: PatchPage = await call('git_diff_page', { diffId: diff.diffId, cursor }, projectId);
+        const page: PatchPage = await call('git_diff_page', {
+          diffId: diff.diffId, cursor, throughFirstChange: goal === 'first' || undefined,
+        }, projectId);
         if (pageRequest.current !== ticket) return;
         cursor = page.nextCursor;
         parser.append(page.patch, !cursor);
+        if (goal === 'first' && parser.visible().model.changes) break;
       } while (cursor && goal !== 'page' && remainingChanges(parser) && (goal === 'last' || parser.model.changes <= wanted));
       updateView({ parser, nextCursor: cursor, paging: false });
-      if (goal !== 'page' && parser.model.changes) {
-        setNavigation({ key: selectionKey, index: goal === 'last' ? parser.model.changes - 1 : wanted % parser.model.changes });
+      if ((goal === 'next' || goal === 'last') && parser.model.changes) {
+        updateView({ navigation: { index: goal === 'last' ? parser.model.changes - 1 : wanted % parser.model.changes } });
       }
     } catch (cause) {
       if (pageRequest.current === ticket) updateView({ parser, nextCursor: cursor, paging: false, error: errorMessage(cause) });
@@ -163,13 +237,19 @@ export function GitDiffSurface({ projectId, selection: requestedSelection, snaps
       if (pageRequest.current === ticket) pageRequest.current = null;
     }
   };
-  const moreChanges = !!nextCursor && remainingChanges(current.parser);
+  // Only verified pages have a usable cursor. Leave the initial reveal to
+  // FullFileDiff so a reader who already scrolled keeps their position.
+  useEffect(() => {
+    if (!diff || diff.binary || loading || stale || paging || error || current.parser) return;
+    if (nextCursor && !model.changes && (diff.added || diff.removed)) void readMore('first');
+  }, [diff, loading, stale, paging, error, current.parser, nextCursor, model.changes]);
+  const moreChanges = !!nextCursor && remainingChanges(parsed);
   const navigate = (direction: number) => {
     const index = model.changes ? activeChange + direction : 0;
     if (moreChanges && (index < 0 || index >= model.changes)) {
       void readMore(direction > 0 ? 'next' : 'last');
     } else if (model.changes) {
-      setNavigation({ key: selectionKey, index: (index + model.changes) % model.changes });
+      updateView({ navigation: { index: (index + model.changes) % model.changes } });
     }
   };
   const stopRead = () => {
@@ -183,10 +263,7 @@ export function GitDiffSurface({ projectId, selection: requestedSelection, snaps
     readTask.current = null;
     updateView({ loading: false, error: '读取已停止。' });
   };
-  const changes = { added: diff?.added ?? model.added, removed: diff?.removed ?? model.removed };
-  const selectedStatus = snapshot.files.find(item => item.file.fileId === selection.file.fileId);
   const deleted = selection.base === 'commitToParent' ? requestedSelection.commitFiles?.find(item => item.file.fileId === selection.file.fileId)?.status === 'D' : selectedStatus?.worktree === 'D' || (selection.base === 'headToIndex' && selectedStatus?.index === 'D');
-  const canToggleStage = !!selectedStatus && selectedStatus.kind !== 'unmerged' && !snapshot.truncated && (selection.base === 'headToIndex' ? !['.', ' ', '?'].includes(selectedStatus.index) : !['.', ' '].includes(selectedStatus.worktree));
   const toggleStage = async (source?: 'disk' | 'saved') => {
     if (!onRefreshSnapshot || !selectedStatus || selection.base === 'commitToParent') return;
     const operation = selection.base === 'headToIndex' ? 'unstage' : 'stage';
@@ -197,7 +274,7 @@ export function GitDiffSurface({ projectId, selection: requestedSelection, snaps
     }
     setConfirmation(null);
     const version = request.current;
-    if (stale || diff?.repoToken !== snapshot.repoToken || (source && confirmation?.repoToken !== snapshot.repoToken)) {
+    if (stale || !verified || (source && confirmation?.repoToken !== snapshot.repoToken)) {
       updateView({ stale: true });
       return;
     }
@@ -222,14 +299,14 @@ export function GitDiffSurface({ projectId, selection: requestedSelection, snaps
     }
     finally { setStaging(false); }
   };
-  const labels = selection.parentOid ? ['比较起点', '比较终点'] : SOURCE[selection.base];
+  const labels: [string, string] = selection.parentOid ? ['比较起点', '比较终点'] : SOURCE[selection.base];
   const effectiveSplit = split && width >= 800;
   const addContext = async () => {
-    if (!diff || loading || stale || addingContext) return;
+    if (!diff || loading || stale || reviewedOnly || addingContext) return;
     const version = request.current;
     setAddingContext(true);
     try {
-      const handle = await start<GitDiff>('git_diff', { repoId: snapshot.repoId, fileId: selection.file.fileId, base: selection.base, fullContext: false, commitOid: selection.commitOid, parentOid: selection.parentOid, originalPath: selection.originalPath, expectedRepoToken: selection.base === 'commitToParent' ? undefined : diff.repoToken }, undefined, projectId);
+      const handle = await start<GitDiff>('git_diff', { repoId: snapshot.repoId, fileId: selection.file.fileId, base: selection.base, fullContext: false, commitOid: selection.commitOid, parentOid: selection.parentOid, originalPath: selection.originalPath, expectedRepoToken: selection.base === 'commitToParent' ? undefined : snapshot.repoToken }, undefined, projectId);
       if (version !== request.current) { void handle.cancel().catch(() => {}); return; }
       contextTask.current = handle;
       const contextDiff = await handle.result;
@@ -242,25 +319,31 @@ export function GitDiffSurface({ projectId, selection: requestedSelection, snaps
     finally { if (version === request.current) { contextTask.current = null; setAddingContext(false); } }
   };
   return <div className="git-diff-surface" ref={host}>
-    <div className="git-review-tabs"><div className="git-review-tab" aria-current="page"><FileCode2 size={14} /><span>{selection.file.displayPath.split('/').at(-1)}</span><button aria-label="关闭差异" onClick={onClose}><X size={12} /></button></div></div>
-    {selection.commit ? <section className="git-commit-detail"><h2>{selection.commit.subject}</h2><p>{selection.commit.author} · {selection.commit.oid.slice(0, 9)} · {new Date(selection.commit.time).toLocaleString()}</p><div className="git-commit-files" aria-label="提交中的文件">{selection.commitFiles?.map(item => <button key={item.file.fileId} title={item.file.displayPath} aria-pressed={item.file.fileId === selection.file.fileId} onClick={() => setHistoryFile({ key: requestedKey, fileId: item.file.fileId })}>{item.status} {item.file.displayPath}</button>)}</div></section> : null}
-    <header className="git-diff-header">
-      <span className="git-diff-filename" title={selection.file.displayPath}>{selection.file.displayPath}</span>
-      <span className="git-diff-baseline">{selection.base === 'headToIndex' ? '已暂存更改' : selection.base === 'indexToWorktree' ? '未暂存更改' : '提交差异'}</span>
-      <span className="git-diff-counts" style={{ visibility: diff && !diff.binary ? 'visible' : 'hidden' }} title={diff?.truncated ? '已加载内容中的改动行数' : '改动行数'}><span>+{changes.added}</span><span>−{changes.removed}</span></span>
-      <span className="git-spacer" />
-      <button aria-label={hideUnchanged ? '展开全部未更改区域' : '折叠未更改区域'} title={hideUnchanged ? '展开全部未更改区域' : '折叠未更改区域'} aria-pressed={hideUnchanged} disabled={!model.changes} onClick={() => { fullFile.current?.resetExpanded(); setHideUnchanged(value => !value); }}>{hideUnchanged ? <UnfoldVertical size={16} /> : <FoldVertical size={16} />}</button>
-      <button title={split && !effectiveSplit ? '首选并排；当前宽度使用行内显示' : '切换差异显示方式'} aria-label="切换行内或并排差异" aria-pressed={split} disabled={savingMode} aria-busy={savingMode} onClick={toggleMode}>{effectiveSplit ? <Columns2 size={16} /> : <List size={16} />}</button>
-      {onRefreshSnapshot && selection.base !== 'commitToParent' ? <button className="git-stage-action" aria-label={selection.base === 'headToIndex' ? '取消暂存' : '暂存文件'} title={selection.base === 'headToIndex' ? '取消暂存' : '暂存文件'} disabled={!enabled || !canToggleStage || stale || loading || staging || !!write || diff?.repoToken !== snapshot.repoToken} onClick={() => void toggleStage()}>{selection.base === 'headToIndex' ? <Minus size={15} /> : <Plus size={15} />}<span>{selection.base === 'headToIndex' ? '取消暂存' : '暂存文件'}</span></button> : null}
-      {onOpenFile && !deleted ? <button className="git-open-file" aria-label="打开文件" title="打开文件" onClick={() => onOpenFile(selection.file)}><FileCode2 size={14} /><span>打开文件</span></button> : null}
-    </header>
-    {effectiveSplit ? <div className="git-diff-source-labels split"><span>{labels[0]} · 基准版本</span><span>{labels[1]} · 当前版本</span></div> : null}
+    <DiffHeader projectId={projectId} path={selection.file.displayPath} base={selection.base} sources={labels}
+      counts={visibleDiff && !visibleDiff.binary ? { added: visibleDiff.added ?? model.added, removed: visibleDiff.removed ?? model.removed, truncated: visibleDiff.truncated } : undefined}
+      folded={hideUnchanged} onToggleFold={model.changes ? () => {
+        fullFile.current?.resetExpanded();
+        setHideUnchanged(value => !value);
+      } : undefined}
+      split={effectiveSplit} preferSplit={split} savingMode={savingMode} onToggleMode={toggleMode}
+      stage={onRefreshSnapshot && selection.base !== 'commitToParent' ? {
+        disabled: !enabled || !canToggleStage || stale || loading || staging || writeLocked || !verified,
+        run: () => void toggleStage(),
+      } : undefined}
+      onOpenFile={onOpenFile && !deleted ? () => onOpenFile(selection.file) : undefined}
+      onClose={onClose} />
+    {selection.commit ? <section className="git-commit-detail"><h2>{selection.commit.subject}</h2><p>{selection.commit.author} · {selection.commit.oid.slice(0, 9)} · {new Date(selection.commit.time).toLocaleString()}</p><div className="git-commit-files" aria-label="提交中的文件">{selection.commitFiles?.map(item => <button key={item.file.fileId} title={item.file.displayPath} aria-pressed={item.file.fileId === selection.file.fileId} onClick={() => onSelectDiff ? onSelectDiff(selectHistoryItem(item)) : setHistoryFile({ key: requestedKey, fileId: item.file.fileId })}>{item.status} {item.file.displayPath}</button>)}</div></section> : null}
     <div className="git-diff-viewport" aria-busy={loading}>
-      {diff?.binary ? <div className="git-empty git-diff-empty">二进制文件发生变化。请用适合的应用查看文件。</div> : model.lines.length ? <FullFileDiff ref={fullFile} key={selectionKey} fileKey={selectionKey} lines={model.lines} maxColumns={maxColumns} split={effectiveSplit} hideUnchanged={hideUnchanged} onNearEnd={nextCursor && !error ? () => void readMore() : undefined} /> : <div className="git-empty git-diff-empty">{!enabled ? 'Git 扩展已停用。' : loading ? '' : nextCursor ? '继续读取以显示后续行。' : diff ? '文件为空。' : '未能读取差异'}</div>}
-      {loading ? <div className="git-diff-loading" role="status"><span>读取完整文件…</span><button onClick={stopRead}>停止读取</button></div> : null}
+      {diff?.binary ? <div className="git-empty git-diff-empty">二进制文件发生变化。请用适合的应用查看文件。</div> : model.lines.length ? <FullFileDiff ref={fullFile} key={selectionKey} projectId={projectId} path={selection.file.displayPath} originalPath={selection.originalPath} lines={model.lines} split={effectiveSplit} hideUnchanged={hideUnchanged} onNearEnd={nextCursor && !error ? () => void readMore() : undefined} /> : <div className="git-empty git-diff-empty">{!enabled ? 'Git 扩展已停用。' : loading ? '' : nextCursor ? '继续读取以显示后续行。' : diff ? '文件为空。' : '未能读取差异'}</div>}
+      {loading ? <div className={preview ? 'git-diff-loading verifying' : 'git-diff-loading'} role="status"><span>{preview ? '正在核对差异…' : '读取完整文件…'}</span><button onClick={stopRead}>停止读取</button></div> : null}
       <div className="git-diff-feedback">
         {error ? <div className="git-error" role="alert">{error}<button onClick={() => void load(true)}>重新读取</button></div> : null}
-        {stale ? <div className="git-warning" role="status">仓库已变化，这份差异已过期。<button onClick={() => void load(true)}>刷新差异</button></div> : null}
+        {reviewedOnly ? <div className="git-warning" role="status">
+          当前已无{indexSide ? '已暂存' : '未暂存'}更改，保留上次查看的差异。
+          {onSelectDiff && selectedStatus && (indexSide ? hasDisk : hasIndex) ?
+            <button onClick={() => onSelectDiff({ file: selectedStatus.file, originalPath: selectedStatus.originalPath, base: indexSide ? 'indexToWorktree' : 'headToIndex' })}>查看{indexSide ? '未暂存' : '已暂存'}差异</button> :
+            <button disabled={loading} onClick={() => void load(true)}>刷新差异</button>}
+        </div> : stale ? <div className="git-warning" role="status">仓库已变化，这份差异已过期。<button onClick={() => void load(true)}>刷新差异</button></div> : null}
         {contextNotice ? <p className="git-notice" role="status">{contextNotice}</p> : null}
         {diff?.truncated ? <p className="git-warning">差异超过 16 MiB，只显示有界预览。完整差异请在外部 Git 查看。</p> : null}
       </div>
@@ -268,7 +351,7 @@ export function GitDiffSurface({ projectId, selection: requestedSelection, snaps
     <footer className="git-toolbar git-diff-pagination">
       <span className="git-hint" title={nextCursor ? '已读取的文件行数' : '文件行数'}>{nextCursor ? '已读取 · ' : ''}旧 {model.oldLines} 行 · 新 {model.newLines} 行</span>
       {nextCursor && (paging ? <button onClick={stopRead}>停止续读</button> : <button disabled={loading || !enabled} onClick={() => void readMore()}>继续读取</button>)}
-      <button className="git-context-action" aria-label="加入 AI 上下文" title="加入 AI 上下文" disabled={!diff || loading || stale || diff.binary || diff.truncated || addingContext} aria-busy={addingContext} onClick={() => void addContext()}><Plus size={14} /><span>加入 AI 上下文</span></button>
+      <button className="git-context-action" aria-label="加入 AI 上下文" title="加入 AI 上下文" disabled={!diff || loading || stale || reviewedOnly || diff.binary || diff.truncated || addingContext} aria-busy={addingContext} onClick={() => void addContext()}><Plus size={14} /><span>加入 AI 上下文</span></button>
       <span className="git-spacer" />
       <button aria-label="上一处变更" disabled={loading || paging || (!model.changes && !moreChanges)} onClick={() => navigate(-1)}><ChevronUp size={14} />上一处</button>
       <span className="git-diff-change-number">{model.changes ? `${activeChange + 1} / ${model.changes}${moreChanges ? '+' : ''}` : moreChanges ? '后续页有变更' : '0 / 0'}</span>

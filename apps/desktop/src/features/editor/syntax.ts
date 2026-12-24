@@ -5,7 +5,8 @@ import type { ExtensionState, GrammarDefinition, LanguageDefinition, PluginManif
 import { normalizeColor } from '../../../../../packages/appearance/src';
 import { call, nativeAvailable } from '../../bridge';
 import { activatePlugin, pluginRuntime, refreshPlugins } from '../plugins/service';
-import { createTextmateLanguage, disposeTextmateLanguage } from './textmate';
+import { createTextmateLanguage, disposeTextmateLanguage, projectTextmateLanguage, type TextmateProjection } from './textmate';
+import { releaseOniguruma } from './textmateOniguruma';
 import { editorStore } from './store';
 
 type LanguageContribution = { extensionId: string; definition: LanguageDefinition };
@@ -24,8 +25,13 @@ type Catalog = {
 };
 
 const projects = new Map<string, Catalog>();
+export const EDITOR_IDLE_MS = 15_000;
+const consumers = new Map<string, { count: number; timer?: ReturnType<typeof setTimeout> }>();
 const listeners = new Set<() => void>();
-const bundledGrammars = import.meta.env
+const idleListeners = new Set<(projectId: string) => void>();
+// Native builds load the grammar from the installed extension. Browser
+// previews still need the fallback, including Vite preview builds.
+const bundledGrammars = import.meta.env && !import.meta.env.TAURI_ENV_PLATFORM
   ? import.meta.glob<IRawGrammar>('../../../../../packages/plugins/builtins/horizon.language.*/syntaxes/*.json', { import: 'default' })
   : {};
 const structuralLanguages = new Map<string, Promise<Extension>>();
@@ -151,7 +157,7 @@ async function readGrammar(projectId: string, contribution: GrammarContribution)
   return load();
 }
 
-async function load(projectId: string, path: string): Promise<Extension> {
+async function load(projectId: string, path: string, projection?: TextmateProjection): Promise<Extension> {
   const lifetime = catalog(projectId).lifetime;
   if (nativeAvailable() && !pluginRuntime.getSnapshot(projectId).length) await refreshPlugins(projectId);
   if (!lifetime.active) return [];
@@ -200,7 +206,8 @@ async function load(projectId: string, path: string): Promise<Extension> {
     entry.loads.set(key, pending);
     void pending.catch(() => entry.loads.delete(key));
   }
-  return (await pending).extension;
+  const loaded = await pending;
+  return projection ? projectTextmateLanguage(loaded.highlighter, projection) : loaded.extension;
 }
 
 function refreshCatalogs() {
@@ -215,16 +222,46 @@ if (typeof document !== 'undefined') {
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'data-theme', 'data-mode'] });
 }
 
+// Both sides of a Git diff and the regular editor can share a catalog.
+// A short grace period also covers remounts and switching between files.
+function retain(projectId: string) {
+  const owner = consumers.get(projectId) ?? { count: 0 };
+  clearTimeout(owner.timer);
+  owner.count++;
+  consumers.set(projectId, owner);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    if (--owner.count) return;
+    owner.timer = setTimeout(() => {
+      consumers.delete(projectId);
+      release(projectId);
+      for (const listener of idleListeners) listener(projectId);
+    }, EDITOR_IDLE_MS);
+  };
+}
+
+function release(projectId?: string) {
+  for (const [id, entry] of projects) {
+    if (projectId && id !== projectId) continue;
+    entry.lifetime.active = false;
+    projects.delete(id);
+    retire(entry);
+  }
+  // Catalogs used only for language lookup never acquired an engine.
+  for (const entry of projects.values()) if (entry.loads.size) return;
+  releaseOniguruma();
+}
+
 export const syntaxService = {
   subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+  onIdle(listener: (projectId: string) => void) { idleListeners.add(listener); return () => { idleListeners.delete(listener); }; },
   languageId(projectId: string, path: string) {
     const entry = catalog(projectId);
     const language = languageFor(entry, path);
     return language && grammarFor(entry, language) ? language.definition.id : 'plain';
   },
   getRevision(projectId: string) { return catalog(projectId).revision; },
-  load,
-  release(projectId?: string) {
-    for (const [id, entry] of projects) if (!projectId || id === projectId) { entry.lifetime.active = false; projects.delete(id); retire(entry); }
-  },
+  load, retain, release,
 };

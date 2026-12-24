@@ -209,7 +209,7 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib extensions::
 
 语言服务浏览器用例使用真实 CodeMirror 和 LSP 客户端、可控的原生传输替身；`real-language-services.mjs` 进一步连接真实 TypeScript 7，检查未保存跨文件跳转、服务重连后的缓冲恢复、UTF-16 定位及磁盘内容保持。原生集成用例检查真实 stdio、会话隔离与资源释放。另可通过 `HORIZON_TEST_TYPESCRIPT_LSP` 和 `HORIZON_TEST_RUST_ANALYZER` 指定已安装的服务程序，运行 `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test language_servers -- --ignored` 验证真实 TypeScript 7 与 Rust 工作区跳转。
 
-这些检查覆盖 Cordis 生命周期、用户与工作区设置的优先级、旧配置迁移、停止计划、权限、依赖及 ZIP 校验。真实 macOS 安装、授权、Git 数据与停用/卸载操作证据单独记录在 `docs/verification/`。
+这些检查覆盖 Cordis 生命周期、用户与工作区设置的优先级、旧配置迁移、停止计划、权限、依赖及 ZIP 校验。真实 macOS 安装、授权、Git 数据与停用/卸载操作需通过独立原生验收验证（历史报告已从仓库工作树移除）。
 
 ## 用户和工作区范围
 

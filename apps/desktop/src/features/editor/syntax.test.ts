@@ -4,7 +4,7 @@ import type { ExtensionState, PluginManifest } from '../../../../../packages/plu
 const mocks = vi.hoisted(() => ({
   snapshots: new Map<string, ExtensionState[]>(),
   listeners: new Set<() => void>(),
-  refresh: vi.fn(), activate: vi.fn(), read: vi.fn(), create: vi.fn(), dispose: vi.fn(), report: vi.fn(),
+  refresh: vi.fn(), activate: vi.fn(), read: vi.fn(), create: vi.fn(), dispose: vi.fn(), releaseEngine: vi.fn(), report: vi.fn(),
 }));
 vi.mock('../../bridge', () => ({ nativeAvailable: () => true, call: mocks.read }));
 vi.mock('../plugins/service', () => ({
@@ -16,6 +16,7 @@ vi.mock('../plugins/service', () => ({
   activatePlugin: mocks.activate,
 }));
 vi.mock('./textmate', () => ({ createTextmateLanguage: mocks.create, disposeTextmateLanguage: mocks.dispose }));
+vi.mock('./textmateOniguruma', () => ({ releaseOniguruma: mocks.releaseEngine }));
 vi.mock('./store', () => ({ editorStore: { reportError: mocks.report } }));
 
 function deferred<T>() {
@@ -55,6 +56,34 @@ beforeEach(async () => {
 });
 
 describe('language plugin catalog', () => {
+  it('keeps the engine for a diff pane, a quick reopen and other loaded projects', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.snapshots.set('B', [state]);
+      const closeEditor = service.retain('A'), closeDiff = service.retain('A');
+      await service.load('A', 'first.fixture');
+      await service.load('B', 'second.fixture');
+      closeEditor(); closeEditor();
+      vi.advanceTimersByTime(20_000);
+      expect(mocks.dispose).not.toHaveBeenCalled();
+      closeDiff();
+      vi.advanceTimersByTime(10_000);
+      const closeAgain = service.retain('A');
+      vi.advanceTimersByTime(10_000);
+      await service.load('A', 'reopen.fixture');
+      expect(mocks.create).toHaveBeenCalledTimes(2);
+      closeAgain();
+      vi.advanceTimersByTime(15_000); await turn();
+      expect(mocks.dispose).toHaveBeenCalledTimes(1);
+      expect(mocks.releaseEngine).not.toHaveBeenCalled();
+      service.release('B'); await turn();
+      expect(mocks.releaseEngine).toHaveBeenCalledOnce();
+      expect(mocks.dispose).toHaveBeenCalledTimes(2);
+      await service.load('A', 'reopen.fixture');
+      expect(mocks.create).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('matches declared suffixes and filenames and reads grammar through the native resource API', async () => {
     expect(service.languageId('A', 'src/main.FIXTURE')).toBe('fixture');
     expect(service.languageId('A', 'src/Fixturefile')).toBe('fixture');

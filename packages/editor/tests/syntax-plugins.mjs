@@ -4,12 +4,12 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { chromium } from 'playwright';
+import { verifyMinimap } from './minimap.mjs';
 
 const repository = fileURLToPath(new URL('../../../', import.meta.url));
 const appRoot = path.join(repository, 'apps/desktop');
 const desktopRequire = createRequire(path.join(appRoot, 'package.json'));
-const { createServer, normalizePath } = await import(pathToFileURL(desktopRequire.resolve('vite')));
-const { default: react } = await import(pathToFileURL(desktopRequire.resolve('@vitejs/plugin-react')));
+const { createServer, loadConfigFromFile, normalizePath } = await import(pathToFileURL(desktopRequire.resolve('vite')));
 const repositoryUrl = '/@fs/' + normalizePath(repository);
 const desktopConfig = JSON.parse(await readFile(path.join(appRoot, 'src-tauri/tauri.conf.json'), 'utf8'));
 const mistManifest = JSON.parse(await readFile(path.join(repository, 'packages/plugins/builtins/horizon.theme.mist/manifest.json'), 'utf8'));
@@ -78,13 +78,16 @@ function stateFor(manifest) {
   };
 }
 
-for (const id of [javascriptId, 'horizon.language.html', 'horizon.language.css', 'horizon.language.vue', 'horizon.theme.mist']) {
+for (const id of ['horizon.editor', 'horizon.minimap', javascriptId, 'horizon.language.html', 'horizon.language.css', 'horizon.language.vue', 'horizon.theme.mist']) {
   states.set(id, stateFor(builtinPackages.find(manifest => manifest.id === id)));
 }
+states.get('horizon.minimap').effectiveEnabled = false;
+let mapSettings = { user: {}, workspace: null };
 
 window.syntaxNative = {
   async call(method, params = {}, requestedProject) {
     if (method === 'extension_list') return { items: clone([...states.values()]) };
+    if (method === 'extension_config_get' && params.extensionId === 'horizon.minimap') return clone(mapSettings);
     if (method === 'extension_activate') {
       const state = states.get(params.extensionId);
       if (!state?.effectiveEnabled || state.effectivePaused) throw new Error('Extension is disabled');
@@ -110,10 +113,11 @@ window.syntaxNative = {
       return grammar;
     }
     if (method === 'document_open') {
-      const text = files.get(params.fileId);
-      if (text === undefined) throw new Error('Unknown fixture file ' + params.fileId);
+      const file = files.get(params.fileId);
+      if (!file) throw new Error('Unknown fixture file ' + params.fileId);
+      const { text, simplified } = file;
       return {
-        mode: 'editor', text, simplified: false,
+        mode: 'editor', text, simplified,
         meta: {
           documentId: 'syntax-document-' + (++documentSequence),
           file: { projectId: requestedProject, fileId: params.fileId, displayPath: params.fileId },
@@ -169,12 +173,28 @@ window.syntaxHarness = {
     applyMode('light');
     await refreshPlugins(projectId);
     editorStore.setProject(projectId, 1);
+    this.showEditor();
+  },
+  hideUntilIdle() {
+    return new Promise(resolve => {
+      const stop = syntaxService.onIdle(id => {
+        if (id === projectId) { stop(); resolve(); }
+      });
+      root.render(null);
+    });
+  },
+  showEditor() {
     root.render(React.createElement(React.Fragment, null,
       React.createElement(FileKindIcon, { projectId, path: 'src/Card.VUE' }),
       React.createElement(CodeSurface, { projectId })));
   },
-  seed(fileId, text) { files.set(fileId, text); },
+  seed(fileId, text, simplified = false) { files.set(fileId, { text, simplified }); },
   open(fileId) { return editorStore.openFile(fileId, { projectId }); },
+  async configureMap(user, workspace = null) {
+    mapSettings = { user, workspace };
+    states.get('horizon.minimap').revision++;
+    await refreshPlugins(projectId, true);
+  },
   async enabled(id, enabled) {
     const state = states.get(id);
     state.enabledGlobal = enabled;
@@ -335,15 +355,16 @@ async function append(text) {
 }
 
 try {
+  const { config } = await loadConfigFromFile({ command: 'serve', mode: 'development' }, path.join(appRoot, 'vite.config.ts'));
   server = await createServer({
     configFile: false, root: appRoot, appType: 'custom', clearScreen: false, logLevel: 'warn',
     cacheDir: path.join(repository, '.work/vite-syntax-plugins'),
-    plugins: [fixturePlugin, react()],
+    plugins: [fixturePlugin, ...config.plugins], worker: config.worker,
     server: { host: '127.0.0.1', port: 0, hmr: false, watch: null, fs: { allow: [repository] } },
   });
   await server.listen();
   const address = server.httpServer.address();
-  browser = await chromium.launch({ headless: true });
+  browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
   page = await browser.newPage({ viewport: { width: 1100, height: 720 } });
   page.on('pageerror', error => pageErrors.push(error.message));
   page.on('console', message => { if (/content security policy|violates.*policy/i.test(message.text())) cspErrors.push(message.text()); });
@@ -404,6 +425,22 @@ try {
   assert.equal(await page.evaluate(() => window.syntaxHarness.bufferSnapshot().text), secondSource);
   assert.equal(await page.evaluate(() => window.syntaxHarness.redo()), true);
   await observe('Enabling language restores inactive highlight and undo');
+
+  const beforeIdle = await page.evaluate(() => window.syntaxHarness.bufferSnapshot());
+  await page.clock.install();
+  await page.evaluate(() => { window.syntaxHarness.hideUntilIdle().then(() => { window.idle = true; }); });
+  await page.waitForFunction(() => window.syntaxHarness.diagnostics().viewCount === 0);
+  await page.clock.fastForward(16_000);
+  await page.waitForFunction(() => window.idle);
+  await page.evaluate(() => window.syntaxHarness.showEditor());
+  await waitColor('cached', lightSyntaxColor('Strings'));
+  assert.deepEqual(await page.evaluate(() => window.syntaxHarness.bufferSnapshot()), beforeIdle);
+  assert.equal(await page.evaluate(() => window.syntaxHarness.undo()), true);
+  assert.equal(await page.evaluate(() => window.syntaxHarness.bufferSnapshot().text), secondSource);
+  assert.equal(await page.evaluate(() => window.syntaxHarness.redo()), true);
+  await page.evaluate(() => window.syntaxHarness.open('first.ts'));
+  await waitColor('hello', lightSyntaxColor('Strings'));
+  assert.equal((await observe('Idle release preserves edits, selection and undo in both tabs')).text, firstEdited.text);
 
   const vueSource = [
     '<template>',
@@ -480,6 +517,8 @@ try {
   const delayed = await observe('Delayed grammar completion after disable stays plain');
   assert.equal(delayed.text, beforeDelay.text);
   assert.deepEqual(delayed.selection, beforeDelay.selection);
+  await verifyMinimap(page);
+  await observe('Minimap navigation, syntax colors, editor cache and deactivation');
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(cspErrors, []);
 

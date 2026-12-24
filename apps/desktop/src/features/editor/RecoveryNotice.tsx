@@ -9,9 +9,14 @@ type Comparison = { draft: RecoveryDraft; disk?: string; diskError?: string };
 /** Refresh on dirty transitions and checkpoint cleanup receipts, not every edit. */
 export function RecoveryNotice({ projectId, projectEpoch }: { projectId: string; projectEpoch: number }) {
   const snapshot = useEditor();
-  const recoveryState = JSON.stringify([...snapshot.buffers.values()]
-    .filter(buffer => buffer.projectId === projectId && (buffer.checkpointId || buffer.recoveryPending || buffer.savedVersion > 0))
-    .map(buffer => [buffer.fileId, buffer.checkpointId, buffer.dirty, buffer.recoveryPending, buffer.savedVersion, buffer.evicted]));
+  const activeDrafts = new Set<string>(), receipts = [];
+  for (const buffer of snapshot.buffers.values()) {
+    if (buffer.projectId !== projectId) continue;
+    if (buffer.checkpointId && (buffer.dirty || buffer.recoveryPending)) activeDrafts.add(buffer.checkpointId);
+    if (buffer.checkpointId || buffer.recoveryPending || buffer.savedVersion > 0)
+      receipts.push([buffer.fileId, buffer.checkpointId, buffer.dirty, buffer.recoveryPending, buffer.savedVersion, buffer.evicted]);
+  }
+  const recoveryState = JSON.stringify(receipts);
   const [items, setItems] = useState<RecoveryItem[]>([]);
   const [skipped, setSkipped] = useState(0);
   const [selected, setSelected] = useState('');
@@ -43,7 +48,7 @@ export function RecoveryNotice({ projectId, projectEpoch }: { projectId: string;
     closeButton.current?.focus();
     return () => { if (returnFocus.current?.isConnected) returnFocus.current.focus(); };
   }, [!!comparison]);
-  const candidates = items.filter(item => ![...snapshot.buffers.values()].some(buffer => buffer.projectId === projectId && buffer.checkpointId === item.checkpointId && (buffer.dirty || buffer.recoveryPending)));
+  const candidates = items.filter(item => !activeDrafts.has(item.checkpointId));
   const selectedItem = candidates.find(item => item.checkpointId === selected) ?? candidates[0];
   const compare = async () => {
     if (!selectedItem) return;

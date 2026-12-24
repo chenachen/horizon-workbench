@@ -40,6 +40,7 @@ struct Session {
     root_markers: Vec<Value>,
     language_ids: Vec<String>,
     fingerprint: String,
+    client_id: Option<String>,
     pid: u32,
     started: String,
     app: Option<AppHandle>,
@@ -358,7 +359,8 @@ async fn connect(
     channel: Channel<Value>,
     app: Option<AppHandle>,
 ) -> Result<Value, HostError> {
-    allowed(&call.params, &["fileId", "serverId", "expectedRevision"])?;
+    allowed(&call.params, &["fileId", "serverId", "expectedRevision", "clientId"])?;
+    let client_id = call.params.get("clientId").map(|_| string(&call.params, "clientId")).transpose()?;
     let expected_revision = call
         .params
         .get("expectedRevision")
@@ -405,9 +407,15 @@ async fn connect(
         .cloned();
     let mut reply = json!({"serverId":server_id,"extensionId":extension,"revision":declaration["revision"],"rootUri":uri(&root)?,"fileUri":uri(&path)?,"languageId":declaration["languageId"],"initializationOptions":server.get("initializationOptions").cloned().unwrap_or_else(||json!({})),"settings":server.get("settings").cloned().unwrap_or_else(||json!({}))});
     if let Some(existing) = existing {
-        reply["sessionId"] = json!(existing.id);
-        reply["reused"] = json!(true);
-        return Ok(reply);
+        if existing.client_id.as_deref() == client_id {
+            reply["sessionId"] = json!(existing.id);
+            reply["reused"] = json!(true);
+            return Ok(reply);
+        }
+        // A reloaded WebView has lost both the old channel and the initialized
+        // client. Reconnect the pair instead of initializing the same server twice.
+        existing.request_stop();
+        existing.wait_finished().await?;
     }
     let command_name = string(server, "command")?;
     let executable = crate::processes::executable(command_name).map_err(|_| HostError::new("DEPENDENCY_UNAVAILABLE", format!("找不到语言服务器 {command_name}；请安装服务程序，或在扩展设置中配置 server.{server_id}.command")))?;
@@ -428,7 +436,7 @@ async fn connect(
     let mut command = Command::new(&executable);
     command
         .args(&args)
-        .current_dir(&root)
+        .current_dir(dunce::simplified(&root))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -491,6 +499,7 @@ async fn connect(
             .map(str::to_owned)
             .collect(),
         fingerprint,
+        client_id: client_id.map(str::to_owned),
         pid,
         started: chrono::Utc::now().timestamp_millis().to_string(),
         app,
@@ -626,16 +635,12 @@ async fn dispatch_inner(
             // paths already authorized through the existing file picker.
             let file_id = {
                 let registry = state.registry.lock().unwrap();
-                registry
-                    .paths
-                    .iter()
-                    .find(|(id, (owner, encoded))| {
-                        owner == project
-                            && registry.external_file_grants.contains(*id)
-                            && crate::state::native_decode(encoded)
-                                .is_ok_and(|registered| registered == path)
+                registry.external_file_grants.iter().find(|id| {
+                    registry.paths.get(id).is_some_and(|(owner, encoded)| {
+                        owner == project && crate::state::native_decode(encoded)
+                            .is_ok_and(|registered| registered == path)
                     })
-                    .map(|(id, _)| id.clone())
+                }).cloned()
             };
             if let Some(file_id) = file_id {
                 state.resolve_file(project, &file_id)?;

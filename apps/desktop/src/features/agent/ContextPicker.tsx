@@ -26,12 +26,17 @@ export function ContextPicker({ projectId, projectName, onClose }: { projectId: 
   const add = async (fileId: string, label: string, source: 'disk' | 'buffer', selection = false) => {
     setError(''); setBusy(fileId);
     try {
-      const buffer = editorStore.getBuffer(projectId, fileId); let item: Attachment;
+      let item: Attachment;
       if (source === 'buffer') {
-        if (!buffer?.meta) throw new Error('编辑文档已关闭');
-        if (buffer.evicted) await editorStore.openFile(fileId, { projectId, activate: false });
+        if (editorStore.getBuffer(projectId, fileId)?.evicted) await editorStore.openFile(fileId, { projectId, activate: false });
         await editorStore.flushDrafts(projectId);
-        const text = buffer.getText(), range = selection && buffer.selection.anchor !== buffer.selection.head ? { fromUtf16: Math.min(buffer.selection.anchor, buffer.selection.head), toUtf16: Math.max(buffer.selection.anchor, buffer.selection.head) } : undefined;
+        const buffer = editorStore.getBuffer(projectId, fileId);
+        if (!buffer?.meta || buffer.accessError) throw new Error('编辑文档不可用，请重新打开文件');
+        // A background open may itself be evicted when the clean cache is full.
+        const text = buffer.evicted
+          ? (await call<{ text: string }>('document_disk_read', { documentId: buffer.meta.documentId }, projectId)).text
+          : buffer.getText();
+        const range = selection && buffer.selection.anchor !== buffer.selection.head ? { fromUtf16: Math.min(buffer.selection.anchor, buffer.selection.head), toUtf16: Math.max(buffer.selection.anchor, buffer.selection.head) } : undefined;
         item = { key: fileId, label, source, fileId, documentId: buffer.meta.documentId, editorRevision: buffer.version, bufferDirty: buffer.dirty, text, range, byteLength: new TextEncoder().encode(range ? text.slice(range.fromUtf16, range.toUtf16) : text).byteLength };
       } else {
         const stat = await call<{ revision: { byteLength: string } }>('file_stat', { fileId }, projectId);

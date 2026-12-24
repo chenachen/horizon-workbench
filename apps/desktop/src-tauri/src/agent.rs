@@ -234,8 +234,8 @@ async fn prepare_copy(state: &HostState, s: &Session, snapshot: &Snapshot, selec
     { let mut m=memory().lock().unwrap(); m.store.reviews.insert(rid.clone(),r.clone()); if let Some(s)=m.store.sessions.get_mut(&s.session_id) { s.review_id=Some(rid); } } persist(state)?; Ok(r)
 }
 fn delta_window_available(state:&HostState,request:&str)->bool {
-    let tasks=state.tasks.lock().unwrap();let pending=|task:&crate::state::TaskRecord|->usize{if task.channel.is_none(){return 0;}task.events.iter().filter(|e|e["seq"].as_u64().unwrap_or(0)>task.ack&&e["payload"]["type"]=="data").map(|e|serde_json::to_vec(e).map_or(0,|v|v.len())).sum()};
-    tasks.values().find(|t|t.call.request_id==request).is_some_and(|t|pending(t)<256*1024)&&tasks.values().map(pending).sum::<usize>()<3*1024*1024
+    let tasks=state.tasks.lock().unwrap();
+    tasks.values().find(|t|t.call.request_id==request).is_some_and(|t|t.pending_bytes()<256*1024)&&tasks.values().map(crate::state::TaskRecord::pending_bytes).sum::<usize>()<3*1024*1024
 }
 fn emit(state: &HostState, request: &str, s: &Session, seq: &mut u64, run: &str, mut payload: Value) -> Result<()> {
     if payload["type"] == "textDelta" {
@@ -476,8 +476,12 @@ async fn review_files(state: &HostState, r: &Review) -> Result<Vec<Value>> {
     let root=state.project_root(&r.project_id)?;let mut paths=r.baseline.keys().cloned().collect::<HashSet<_>>();
     for p in git(&r.copy,&["ls-files","--cached","--others","--exclude-standard","-z"]).await?.split(|b|*b==0).filter(|s|!s.is_empty()){if let Ok(s)=std::str::from_utf8(p){paths.insert(s.into());}}
     let mut files=Vec::new();for rel in paths{let target=match confined(&r.copy,&rel){Ok(p)=>p,Err(_)=>continue};if target.is_dir(){continue;}let after=disk_hash(&target)?;let b=r.baseline.get(&rel);let before=b.and_then(|b|b.baseline_hash.clone());if before==after{continue;}
-        let original=confined(&root,&rel)?;let file=state.file_ref(&r.project_id,&original)?;let unchanged=disk_hash(&original)?==b.and_then(|b|b.original_hash.clone());let applied=r.applied.contains(&rel);
-        files.push(json!({"file":file,"relativePath":rel,"baselineHash":before,"afterHash":after,"expectedDiskRevision":b.map(|b|b.disk_revision.clone()).unwrap_or(Value::Null),"expectedEditorRevision":b.and_then(|b|b.editor_revision),"kind":if before.is_none(){"added"}else if after.is_none(){"deleted"}else{"modified"},"canApply":unchanged&&!applied,"applied":applied,"reason":if applied{Some("已应用")}else if !unchanged{Some("原项目文件已改变，请手动合并")}else{None}}));}
+        let original=confined(&root,&rel)?;let file=state.file_ref(&r.project_id,&original)?;
+        // A refresh may rebind a timestamp-only change, but never different content.
+        let revision = if original.try_exists()? { crate::files::disk_revision(&original)? } else { Value::Null };
+        let unchanged = revision["contentHash"].as_str() == b.and_then(|b| b.original_hash.as_deref());
+        let applied=r.applied.contains(&rel);
+        files.push(json!({"file":file,"relativePath":rel,"baselineHash":before,"afterHash":after,"expectedDiskRevision":revision,"expectedEditorRevision":b.and_then(|b|b.editor_revision),"kind":if before.is_none(){"added"}else if after.is_none(){"deleted"}else{"modified"},"canApply":unchanged&&!applied,"applied":applied,"reason":if applied{Some("已应用")}else if !unchanged{Some("原项目文件已改变，请手动合并")}else{None}}));}
     files.sort_by(|a,b|a["relativePath"].as_str().cmp(&b["relativePath"].as_str()));Ok(files)
 }
 async fn context_prepare(state: &HostState, call: &Call) -> Result<Value> {
@@ -505,6 +509,10 @@ async fn finish_review_if_applied(state:&HostState,review_id:&str)->Result<()> {
     let files=review_files(state,&r).await?;if !files.is_empty()&&files.iter().all(|f|f["applied"]==true){let mut m=memory().lock().unwrap();if let Some(r)=m.store.reviews.get_mut(review_id){r.completed=true;}if let Some(s)=m.store.sessions.get_mut(&r.session_id){if s.review_id.as_deref()==Some(review_id){s.review_id=None;}}}Ok(())
 }
 
+fn editor_proposal_text(text: String) -> String {
+    if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text }
+}
+
 async fn apply_review(state: &HostState, call: &Call, r: &Review) -> Result<Value> {
     if memory().lock().unwrap().runs.contains_key(&r.session_id){return Err(err("AGENT_BUSY","请等待任务结束后应用"));}
     let files=review_files(state,r).await?;let targets=call.params["targets"].as_array().ok_or_else(||err("INVALID_ARGUMENT","缺少应用目标"))?;let root=state.project_root(&r.project_id)?;let open=state.open_documents(Some(&r.project_id));let mut results=Vec::new();
@@ -522,8 +530,10 @@ async fn apply_review(state: &HostState, call: &Call, r: &Review) -> Result<Valu
             if doc["state"]!="clean" && !b.is_some_and(|b|b.buffer_selected){return Err(err("STALE_VERSION","文档含未包含在任务基线中的编辑，请手动合并"));}
             let text=fs::read_to_string(after)?;
             if hash(&text) != digest { return Err(review::stale_copy()); }
+            // CodeMirror checkpoints use LF. The raw copy hash was checked above.
+            let text = editor_proposal_text(text);
             let document_id=field(doc,"documentId")?;let proposed=state.document_propose(document_id,expected,&text)?;
-            memory().lock().unwrap().applications.insert(field(&proposed,"proposalId")?.into(),EditorApplication{review_id:r.review_id.clone(),relative:rel.into(),document_id:document_id.into(),content_hash:digest.to_owned(),expected_revision:expected});
+            memory().lock().unwrap().applications.insert(field(&proposed,"proposalId")?.into(),EditorApplication{review_id:r.review_id.clone(),relative:rel.into(),document_id:document_id.into(),content_hash:hash(&text),expected_revision:expected});
             return Ok(json!({"fileId":fid,"state":"proposed","applicationId":proposed["proposalId"],"detail":proposed}));
         }
         review::write_disk(&original, &after, b.and_then(|b|b.original_hash.as_deref()), expected_after)?;
@@ -550,11 +560,31 @@ fn append_message(state:&HostState,sid:&str,message:Value)->Result<()> {
     Ok(())
 }
 fn transcript_page(state:&HostState,s:&Session,cursor:Option<&str>,limit:usize)->Result<Value>{
-    use std::io::BufRead;
+    use std::{collections::VecDeque, io::{BufRead, Seek, SeekFrom}};
     let path=data(state)?.join("transcripts").join(format!("{}.jsonl",s.session_id));
     if !path.exists(){let end=cursor.and_then(|c|c.parse::<usize>().ok()).unwrap_or(s.messages.len()).min(s.messages.len());let begin=end.saturating_sub(limit);let items=s.messages[begin..end].iter().cloned().map(|m|message_preview(state,&s.session_id,m)).collect::<Result<Vec<_>>>()?;return Ok(json!({"items":items,"nextCursor":if begin>0{Some(begin.to_string())}else{None}}));}
-    let total=std::io::BufReader::new(fs::File::open(&path)?).lines().count();let end=cursor.and_then(|c|c.parse::<usize>().ok()).unwrap_or(total).min(total);let begin=end.saturating_sub(limit);
-    let mut items=Vec::new();for line in std::io::BufReader::new(fs::File::open(path)?).lines().skip(begin).take(end-begin){items.push(message_preview(state,&s.session_id,serde_json::from_str::<Value>(&line?)?)?);}
+    // Cursor is the absolute line index. Scan delimiters up to that index (or
+    // EOF), keeping only one page of offsets. Decode just the selected lines.
+    let stop = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(usize::MAX);
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
+    let mut offsets = VecDeque::with_capacity(limit + 1);
+    let mut position = 0u64;
+    let mut end = 0;
+    while end < stop {
+        let n = reader.skip_until(b'\n')?;
+        if n == 0 { break; }
+        offsets.push_back(position);
+        if offsets.len() > limit { offsets.pop_front(); }
+        position += n as u64;
+        end += 1;
+    }
+    let begin = end - offsets.len();
+    if let Some(start) = offsets.front() {
+        reader.seek(SeekFrom::Start(*start))?;
+    }
+    let items = reader.lines().take(offsets.len())
+        .map(|line| message_preview(state, &s.session_id, serde_json::from_str(&line?)?))
+        .collect::<Result<Vec<_>>>()?;
     Ok(json!({"items":items,"nextCursor":if begin>0{Some(begin.to_string())}else{None}}))
 }
 fn message_page(state:&HostState,s:&Session,mid:&str,cursor:Option<&str>)->Result<Value>{
@@ -647,6 +677,12 @@ mod tests {
     use super::*;
     use crate::state::TaskRecord;
     use std::collections::VecDeque;
+    #[test]
+    fn reviewed_crlf_text_matches_the_editor_checkpoint() {
+        let text = editor_proposal_text("first\r\nsecond\r\n".into());
+        assert_eq!(hash(&text), hash("first\nsecond\n"));
+    }
+
     fn call_for(project:&str,method:&str,params:Value)->Call { Call{protocol_version:1,request_id:id(),method:method.into(),scope:json!({"kind":"project","projectId":project,"projectEpoch":1}),params,idempotency_key:Some(id())} }
     fn register_task(state:&HostState,call:&Call){let tid=id();state.tasks.lock().unwrap().insert(tid.clone(),TaskRecord{id:tid,call:call.clone(),state:"running".into(),cancelled:false,seq:0,ack:0,events:VecDeque::new(),ring_bytes:0,channel:None,terminal:None,updated:std::time::Instant::now()});}
     fn snapshot(sid:&str)->Snapshot{Snapshot{session_id:sid.into(),digest:String::new(),items:vec![],texts:vec![],created:now(),buffer_bases:HashMap::new()}}
@@ -774,6 +810,20 @@ mod tests {
         let last=transcript_page(&state,&s,None,100).unwrap();assert_eq!(last["items"].as_array().unwrap().len(),100);assert_eq!(last["nextCursor"],"106");assert_eq!(last["items"][99]["truncated"],true);
         let previous=transcript_page(&state,&s,Some("106"),100).unwrap();assert_eq!(previous["items"].as_array().unwrap().len(),100);assert_eq!(previous["items"][0]["text"],"message 6");assert_eq!(previous["nextCursor"],"6");
         let earliest=transcript_page(&state,&s,Some("6"),100).unwrap();assert_eq!(earliest["items"].as_array().unwrap().len(),6);assert_eq!(earliest["nextCursor"],Value::Null);
+        assert_eq!(transcript_page(&state, &s, Some("999"), 100).unwrap(), last);
+        assert!(transcript_page(&state, &s, Some("0"), 100).unwrap()["items"].as_array().unwrap().is_empty());
+        let boundary = transcript_page(&state, &s, Some("101"), 1).unwrap();
+        assert_eq!(boundary["items"][0]["text"], "message 100");
+        assert_eq!(boundary["nextCursor"], "100");
+        let transcript = data(&state).unwrap().join("transcripts").join(format!("{sid}.jsonl"));
+        fs::write(&transcript, b"").unwrap();
+        assert_eq!(transcript_page(&state, &s, None, 100).unwrap(), json!({"items":[],"nextCursor":null}));
+        fs::write(&transcript, "{\"text\":\"第一条\"}\r\n{\"text\":\"末行🙂\"}").unwrap();
+        let tail = transcript_page(&state, &s, None, 1).unwrap();
+        assert_eq!(tail["items"][0]["text"], "末行🙂");
+        assert_eq!(tail["nextCursor"], "1");
+        let first = transcript_page(&state, &s, Some("1"), 1).unwrap();
+        assert_eq!(first["items"][0]["text"], "第一条");
     }
     #[tokio::test]
     async fn bounded_pi_record_survives_cancelled_poll_and_rejects_oversize(){
@@ -841,7 +891,7 @@ mod tests {
         let long_result=run_pi(state.clone(),&long_call,long_session.clone(),c.clone(),"HORIZON_TEST_LONG_MESSAGE".into(),None,false).await.unwrap();assert_eq!(long_result["state"],"succeeded");assert!(long_result["text"].as_str().unwrap().len()<=MESSAGE_PAGE_BYTES);
         let long_id=field(&long_result["contentRef"],"messageId").unwrap();let expected="长消息分页🙂\n".repeat(16384);assert_eq!(fs::read_to_string(data(&state).unwrap().join("messages").join(&long_session.session_id).join(format!("{long_id}.txt"))).unwrap(),expected);
         let transcript=transcript_page(&state,&long_session,None,100).unwrap();assert_eq!(transcript["items"][0]["truncated"],true);assert!(memory().lock().unwrap().store.sessions[&long_session.session_id].messages.is_empty());
-        {let mut tasks=state.tasks.lock().unwrap();let task=tasks.values_mut().find(|t|t.call.request_id==long_call.request_id).unwrap();let streamed=task.events.iter().filter(|e|e["payload"]["data"]["payload"]["type"]=="textDelta").map(|e|e["payload"]["data"]["payload"]["text"].as_str().unwrap_or("").len()).sum::<usize>();assert!(streamed<expected.len(),"slow view should receive a final reference rather than unbounded deltas");assert!(task.ring_bytes<=512*1024);task.channel=None;}
+        {let mut tasks=state.tasks.lock().unwrap();let task=tasks.values_mut().find(|t|t.call.request_id==long_call.request_id).unwrap();let streamed=task.events.iter().map(|(e,_)|e).filter(|e|e["payload"]["data"]["payload"]["type"]=="textDelta").map(|e|e["payload"]["data"]["payload"]["text"].as_str().unwrap_or("").len()).sum::<usize>();assert!(streamed<expected.len(),"slow view should receive a final reference rather than unbounded deltas");assert!(task.ring_bytes<=512*1024);task.channel=None;}
         let first=launch_chat(state.clone(),project_id.clone(),c.clone());wait_instances(1).await;
         let duplicate=launch_chat(state.clone(),project_id.clone(),c.clone()).await.unwrap().unwrap_err();assert_eq!(duplicate.code,"AGENT_BUSY");
         let mut other_projects=Vec::new();for n in 2..=3{let root=tmp.path().join(format!("project-{n}"));fs::create_dir(&root).unwrap();let project=state.register_project(root,None,Some("additional Pi fixture")).unwrap();let pid=field(&project["project"],"id").unwrap().to_string();state.epochs.lock().unwrap().insert(pid.clone(),1);other_projects.push(pid);}

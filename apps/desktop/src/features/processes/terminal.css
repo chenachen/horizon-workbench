@@ -71,7 +71,8 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.terminal-toolbar .terminal-dropdown { padding: 0 2px; margin-left: -4px; }
+.terminal-toolbar .split-button > button:first-child { padding-inline: 4px; }
+.terminal-toolbar .terminal-dropdown { padding: 0 2px; }
 .terminal-current-actions, .terminal-row-actions { display: flex; align-items: center; gap: 2px; }
 .terminal-rule { margin: 0 5px; width: 1px; height: 14px; background: var(--border); }
 .terminal-body, .terminal-panes, .terminal-pane {
@@ -203,11 +204,14 @@
 .terminal-menu {
   position: fixed;
   z-index: 90;
-  width: min(262px, calc(100vw - 12px));
+  width: max-content;
+  max-width: min(22em, calc(100vw - 12px));
   max-height: calc(100vh - 12px);
   overflow: auto;
 }
+.terminal-menu:has(form) { width: min(262px, calc(100vw - 12px)); }
 .terminal-menu button {
+  display: flex;
   width: 100%;
   padding: 0 10px;
   height: 28px;
@@ -218,7 +222,7 @@
   background: var(--selection);
 }
 .terminal-menu kbd, .terminal-empty kbd { font: inherit; font-size: 12px; }
-.terminal-menu kbd { margin-left: auto; color: var(--muted); }
+.terminal-menu kbd { margin-left: auto; padding-left: 8px; color: var(--muted); }
 .terminal-menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 6px; }
 .terminal-menu label, .terminal-menu form, .terminal-find {
   display: flex;

@@ -1,9 +1,11 @@
 //! Git extension transport. Git parsing and mutations live in the independently
 //! packaged horizon-git sidecar, not in the host binary.
+mod maintenance;
+use maintenance::RepoAccess;
 use crate::{Call, HostError, HostState};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -12,7 +14,6 @@ use tauri::{ipc::Channel, AppHandle};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::Mutex as AsyncMutex,
 };
 
 #[derive(Clone)]
@@ -25,12 +26,13 @@ struct Lease {
     job: Option<Arc<crate::windows_process::OwnedJob>>,
 }
 static PROCESSES: OnceLock<Mutex<HashMap<u32, Lease>>> = OnceLock::new();
-static REPO_LOCKS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+static REPO_LOCKS: OnceLock<Mutex<HashMap<String, Arc<RepoAccess>>>> = OnceLock::new();
+static AUTO_FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static REVOKED_REQUESTS: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
 fn processes() -> &'static Mutex<HashMap<u32, Lease>> {
     PROCESSES.get_or_init(Default::default)
 }
-fn lock_repo(key: &str) -> Arc<AsyncMutex<()>> {
+fn lock_repo(key: &str) -> Arc<RepoAccess> {
     REPO_LOCKS
         .get_or_init(Default::default)
         .lock()
@@ -49,6 +51,11 @@ fn signal(pid: u32, signal: i32) {
     }
 }
 pub async fn stop_resources(project_id: Option<&str>) -> Result<(), HostError> {
+    if let Some(repos) = REPO_LOCKS.get() {
+        for repo in repos.lock().unwrap().values() {
+            repo.cancel_pending(project_id);
+        }
+    }
     let ids = processes()
         .lock()
         .unwrap()
@@ -247,12 +254,59 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, HostError> {
         .map_err(|_| HostError::new("PERMISSION_DENIED", "Git 文件不属于当前项目"))
 }
 
+fn sidecar_params(
+    state: &HostState,
+    project_id: Option<&str>,
+    root: &Path,
+    call: &Call,
+) -> Result<Value, HostError> {
+    validate_params(call)?;
+    // File IDs stay in the host for project and dirty-document checks. Only
+    // send resolved paths to the sidecar, even for a very large staging request.
+    let mut params = Value::Object(call.params.as_object().unwrap().iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "fileId" | "fileIds" | "stagedFileIds"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect());
+    if let Some(repo_id) = params.get("repoId") {
+        if repo_id != &json!(crate::state::digest(root.as_os_str().as_encoded_bytes())) {
+            return Err(HostError::new(
+                "PERMISSION_DENIED",
+                "仓库标识与当前项目不匹配",
+            ));
+        }
+    }
+    if let Some(project_id) = project_id {
+        if let Some(id) = call.params["fileId"].as_str() {
+            params["path"] = json!(relative_path(root, &state.resolve_file(project_id, id)?)?);
+        }
+        for key in ["fileIds", "stagedFileIds"] {
+            if let Some(ids) = call.params[key].as_array() {
+                let paths = ids
+                    .iter()
+                    .map(|id| {
+                        let id = id
+                            .as_str()
+                            .ok_or_else(|| HostError::new("INVALID_ARGUMENT", "无效文件 ID"))?;
+                        relative_path(root, &state.resolve_file(project_id, id)?).map(Value::String)
+                    })
+                    .collect::<Result<Vec<_>, HostError>>()?;
+                params["paths"] = Value::Array(paths);
+            }
+        }
+    }
+    Ok(params)
+}
+
 pub async fn dispatch(
     state: Arc<HostState>,
     _app: AppHandle,
     call: Call,
     _channel: Option<Channel<Value>>,
 ) -> Result<Value, HostError> {
+    dispatch_call(state, call).await
+}
+
+async fn dispatch_call(state: Arc<HostState>, call: Call) -> Result<Value, HostError> {
     let _request_guard = RequestGuard(call.request_id.clone());
     let clone_method = call.method == "git_clone" || call.method == "git_clone_cleanup";
     let project_id = if clone_method {
@@ -273,46 +327,67 @@ pub async fn dispatch(
     } else {
         state.data_dir().to_path_buf()
     };
-    validate_params(&call)?;
-    let mut params = call.params.clone();
-    if let Some(repo_id) = params.get("repoId") {
-        if repo_id != &json!(crate::state::digest(root.as_os_str().as_encoded_bytes())) {
-            return Err(HostError::new(
-                "PERMISSION_DENIED",
-                "仓库标识与当前项目不匹配",
-            ));
+    let params = sidecar_params(&state, project_id.as_deref(), &root, &call)?;
+    let access = lock_repo(&root.to_string_lossy());
+    let lock = &access.gate;
+    if call.method == "git_auto_fetch" {
+        // Never queue a background request for a project that may no longer
+        // be visible. Only the tracking ref is updated, so local work can run.
+        let busy = |_| HostError::new("RESOURCE_BUSY", "稍后重新检查远端");
+        let _slot = AUTO_FETCH.try_lock().map_err(busy)?;
+        let _remote = access.remote.try_lock().map_err(busy)?;
+        drop(lock.try_read().map_err(busy)?);
+        let result = run_locked(&state, &call, &root, project_id, params, false).await?;
+        if result["changed"] == true {
+            access.schedule(&state, root, call);
         }
+        return Ok(result);
     }
-    if let Some(project_id) = &project_id {
-        if let Some(id) = params["fileId"].as_str() {
-            params["path"] = json!(relative_path(&root, &state.resolve_file(project_id, id)?)?);
-        }
-        for key in ["fileIds", "stagedFileIds"] {
-            if let Some(ids) = params[key].as_array() {
-                let paths = ids
-                    .iter()
-                    .map(|id| {
-                        let id = id
-                            .as_str()
-                            .ok_or_else(|| HostError::new("INVALID_ARGUMENT", "无效文件 ID"))?;
-                        relative_path(&root, &state.resolve_file(project_id, id)?)
-                    })
-                    .collect::<Result<Vec<_>, HostError>>()?;
-                params["paths"] = json!(paths);
-            }
-        }
+    // Wait outside the worktree gate so a remote operation waiting for an
+    // existing fetch cannot hold up diffs, status or local index changes.
+    let _remote = if call.method == "git_mutate" && matches!(
+        call.params["operation"].as_str(), Some("fetch" | "pull" | "push" | "switch" | "createBranch")
+    ) {
+        Some(access.remote.lock().await)
+    } else {
+        None
+    };
+    // Let a preview run alongside the sidebar's status refresh. Writes and
+    // operations with side effects still acquire exclusive access.
+    let (_reader, _writer) = match call.method.as_str() {
+        "git_status" | "git_diff_previews" | "git_diff_page" => (Some(lock.read().await), None),
+        "git_branches" if params["refsOnly"] == true => (Some(lock.read().await), None),
+        "git_diff" if params["expectedFileToken"].is_string() => (Some(lock.read().await), None),
+        _ => (None, Some(lock.write().await)),
+    };
+    let result = run_locked(&state, &call, &root, project_id, params, clone_method).await;
+    if result.is_ok() && call.method == "git_mutate" && call.params["operation"] == "fetch" {
+        access.schedule(&state, root, call);
+    } else if call.method != "git_status" {
+        // Count idle time from completion. Periodic status polling is exempt.
+        access.note_activity();
     }
-    let lock = lock_repo(&root.to_string_lossy());
-    let _guard = lock.lock().await;
-    crate::extensions::extension_gate(&state, "horizon.git", project_id.as_deref())?;
+    result
+}
+
+async fn run_locked(
+    state: &HostState,
+    call: &Call,
+    root: &Path,
+    project_id: Option<String>,
+    params: Value,
+    clone_method: bool,
+) -> Result<Value, HostError> {
+    crate::extensions::extension_gate(state, "horizon.git", project_id.as_deref())?;
     if state.is_cancelled(&call.request_id) || request_revoked(&call.request_id) {
         return Err(HostError::new("CANCELLED", "操作已取消"));
     }
     if let Some(project_id) = &project_id {
-        check_dirty(&state, project_id, &call)?;
+        check_dirty(state, project_id, call)?;
     }
-    let settings = crate::settings::effective_for(&state, project_id.as_deref())?;
-    let request = json!({"method":call.method,"root":root,"cacheDir":state.data_dir().join("git-cache"),"params":params,"gitPath":settings["git.path"]});
+    let git_path = crate::settings::git_path(state, project_id.as_deref(), call.method == "git_auto_fetch")?;
+    let mut request = json!({"method":call.method,"root":root,"cacheDir":state.data_dir().join("git-cache"),"gitPath":git_path});
+    request["params"] = params;
     let mut command = Command::new(executable()?);
     command
         .stdin(std::process::Stdio::piped())
@@ -395,7 +470,29 @@ pub async fn dispatch(
     let mut process_poll = tokio::time::interval(Duration::from_millis(80));
     loop {
         tokio::select! {
-            line=lines.next_line()=>{match line{Ok(Some(line))=>{let event:Value=serde_json::from_str(&line).map_err(|_|HostError::new("EXTENSION_FAILED","Git 服务返回无效消息"))?;match event["type"].as_str(){Some("progress")=>{let _=state.emit_task(&call.request_id,json!({"type":"progress","phase":event["phase"]}));},Some("result")=>result=Some(Ok(event["data"].clone())),Some("error")=>result=Some(Err(serde_json::from_value(event["error"].clone()).unwrap_or_else(|_|HostError::new("GIT_COMMAND_FAILED","Git 操作失败")))),_=>{}}},Ok(None)=>break,Err(e)=>{result=Some(Err(HostError::new("IO_ERROR",e.to_string())));break;}}},
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    let mut event: Value = serde_json::from_str(&line)
+                        .map_err(|_| HostError::new("EXTENSION_FAILED", "Git 服务返回无效消息"))?;
+                    match event["type"].as_str() {
+                        Some("filesApplied") if call.method == "git_mutate" => {
+                            let _ = state.emit_task_data(&call.request_id, "filesApplied", event["failed"].take());
+                        }
+                        Some("progress") => {
+                            let _ = state.emit_task(&call.request_id, json!({"type":"progress","phase":event["phase"]}));
+                        }
+                        Some("result") => result = Some(Ok(event["data"].take())),
+                        Some("error") => result = Some(Err(serde_json::from_value(event["error"].take())
+                            .unwrap_or_else(|_| HostError::new("GIT_COMMAND_FAILED", "Git 操作失败")))),
+                        _ => {}
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    result = Some(Err(HostError::new("IO_ERROR", e.to_string())));
+                    break;
+                }
+            },
             _ = process_poll.tick() => {
                 if state.is_cancelled(&call.request_id) || request_revoked(&call.request_id) {
                     cancelled = true;
@@ -426,7 +523,7 @@ pub async fn dispatch(
     if cancelled && result.is_none() {
         let uncertain = call.method == "git_mutate"
             && matches!(
-                params["operation"].as_str(),
+                call.params["operation"].as_str(),
                 Some("commit" | "push" | "pull")
             );
         return Err(HostError::new(
@@ -451,14 +548,17 @@ pub async fn dispatch(
         ))
     })?;
     if let Some(project_id) = &project_id {
-        map_files(&state, project_id, &root, &mut data)?;
+        map_files(state, project_id, root, &mut data)?;
         if call.method == "git_conflict_get" {
             data["workingFile"] = data["file"].clone();
         }
         if call.method == "git_discard_plan" {
+            // Match the sidecar's ten-minute lifetime. Only the mapped IDs
+            // are needed here to detect unsaved edits before discarding.
+            let expires = chrono::Utc::now() + chrono::Duration::minutes(10);
             state.plans.lock().unwrap().insert(
                 format!("git-discard-{}", data["planId"].as_str().unwrap_or("")),
-                data.clone(),
+                json!({"files":data["files"],"expiresAt":expires.to_rfc3339()}),
             );
         }
         if call.method == "git_mutate" || call.method == "git_conflict_resolve" {
@@ -476,7 +576,7 @@ pub async fn dispatch(
                 .as_str()
                 .ok_or_else(|| HostError::new("EXTENSION_FAILED", "缺少克隆结果"))?,
         );
-        let registration = state.register_project(path, params["workspaceId"].as_str(), None)?;
+        let registration = state.register_project(path, call.params["workspaceId"].as_str(), None)?;
         data["project"] = registration["project"].clone();
         data["reused"] = registration["reused"].clone();
     }
@@ -485,6 +585,8 @@ pub async fn dispatch(
 fn validate_params(call: &Call) -> Result<(), HostError> {
     let fields: &[&str] = match call.method.as_str() {
         "git_status" => &["refresh", "includeBranches"],
+        "git_auto_fetch" => &["repoId", "sourceRef", "upstream"],
+        "git_diff_previews" => &["repoId", "fileIds", "base"],
         "git_detect" | "git_identity" => &[],
         "git_diff" => &[
             "repoId",
@@ -494,11 +596,12 @@ fn validate_params(call: &Call) -> Result<(), HostError> {
             "parentOid",
             "originalPath",
             "expectedRepoToken",
+            "expectedFileToken",
             "fullContext",
         ],
-        "git_diff_page" => &["diffId", "cursor"],
+        "git_diff_page" => &["diffId", "cursor", "throughFirstChange"],
         "git_history" => &["repoId", "cursor", "limit"],
-        "git_branches" => &["repoId"],
+        "git_branches" => &["repoId", "refsOnly"],
         "git_compare" => &["repoId", "source", "target"],
         "git_conflict_get" => &["repoId", "fileId", "expectedRepoToken"],
         "git_blob_read" => &["repoId", "blob", "cursor", "limitBytes"],
@@ -507,11 +610,14 @@ fn validate_params(call: &Call) -> Result<(), HostError> {
         "git_mutate" => &[
             "repoId",
             "expectedRepoToken",
+            "expectedFileTokens",
             "operation",
             "fileIds",
             "stagedFileIds",
             "message",
             "remote",
+            "upstream",
+            "trackRemote",
             "branch",
             "strategy",
             "sourceRef",
@@ -531,6 +637,9 @@ fn validate_params(call: &Call) -> Result<(), HostError> {
     crate::protocol::allowed(&call.params, fields)
 }
 fn check_dirty(state: &HostState, project_id: &str, call: &Call) -> Result<(), HostError> {
+    if !matches!(call.method.as_str(), "git_conflict_resolve" | "git_discard_plan" | "git_mutate") {
+        return Ok(());
+    }
     let dirty = state.dirty_documents(Some(project_id));
     if dirty.is_empty() {
         return Ok(());
@@ -545,13 +654,14 @@ fn check_dirty(state: &HostState, project_id: &str, call: &Call) -> Result<(), H
             "请先处理未保存文档，再切换分支或拉取",
         ));
     }
-    let mut ids = Vec::<String>::new();
+    let mut ids = HashSet::<String>::new();
     if call.method == "git_conflict_resolve" {
         if let Some(id) = p["fileId"].as_str() {
-            ids.push(id.into());
+            ids.insert(id.into());
         }
     }
     if call.method == "git_discard_plan"
+        || (call.method == "git_mutate" && p["operation"] == "discard")
         || (call.method == "git_mutate" && p["operation"] == "stage" && p["allowDirtyDisk"] != true)
     {
         ids.extend(
@@ -581,7 +691,7 @@ fn check_dirty(state: &HostState, project_id: &str, call: &Call) -> Result<(), H
     if dirty.iter().any(|d| {
         d["fileId"]
             .as_str()
-            .is_some_and(|id| ids.iter().any(|i| i == id))
+            .is_some_and(|id| ids.contains(id))
     }) {
         return Err(HostError::new(
             "RESOURCE_BUSY",
@@ -596,28 +706,30 @@ fn map_files(
     root: &Path,
     value: &mut Value,
 ) -> Result<(), HostError> {
+    let mut file_ref = state.file_ref_mapper(project_id);
+    map_file_refs(&mut file_ref, root, value)
+}
+fn map_file_refs(
+    file_ref: &mut impl FnMut(&Path) -> Result<Value, HostError>,
+    root: &Path,
+    value: &mut Value,
+) -> Result<(), HostError> {
     if let Some(object) = value.as_object_mut() {
-        if let Some(path) = object
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        {
-            let file = state.file_ref(project_id, &root.join(path))?;
-            object.insert(
-                "file".into(),
-                serde_json::to_value(file)
-                    .map_err(|e| HostError::new("IO_ERROR", e.to_string()))?,
-            );
-            if let Some(id) = object.get("file").and_then(|v| v.get("fileId")).cloned() {
+        if let Some(path) = object.get("path").and_then(Value::as_str) {
+            let file = file_ref(&root.join(path))?;
+            if let Some(id) = file.get("fileId").cloned() {
                 object.insert("fileId".into(), id);
             }
+            object.insert("file".into(), file);
         }
         for child in object.values_mut() {
-            map_files(state, project_id, root, child)?;
+            if child.is_array() || child.is_object() {
+                map_file_refs(file_ref, root, child)?;
+            }
         }
     } else if let Some(array) = value.as_array_mut() {
         for child in array {
-            map_files(state, project_id, root, child)?;
+            map_file_refs(file_ref, root, child)?;
         }
     }
     Ok(())
@@ -657,7 +769,9 @@ pub async fn read_diff_snapshot(
     if data["repoId"] != crate::state::digest(root.as_os_str().as_encoded_bytes()) {
         return Err(HostError::new("PERMISSION_DENIED", "差异不属于当前项目"));
     }
-    if data["repoToken"] != expected_repo_token {
+    // A file-scoped display read only checked this path. AI context must
+    // come from the separate repository-verified compact diff request.
+    if data["fileToken"].is_string() || data["repoToken"] != expected_repo_token {
         return Err(HostError::new(
             "STALE_VERSION",
             "所选差异版本已变化，请重新选择",
@@ -685,4 +799,89 @@ pub async fn read_diff_snapshot(
     Ok(
         json!({"diffId":diff_id,"repoToken":data["repoToken"],"base":data["base"],"file":file,"text":patch,"byteLength":data["byteLength"],"readOnly":true}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn mapped_snapshot_reuses_ids_and_stage_checks_the_original_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HostState::new(dir.path().join("data")).unwrap();
+        let project = dir.path().join("repo");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src/one.ts"), "one").unwrap();
+        let record = state.register_project(project, None, None).unwrap();
+        let id = record["project"]["id"].as_str().unwrap();
+        let root = state.project_root(id).unwrap();
+        let paths = ["src/one.ts", "src/deleted.ts", "gone/sub/a.ts"];
+        let files: Vec<_> = paths.iter().map(|p| json!({"path": p})).collect();
+        let mut data = json!({"snapshot":{"files": files}, "perFile":[{"path":paths[0]}]});
+        map_files(&state, id, &root, &mut data).unwrap();
+        let mapped = data["snapshot"]["files"].as_array().unwrap();
+        for (file, path) in mapped.iter().zip(paths) {
+            assert_eq!(file["file"], state.file_ref(id, &root.join(path)).unwrap());
+            assert_eq!(file["fileId"], file["file"]["fileId"]);
+        }
+        assert_eq!(mapped[0]["file"], data["perFile"][0]["file"]);
+        let ids: Vec<_> = mapped.iter().map(|f| &f["fileId"]).collect();
+        let mut call = Call {
+            protocol_version: 1, request_id: "stage".into(), method: "git_mutate".into(),
+            scope: json!({"kind":"project","projectId":id}), idempotency_key: None,
+            params: json!({"operation":"stage","fileIds":ids,"expectedRepoToken":"version"}),
+        };
+        let params = sidecar_params(&state, Some(id), &root, &call).unwrap();
+        assert!(params.get("fileIds").is_none());
+        assert_eq!(params["expectedRepoToken"], "version");
+        for (path, file) in params["paths"].as_array().unwrap().iter().zip(mapped) {
+            assert_eq!(*path, file["file"]["displayPath"]);
+        }
+        state.documents.lock().unwrap().insert("draft".into(), crate::state::Document {
+            meta: json!({"file":mapped[0]["file"],"state":"dirty"}),
+        });
+        assert_eq!(check_dirty(&state, id, &call).unwrap_err().code, "RESOURCE_BUSY");
+        call.params["allowDirtyDisk"] = json!(true);
+        check_dirty(&state, id, &call).unwrap();
+        call.params["operation"] = json!("discard");
+        call.params["expectedFileTokens"] = json!(["a", "b", "c"]);
+        assert_eq!(check_dirty(&state, id, &call).unwrap_err().code, "RESOURCE_BUSY");
+        let params = sidecar_params(&state, Some(id), &root, &call).unwrap();
+        assert_eq!(params["expectedFileTokens"], json!(["a", "b", "c"]));
+        assert_eq!(sidecar_params(&state, Some("elsewhere"), &root, &call).unwrap_err().code, "PERMISSION_DENIED");
+        let mut unrelated = json!({"path":dir.path().join("outside")});
+        assert_eq!(map_files(&state, id, &root, &mut unrelated).unwrap_err().code, "PERMISSION_DENIED");
+    }
+
+    #[test]
+    fn mapped_sibling_cannot_authorize_a_redirected_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HostState::new(dir.path().join("data")).unwrap();
+        let project = dir.path().join("repo");
+        fs::create_dir_all(project.join("src")).unwrap();
+        let record = state.register_project(project, None, None).unwrap();
+        let id = record["project"]["id"].as_str().unwrap();
+        let root = state.project_root(id).unwrap();
+        let entry = root.join("src/file");
+        let mut map = state.file_ref_mapper(id);
+        map(&root.join("src/other")).unwrap();
+        let file = map(&entry).unwrap();
+        let file_id = file["fileId"].as_str().unwrap();
+        assert_eq!(state.resolve_file(id, file_id).unwrap(), entry);
+        fs::remove_dir(root.join("src")).unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("src")).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_dir(&outside, root.join("src")) {
+            if e.raw_os_error() == Some(1314) { return; } // No symlink privilege.
+            panic!("{e}");
+        }
+        assert_eq!(state.resolve_file(id, file_id).unwrap_err().code, "PERMISSION_DENIED");
+        fs::write(outside.join("file"), "outside").unwrap();
+        assert_eq!(state.resolve_file(id, file_id).unwrap_err().code, "PERMISSION_DENIED");
+        assert_eq!(state.file_ref_mapper(id)(&entry).unwrap_err().code, "PERMISSION_DENIED");
+    }
 }

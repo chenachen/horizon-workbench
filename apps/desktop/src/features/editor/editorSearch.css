@@ -1,0 +1,104 @@
+/* Float the panel group so CodeMirror can still measure its scroll margin. */
+.cm-editor .cm-panels-top:has(> .cm-search:only-child) {
+  position: absolute;
+  inset: 5px 14px auto auto;
+  width: min(420px, calc(100% - 20px));
+  max-height: calc(100% - 10px);
+  overflow: auto;
+  scrollbar-width: thin;
+  border: 1px solid var(--h-line);
+  border-radius: 6px;
+  background: var(--h-low);
+  box-shadow: 0 3px 12px #06102226;
+  container-type: inline-size;
+}
+
+.cm-editor .cm-panel.cm-search {
+  display: flex;
+  gap: 3px;
+  padding: 4px;
+  color: var(--h-ink);
+  font-size: clamp(12px, var(--ui-font-size), 14px);
+  line-height: 1.25;
+}
+
+.cm-find-body {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 4px;
+}
+
+.cm-find-actions, .cm-find-field {
+  display: flex;
+  align-items: center;
+}
+
+.cm-editor .cm-search .cm-find-field,
+.cm-editor .cm-panel.cm-search input[name] {
+  height: 25px;
+  min-height: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0 6px;
+  background: var(--h-surface);
+  border: 1px solid var(--h-line);
+  border-radius: 4px;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+
+.cm-editor .cm-search .cm-find-field { padding: 0 1px 0 0; }
+.cm-editor .cm-search .cm-find-field input[name=search] {
+  flex: 1;
+  height: 100%;
+  background: transparent;
+  border: 0;
+}
+.cm-editor .cm-search .cm-find-field:focus-within,
+.cm-editor .cm-search input[name=replace]:focus { border-color: var(--h-accent); }
+.cm-editor .cm-search .cm-find-field:has([aria-invalid=true]) { border-color: var(--h-red); }
+
+.cm-editor .cm-panel.cm-search button {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 3px;
+  outline-offset: -2px;
+}
+.cm-editor .cm-panel.cm-search button[name=close] { position: static; background: transparent; }
+.cm-editor .cm-panel.cm-search button[name=toggle] { width: 16px; height: auto; }
+.cm-editor .cm-panel.cm-search button:enabled:hover { background: var(--h-high); }
+.cm-editor .cm-panel.cm-search button[aria-pressed=true] {
+  color: var(--h-on-tonal);
+  background: var(--h-tonal);
+  box-shadow: inset 0 0 0 1px var(--h-accent);
+}
+.cm-search button svg { width: 16px; height: 16px; }
+.cm-search button[aria-expanded=true] svg { transform: rotate(90deg); }
+.cm-find-actions output {
+  width: 74px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* Split diffs and editor previews can be much narrower than the window. */
+@container (max-width: 340px) {
+  .cm-find-field, .cm-find-actions:has(output) { grid-column: 1 / -1; }
+  .cm-find-actions output { flex: 1; min-width: 0; }
+}
+
+@container (max-width: 189px) {
+  .cm-find-actions:has(output) { flex-wrap: wrap; justify-content: space-between; }
+  .cm-find-actions output { flex-basis: 100%; }
+}

@@ -1,0 +1,41 @@
+.cm-minimap {
+  position: sticky;
+  top: 0;
+  right: 0;
+  z-index: 200;
+  flex: none;
+  max-width: 18%;
+  overflow: hidden;
+  background: var(--h-surface);
+  color: var(--h-ink);
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+.cm-minimap canvas {
+  display: block;
+  width: 92%;
+  height: 100%;
+  margin-inline: 4%;
+  opacity: .69;
+  pointer-events: none;
+}
+.cm-minimap-viewport {
+  position: absolute;
+  inset: 0 0 auto;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--h-ink) 12%, transparent);
+  opacity: 0;
+  cursor: grab;
+}
+.cm-minimap.show-viewport .cm-minimap-viewport,
+.cm-minimap:is(:hover, :focus-visible, .dragging) .cm-minimap-viewport { opacity: 1; }
+.cm-minimap:hover .cm-minimap-viewport,
+.cm-minimap:focus-visible .cm-minimap-viewport {
+  background: color-mix(in srgb, var(--h-ink) 20%, transparent);
+}
+.cm-minimap.dragging, .cm-minimap.dragging .cm-minimap-viewport { cursor: grabbing; }
+.cm-minimap.dragging .cm-minimap-viewport {
+  background: color-mix(in srgb, var(--h-accent) 28%, transparent);
+}
+.cm-minimap:focus-visible { outline: 2px solid var(--h-accent); outline-offset: -2px; }

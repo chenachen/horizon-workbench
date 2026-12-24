@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, io::Write, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Mutex}};
 use tauri::ipc::Channel;
 
+mod file_paths;
+pub use file_paths::FilePaths;
+
 pub fn id() -> String { uuid::Uuid::new_v4().to_string() }
 pub fn digest(bytes: impl AsRef<[u8]>) -> String { format!("{:x}", Sha256::digest(bytes)) }
 pub fn now() -> String { chrono::Utc::now().to_rfc3339() }
@@ -61,17 +64,32 @@ pub struct Registry {
     pub workspaces: Vec<Value>,
     pub projects: Vec<Value>,
     pub roots: HashMap<String, String>,
-    pub paths: HashMap<String, (String, String)>,
+    pub paths: FilePaths,
     pub sessions: HashMap<String, Value>,
     #[serde(default)]
     pub external_file_grants: std::collections::HashSet<String>,
+}
+impl Registry {
+    pub(crate) fn relocate_paths(&mut self, project: &str, from: &Path, to: &Path) -> Result<Vec<std::sync::Arc<str>>, HostError> {
+        let displaced = self.paths.relocate(project, from, to)?;
+        if !displaced.is_empty() {
+            if let Some(session) = self.sessions.get_mut(project) {
+                self.paths.prune_session(session);
+            }
+        }
+        Ok(displaced)
+    }
+
+    pub(crate) fn remove_project_paths(&mut self, project: &str) {
+        self.paths.remove_project(project, &mut self.external_file_grants);
+    }
 }
 impl Default for Registry {
     fn default() -> Self {
         let default_id = id();
         Self {schema_version:1, revision:1, default_workspace_id:default_id.clone(),
             workspaces:vec![json!({"id":default_id,"name":"默认工作区","projectIds":[],"revision":1})],
-            projects:vec![],roots:HashMap::new(),paths:HashMap::new(),sessions:HashMap::new(),external_file_grants:Default::default()}
+            projects:vec![],roots:HashMap::new(),paths:FilePaths::default(),sessions:HashMap::new(),external_file_grants:Default::default()}
     }
 }
 
@@ -80,14 +98,28 @@ pub struct Document { pub meta: Value }
 pub struct Subscription { pub request_id:String, pub scope:Value, pub topics:Vec<String>, pub channel:Channel<Value>, pub seq:u64 }
 pub struct TaskRecord {
     pub id:String, pub call:Call, pub state:String, pub cancelled:bool, pub seq:u64,
-    pub ack:u64, pub events:std::collections::VecDeque<Value>, pub ring_bytes:usize,
+    pub ack:u64, pub events:std::collections::VecDeque<(Value, usize)>, pub ring_bytes:usize,
     pub channel:Option<Channel<Value>>, pub terminal:Option<Value>, pub updated:std::time::Instant,
+}
+impl TaskRecord {
+    // Account for each serialized event once, even when a slow consumer
+    // makes several producers recheck the stream's backpressure window.
+    pub(crate) fn pending_bytes(&self) -> usize {
+        if self.channel.is_none() { return 0; }
+        self.events.iter().rev()
+            .take_while(|(event, _)| event["seq"].as_u64().unwrap_or(0) > self.ack)
+            .filter(|(event, _)| event["payload"]["type"] == "data")
+            .map(|(_, bytes)| bytes).sum()
+    }
 }
 pub struct IdempotencyRecord { pub digest:String, pub result:Value, pub bytes:usize, pub at:std::time::Instant }
 
 pub struct HostState {
     data_dir: PathBuf,
     pub registry:Mutex<Registry>,
+    persist_lock: Mutex<()>,
+    paths_changed: AtomicBool,
+    pub(crate) extension_snapshot: Mutex<Option<(Vec<u8>, std::sync::Arc<Value>)>>,
     pub epochs:Mutex<HashMap<String,u64>>,
     pub documents:Mutex<HashMap<String,Document>>,
     pub selections:Mutex<HashMap<String,(PathBuf,std::time::Instant)>>,
@@ -103,11 +135,9 @@ pub struct HostState {
     pub shutdown_allowed:AtomicBool,
     pub watchers:Mutex<HashMap<String,notify::RecommendedWatcher>>,
     pub entity_revisions:Mutex<HashMap<String,u64>>,
-    pub path_index:Mutex<HashMap<(String,String),String>>,
     pub last_activity:Mutex<HashMap<String,std::time::Instant>>,
-    pub path_search_cache:Mutex<HashMap<String,(ArcPaths,bool)>>,
+    pub path_search_cache:Mutex<HashMap<String,std::sync::Arc<crate::search::paths::ProjectPaths>>>,
 }
-pub type ArcPaths=std::sync::Arc<Vec<PathBuf>>;
 impl HostState {
     pub fn new(data_dir:PathBuf) -> Result<Self,HostError> {
         fs::create_dir_all(&data_dir)?;
@@ -116,6 +146,9 @@ impl HostState {
         let registry_path=data_dir.join("registry.json");
         let mut registry:Registry=if registry_path.exists(){serde_json::from_slice(&fs::read(&registry_path)?)?}else{Registry::default()};
         if registry.schema_version!=1 {return Err(HostError::new("CONFIG_VERSION_UNSUPPORTED","项目配置版本不受支持"));}
+        for (id, session) in &mut registry.sessions {
+            if id != "__app" { registry.paths.prune_session(session); }
+        }
         for project in &mut registry.projects {
             project["state"]=json!("registered");
             if let Some(path) = project["rootDisplayPath"].as_str().map(str::to_owned) {
@@ -128,12 +161,37 @@ impl HostState {
             }
         }
         atomic_json(&registry_path,&registry)?;
-        let path_index=registry.paths.iter().map(|(id,record)|(record.clone(),id.clone())).collect();
         for d in ["recovery","cache","exports","assets"] { fs::create_dir_all(data_dir.join(d))?; }
-        Ok(Self {data_dir,registry:Mutex::new(registry),epochs:Mutex::new(HashMap::new()),documents:Mutex::new(HashMap::new()),selections:Mutex::new(HashMap::new()),tasks:Mutex::new(HashMap::new()),subscriptions:Mutex::new(HashMap::new()),idempotency:Mutex::new(HashMap::new()),plans:Mutex::new(HashMap::new()),cursors:Mutex::new(HashMap::new()),search_results:Mutex::new(HashMap::new()),write_lock:tokio::sync::Mutex::new(()),file_lock:Mutex::new(()),credentials:Mutex::new(HashMap::new()),shutdown_allowed:AtomicBool::new(false),watchers:Mutex::new(HashMap::new()),entity_revisions:Mutex::new(HashMap::new()),path_index:Mutex::new(path_index),last_activity:Mutex::new(HashMap::new()),path_search_cache:Mutex::new(HashMap::new())})
+        Ok(Self {data_dir,persist_lock:Mutex::new(()),paths_changed:AtomicBool::new(false),extension_snapshot:Mutex::new(None),registry:Mutex::new(registry),epochs:Mutex::new(HashMap::new()),documents:Mutex::new(HashMap::new()),selections:Mutex::new(HashMap::new()),tasks:Mutex::new(HashMap::new()),subscriptions:Mutex::new(HashMap::new()),idempotency:Mutex::new(HashMap::new()),plans:Mutex::new(HashMap::new()),cursors:Mutex::new(HashMap::new()),search_results:Mutex::new(HashMap::new()),write_lock:tokio::sync::Mutex::new(()),file_lock:Mutex::new(()),credentials:Mutex::new(HashMap::new()),shutdown_allowed:AtomicBool::new(false),watchers:Mutex::new(HashMap::new()),entity_revisions:Mutex::new(HashMap::new()),last_activity:Mutex::new(HashMap::new()),path_search_cache:Mutex::new(HashMap::new())})
     }
     pub fn data_dir(&self)->&Path { &self.data_dir }
-    pub fn persist(&self)->Result<(),HostError> { atomic_json(&self.data_dir.join("registry.json"),&*self.registry.lock().unwrap()) }
+    fn mark_paths_changed(&self) {
+        self.paths_changed.store(true, Ordering::Release);
+    }
+    pub fn persist_paths(&self) -> Result<(), HostError> {
+        self.persist_registry(true)
+    }
+    pub fn persist(&self) -> Result<(), HostError> {
+        self.persist_registry(false)
+    }
+    fn persist_registry(&self, paths_only: bool) -> Result<(), HostError> {
+        // Serialize writers, but let other commands look up files while the
+        // temporary file is flushed and renamed. New paths during that flush
+        // remain dirty for the next writer.
+        let _writer = self.persist_lock.lock().unwrap();
+        let bytes = {
+            let registry = self.registry.lock().unwrap();
+            if paths_only && !self.paths_changed.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let bytes = serde_json::to_vec(&*registry)?;
+            self.paths_changed.store(false, Ordering::Release);
+            bytes
+        };
+        let result = atomic_write(&self.data_dir.join("registry.json"), &bytes, None);
+        if result.is_err() { self.mark_paths_changed(); }
+        result
+    }
     pub fn project_root(&self,project_id:&str)->Result<PathBuf,HostError> {
         let reg=self.registry.lock().unwrap();
         native_decode(reg.roots.get(project_id).ok_or_else(||HostError::new("NOT_FOUND","项目不存在"))?)
@@ -161,17 +219,51 @@ impl HostState {
     pub fn file_ref(&self,project_id:&str,path:&Path)->Result<Value,HostError> {
         let root=self.project_root(project_id)?;
         let absolute=normalized_entry(&if path.is_absolute(){path.to_owned()}else{root.join(path)})?;
-        if !absolute.starts_with(&root) || absolute.components().any(|c|matches!(c,std::path::Component::ParentDir)) {return Err(HostError::new("PERMISSION_DENIED","文件超出项目范围"));}
-        let encoded=native_encode(&absolute);
+        self.register_file_ref(project_id, &root, &absolute)
+    }
+    /// For one directory listing or Git response only. Cache the identity of a
+    /// parent directory, never access to a file. resolve_file still checks the
+    /// live filesystem when an ID is used, including symlinks at the leaf.
+    pub(crate) fn file_ref_mapper<'a>(&'a self, project_id: &'a str)
+        -> impl FnMut(&Path) -> Result<Value, HostError> + 'a
+    {
+        let mut parents = HashMap::<PathBuf, PathBuf>::new();
+        move |path| {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return self.file_ref(project_id, path);
+            };
+            if !path.is_absolute() { return self.file_ref(project_id, path); }
+            let root = self.project_root(project_id)?;
+            let absolute = if let Some(directory) = parents.get(parent) {
+                directory.join(name)
+            } else {
+                let normalized = normalized_entry(path)?;
+                if let Some(directory) = normalized.parent() {
+                    parents.insert(parent.to_owned(), directory.to_owned());
+                }
+                normalized
+            };
+            self.register_file_ref(project_id, &root, &absolute)
+        }
+    }
+    /// Accept only paths collected under the canonical project root. Registering
+    /// an identity grants no file access: resolve_file checks the live path.
+    pub(crate) fn register_file_ref(&self, project_id: &str, root: &Path, absolute: &Path) -> Result<Value, HostError> {
+        if !absolute.starts_with(root) || absolute.components().any(|c|matches!(c,std::path::Component::ParentDir)) {return Err(HostError::new("PERMISSION_DENIED","文件超出项目范围"));}
+        let encoded=native_encode(absolute);
         let mut registry=self.registry.lock().unwrap();
-        let key=(project_id.to_owned(),encoded);let mut index=self.path_index.lock().unwrap();
-        let file_id=index.get(&key).cloned().unwrap_or_else(||{let stable=digest(format!("{project_id}\0{}",key.1));if registry.paths.get(&stable).is_some_and(|previous|previous!=&key){id()}else{stable}});
-        registry.paths.insert(file_id.clone(),key.clone());index.insert(key,file_id.clone());
-        Ok(json!({"projectId":project_id,"fileId":file_id,"displayPath":absolute.strip_prefix(root).unwrap_or(&absolute).to_string_lossy()}))
+        let (file_id, inserted) = registry.paths.register(project_id, encoded);
+        if inserted { self.mark_paths_changed(); }
+        drop(registry);
+        Ok(json!({"projectId":project_id,"fileId":file_id,"displayPath":absolute.strip_prefix(root).unwrap_or(absolute).to_string_lossy()}))
     }
     pub fn authorized_file_ref(&self,project_id:&str,path:&Path)->Result<Value,HostError>{
         let path=normalized_entry(path)?;let root=self.project_root(project_id)?;if path.starts_with(&root){return self.file_ref(project_id,&path);}
-        let encoded=native_encode(&path);let file_id=digest(format!("{project_id}\0{encoded}"));let mut reg=self.registry.lock().unwrap();let key=(project_id.into(),encoded);reg.paths.insert(file_id.clone(),key.clone());reg.external_file_grants.insert(file_id.clone());self.path_index.lock().unwrap().insert(key,file_id.clone());
+        let mut reg = self.registry.lock().unwrap();
+        let (file_id, inserted) = reg.paths.register(project_id, native_encode(&path));
+        let granted = reg.external_file_grants.insert(file_id.to_string());
+        if inserted || granted { self.mark_paths_changed(); }
+        drop(reg);
         Ok(json!({"projectId":project_id,"fileId":file_id,"displayPath":path.to_string_lossy()}))
     }
     pub fn register_selection(&self,path:PathBuf)->String {
@@ -283,21 +375,17 @@ impl HostState {
         self.last_activity.lock().unwrap().remove(project);
         Ok(())
     }
-    pub fn invalidate_project_scope(&self,project:&str){let mut epochs=self.epochs.lock().unwrap();let epoch=epochs.entry(project.into()).or_default();*epoch=epoch.saturating_add(1);}
+    pub fn invalidate_project_scope(&self,project:&str){self.path_search_cache.lock().unwrap().remove(project);let mut epochs=self.epochs.lock().unwrap();let epoch=epochs.entry(project.into()).or_default();*epoch=epoch.saturating_add(1);}
     pub fn trim_task_cache(&self){
         let removed={let mut tasks=self.tasks.lock().unwrap();let mut completed=tasks.iter().filter(|(_,task)|task.terminal.is_some()).map(|(id,task)|(id.clone(),task.updated)).collect::<Vec<_>>();completed.sort_by_key(|(_,updated)|std::cmp::Reverse(*updated));let removed=completed.into_iter().enumerate().filter(|(index,(_,updated))|*index>=32||updated.elapsed().as_secs()>=600).map(|(_, (id,_))|id).collect::<std::collections::HashSet<_>>();tasks.retain(|id,_|!removed.contains(id));removed};
         self.search_results.lock().unwrap().retain(|id,_|!removed.contains(id));
         self.idempotency.lock().unwrap().retain(|_,record|!record.result["taskId"].as_str().is_some_and(|id|removed.contains(id)));
     }
-    pub fn cache_paths(&self,project:&str,paths:ArcPaths,truncated:bool){
-        let activity=self.last_activity.lock().unwrap();let mut cache=self.path_search_cache.lock().unwrap();cache.insert(project.into(),(paths,truncated));
-        loop{let bytes=cache.values().map(|(paths,_)|paths.iter().map(|path|path.as_os_str().len()).sum::<usize>()).sum::<usize>();if cache.len()<=4&&bytes<=64*1024*1024{break;}let oldest=cache.keys().filter(|id|id.as_str()!=project).min_by_key(|id|activity.get(*id)).cloned();if let Some(oldest)=oldest{cache.remove(&oldest);}else{break;}}
-    }
     pub fn credential_secret(&self,credential_ref:&str)->Result<String,HostError> {
         crate::settings::credential_secret(self,credential_ref)
     }
     pub fn notify(&self,topic:&str,entity_id:&str,revision:u64,change:&str) {
-        let project={let registry=self.registry.lock().unwrap();registry.paths.get(entity_id).map(|record|record.0.clone()).or_else(||registry.roots.contains_key(entity_id).then(||entity_id.to_owned()))};
+        let project={let registry=self.registry.lock().unwrap();registry.paths.get(entity_id).map(|record|record.0.to_owned()).or_else(||registry.roots.contains_key(entity_id).then(||entity_id.to_owned()))};
         self.notify_project(topic,entity_id,revision,change,project.as_deref());
     }
     pub fn notify_project(&self,topic:&str,entity_id:&str,revision:u64,change:&str,project:Option<&str>){
@@ -313,6 +401,9 @@ impl HostState {
             Some(path) => self.file_ref(project, path).ok().map(|file|
                 json!({"kind":"directory", "directoryId":file["fileId"]})),
         };
+        self.notify_file_change(project, entity_id, revision, detail);
+    }
+    pub(crate) fn notify_file_change(&self, project: &str, entity_id: &str, revision: u64, detail: Option<Value>) {
         self.notify_scoped("horizon.files.v1", entity_id, revision, "invalidate", Some(project), detail);
     }
     fn notify_scoped(&self,topic:&str,entity_id:&str,revision:u64,change:&str,project:Option<&str>,file_change:Option<Value>){
@@ -337,14 +428,13 @@ impl HostState {
     pub fn is_cancelled(&self,request_id:&str)->bool {self.tasks.lock().unwrap().values().find(|t|t.call.request_id==request_id).is_some_and(|t|t.cancelled)}
     pub fn emit_task_data(&self,request_id:&str,kind:&str,data:Value)->Result<(),HostError>{self.emit_task(request_id,json!({"type":"data","kind":kind,"data":data}))}
     pub fn emit_task(&self,request_id:&str,payload:Value)->Result<(),HostError> {
-        let payload_size=serde_json::to_vec(&payload)?.len();
         if payload["type"]=="data"{
+            let payload_size=serde_json::to_vec(&payload)?.len();
             if payload_size>65_536{return Err(HostError::new("RESOURCE_LIMIT","任务数据批次超过64 KiB"));}
             let started=std::time::Instant::now();
             loop{
                 let (waiting,cancelled)={let tasks=self.tasks.lock().unwrap();let task=tasks.values().find(|t|t.call.request_id==request_id).ok_or_else(||HostError::new("NOT_FOUND","任务不存在"))?;
-                    let pending=|task:&TaskRecord|->usize{if task.channel.is_none(){return 0;}task.events.iter().filter(|e|e["seq"].as_u64().unwrap_or(0)>task.ack&&e["payload"]["type"]=="data").map(|e|serde_json::to_vec(e).map_or(0,|v|v.len())).sum()};
-                    (task.channel.is_some()&&(pending(task)+payload_size>500*1024||tasks.values().map(pending).sum::<usize>()+payload_size>4*1024*1024),task.cancelled)};
+                    (task.channel.is_some()&&(task.pending_bytes()+payload_size>500*1024||tasks.values().map(TaskRecord::pending_bytes).sum::<usize>()+payload_size>4*1024*1024),task.cancelled)};
                 if !waiting{break;}if cancelled{return Err(HostError::new("CANCELLED","任务已请求停止"));}
                 if started.elapsed().as_secs()>15{return Err(HostError::new("RESOURCE_LIMIT","前端未确认数据，请重新附着任务或读取结果页"));}
                 if tokio::runtime::Handle::try_current().is_ok_and(|handle|handle.runtime_flavor()==tokio::runtime::RuntimeFlavor::MultiThread){tokio::task::block_in_place(||std::thread::sleep(std::time::Duration::from_millis(5)));}else{std::thread::sleep(std::time::Duration::from_millis(5));}
@@ -353,23 +443,91 @@ impl HostState {
         let mut tasks=self.tasks.lock().unwrap();
         let task=tasks.values_mut().find(|t|t.call.request_id==request_id).ok_or_else(||HostError::new("NOT_FOUND","任务不存在"))?;
         if task.terminal.is_some(){return Ok(());}
-        let size=payload_size;
-        if size>65_536 && payload["type"]=="data"{return Err(HostError::new("RESOURCE_LIMIT","任务数据批次超过64 KiB"));}
         if payload["type"]=="terminal"{task.state=payload["state"].as_str().unwrap_or("failed").into();task.terminal=Some(payload.clone());}
         if payload["type"]=="started"{task.state="running".into();}
         task.seq+=1; task.updated=std::time::Instant::now();
-        let event=json!({"protocolVersion":1,"event":"horizon.task.v1","taskId":task.id,"requestId":task.call.request_id,"scope":task.call.scope,"seq":task.seq,"payload":payload});
-        let event_size=serde_json::to_vec(&event)?.len();task.events.push_back(event.clone());task.ring_bytes+=event_size;
-        while task.ring_bytes>512*1024 && task.events.len()>1 {if let Some(front)=task.events.pop_front(){task.ring_bytes=task.ring_bytes.saturating_sub(serde_json::to_vec(&front).map_or(0,|b|b.len()));}}
+        let mut event=json!({"protocolVersion":1,"event":"horizon.task.v1","taskId":task.id,"requestId":task.call.request_id,"scope":task.call.scope,"seq":task.seq});
+        event["payload"] = payload;
+        let event_size=serde_json::to_vec(&event)?.len();task.events.push_back((event.clone(), event_size));task.ring_bytes+=event_size;
+        while task.ring_bytes>512*1024 && task.events.len()>1 {if let Some((_, bytes))=task.events.pop_front(){task.ring_bytes=task.ring_bytes.saturating_sub(bytes);}}
         if let Some(channel)=&task.channel {if channel.send(event).is_err(){task.channel=None;}}
         Ok(())
     }
     pub fn allow_shutdown(&self){self.shutdown_allowed.store(true,Ordering::SeqCst);}
 }
 
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn stream_accounting_respects_acknowledgments_and_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HostState::new(dir.path().into()).unwrap();
+        let call = Call {
+            protocol_version: 1, request_id: "stream".into(), method: "search_start".into(),
+            scope: json!({"kind":"app"}), params: json!({}), idempotency_key: None,
+        };
+        state.tasks.lock().unwrap().insert("t".into(), TaskRecord {
+            id: "t".into(), call, state: "running".into(), cancelled: false, seq: 0, ack: 0,
+            events: Default::default(), ring_bytes: 0, channel: Some(Channel::new(|_| Ok(()))),
+            terminal: None, updated: std::time::Instant::now(),
+        });
+        for _ in 0..14 {
+            state.emit_task_data("stream", "results", json!("a".repeat(48_000))).unwrap();
+            state.emit_task("stream", json!({"type":"progress"})).unwrap();
+            let mut tasks = state.tasks.lock().unwrap();
+            let task = tasks.get_mut("t").unwrap();
+            let sizes = task.events.iter().map(|(e, _)| serde_json::to_vec(e).unwrap().len()).sum::<usize>();
+            assert_eq!(task.ring_bytes, sizes);
+            assert!(sizes <= 512 * 1024);
+            assert_eq!(task.pending_bytes(), task.events[task.events.len()-2].1);
+            task.ack = task.seq;
+            assert_eq!(task.pending_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn registered_paths_skip_rewrites_and_failed_flushes_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let state = HostState::new(dir.path().join("data")).unwrap();
+        let project = state.register_project(root, None, None).unwrap();
+        let id = project["project"]["id"].as_str().unwrap();
+        let file = state.file_ref(id, Path::new("alpha")).unwrap();
+        state.persist_paths().unwrap();
+        let path = state.data_dir().join("registry.json");
+        let saved: Registry = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.paths.contains_key(file["fileId"].as_str().unwrap()));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(state.file_ref(id, Path::new("alpha")).unwrap(), file);
+        state.persist_paths().unwrap();
+        let next = state.file_ref(id, Path::new("beta")).unwrap();
+        assert!(state.persist_paths().is_err());
+        fs::remove_dir(&path).unwrap();
+        state.persist_paths().unwrap();
+        let saved: Registry = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.paths.contains_key(next["fileId"].as_str().unwrap()));
+    }
+}
+
 pub fn ensure_inside(root:&Path,path:&Path)->Result<(),HostError>{
     if !path.starts_with(root) || path.components().any(|c|matches!(c,std::path::Component::ParentDir)){return Err(HostError::new("PERMISSION_DENIED","路径超出项目范围"));}
-    let check=if path.try_exists()?{path.canonicalize()?}else{let mut parent=path.parent().ok_or_else(||HostError::new("INVALID_ARGUMENT","无效路径"))?;while !parent.try_exists()?{parent=parent.parent().ok_or_else(||HostError::new("NOT_FOUND","路径不存在"))?;}parent.canonicalize()?};
+    // Existing entries need only one lookup. A deleted or broken entry still
+    // requires verification of its nearest existing ancestor.
+    let check = match path.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            if path.try_exists()? { return Err(error.into()); }
+            let mut parent = path.parent().ok_or_else(|| HostError::new("INVALID_ARGUMENT","无效路径"))?;
+            while !parent.try_exists()? {
+                parent = parent.parent().ok_or_else(|| HostError::new("NOT_FOUND","路径不存在"))?;
+            }
+            parent.canonicalize()?
+        }
+    };
     if !check.starts_with(root){return Err(HostError::new("PERMISSION_DENIED","符号链接指向项目外部"));} Ok(())
 }
 

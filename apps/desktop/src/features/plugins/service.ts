@@ -129,13 +129,27 @@ export async function initializePlugins(projectId?: string, listUser = projectId
     return release;
   } catch (error) { release(); throw error; }
 }
+// Views mounted together can validate their leases with one native snapshot.
+// Stop sharing before the read starts: a later wake may supersede that read.
+const activationChecks = new Map<Scope, Promise<void>>();
+function checkActivation(projectId?: string) {
+  let pending = activationChecks.get(projectId);
+  if (!pending) {
+    pending = Promise.resolve().then(() => {
+      activationChecks.delete(projectId);
+      return refreshPlugins(projectId, true);
+    });
+    activationChecks.set(projectId, pending);
+  }
+  return pending;
+}
 export async function activatePlugin(id: string, projectId?: string, event: 'view' | 'command' | { kind: 'language'; id: string } = 'view') {
   if (!nativeAvailable()) return;
   // A view may unmount while native activation is still in flight.
   const release = retainScope(projectId);
   try {
     await listenForChanges();
-    await refreshPlugins(projectId, true);
+    await checkActivation(projectId);
     const state = pluginRuntime.getSnapshot(projectId).find(s => s.id === id);
     if (state?.runState === 'active' || state?.runState === 'activating' || !state?.effectiveEnabled || state.effectivePaused) return;
     const commandId = state?.manifest?.contributes.commands?.[0]?.id ?? `${id}.open`;

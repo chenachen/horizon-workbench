@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, CircleCheck, Cloud, Download, ExternalLink, KeyRound, Laptop, Pencil, Plug, Plus, RefreshCw, Trash2, TriangleAlert } from 'lucide-react';
 import { call, errorMessage, start } from '../../bridge';
 import { Modal } from '../../components/Modal';
-import { useDiscardConfirmation, useFormDirty, type FormDirtyListener } from '../../components/UnsavedChanges';
+import { useConfirmChanges, useFormState, type FormDirtyListener } from '../../components/UnsavedChanges';
 import type { AgentConnection } from './types';
 import { loadAgent } from './store';
 import './agent.css';
@@ -58,15 +58,26 @@ function ConnectionForm({ initial, credential, runtimePath, onDirtyChange, onClo
   const [name, setName] = useState(initial?.provider.label ?? ''), [provider, setProvider] = useState(initial?.provider.id ?? 'horizon-openai'), [api, setApi] = useState(initial?.provider.api ?? 'openai-completions'), [endpoint, setEndpoint] = useState(initial?.provider.endpoint ?? 'https://api.openai.com/v1'), [model, setModel] = useState(initial?.provider.model ?? ''), [key, setKey] = useState(''), [persistence, setPersistence] = useState(savedPersistence), [owner, setOwner] = useState(initial?.authOwner ?? 'horizon'), [saving, setSaving] = useState(false), [error, setError] = useState('');
   const [connectionId] = useState(() => initial?.connectionId ?? crypto.randomUUID());
   const dirty = name !== (initial?.provider.label ?? '') || provider !== (initial?.provider.id ?? 'horizon-openai') || api !== (initial?.provider.api ?? 'openai-completions') || endpoint !== (initial?.provider.endpoint ?? 'https://api.openai.com/v1') || model !== (initial?.provider.model ?? '') || owner !== (initial?.authOwner ?? 'horizon') || persistence !== savedPersistence || key !== '';
-  useFormDirty(dirty, onDirtyChange, saving);
-  const { confirmDiscard, confirmation } = useDiscardConfirmation();
-  const close = async () => { if (await confirmDiscard(dirty, saving)) onClose(); };
-  const save = async () => { setError(''); if (owner === 'horizon' && initial?.provider.credentialRef && persistence !== savedPersistence && !key) { setError('更改凭据保存方式需要重新输入 API key。'); return; } setSaving(true); try {
-    let credentialRef = initial?.provider.credentialRef;
-    if (key) { const result = await call<{ credentialRef: string }>('credential_set', { connectionId, secret: key, persistence }); credentialRef = result.credentialRef; }
-    await call('agent_connection_save', { expectedRevision: initial?.revision ?? 0, connection: { connectionId, adapterId: 'pi', runtime: runtimePath ? { source: 'userInstalled', executablePath: runtimePath, version: '1.4.0' } : initial?.runtime ?? { source: 'managed', version: '1.4.0' }, provider: { id: provider.trim(), api, endpoint: endpoint.trim(), model: model.trim(), label: name.trim(), ...(credentialRef ? { credentialRef } : {}) }, authOwner: owner } }); setKey(''); onSaved();
-  } catch (e) { setError(errorMessage(e)); } finally { setSaving(false); } };
-  return <><Modal title={initial ? '编辑模型连接' : '添加模型连接'} onClose={() => void close()} className="agent-connection-modal"><form className="agent-connection-form" onSubmit={e => { e.preventDefault(); void save(); }}>
+  const formRef = useRef<HTMLFormElement>(null);
+  const confirmChanges = useConfirmChanges();
+  const save = async () => {
+    setError('');
+    if (!provider.trim() || !model.trim() || !endpoint.trim() || !formRef.current?.checkValidity()) {
+      throw new Error('请填写提供商 ID、有效的服务地址和模型 ID。');
+    }
+    if (owner === 'horizon' && initial?.provider.credentialRef && persistence !== savedPersistence && !key) {
+      throw new Error('更改凭据保存方式需要重新输入 API key。');
+    }
+    setSaving(true);
+    try {
+      let credentialRef = initial?.provider.credentialRef;
+      if (key) { const result = await call<{ credentialRef: string }>('credential_set', { connectionId, secret: key, persistence }); credentialRef = result.credentialRef; }
+      await call('agent_connection_save', { expectedRevision: initial?.revision ?? 0, connection: { connectionId, adapterId: 'pi', runtime: runtimePath ? { source: 'userInstalled', executablePath: runtimePath, version: '1.4.0' } : initial?.runtime ?? { source: 'managed', version: '1.4.0' }, provider: { id: provider.trim(), api, endpoint: endpoint.trim(), model: model.trim(), label: name.trim(), ...(credentialRef ? { credentialRef } : {}) }, authOwner: owner } }); setKey(''); onSaved();
+    } finally { setSaving(false); }
+  };
+  const form = useFormState(dirty ? [{ label: 'AI 连接', save }] : [], saving, onDirtyChange);
+  const close = async () => { if (await confirmChanges(form)) onClose(); };
+  return <Modal title={initial ? '编辑模型连接' : '添加模型连接'} onClose={() => void close()} className="agent-connection-modal"><form ref={formRef} className="agent-connection-form" onSubmit={e => { e.preventDefault(); void save().catch(reason => setError(errorMessage(reason))); }}>
     <p className="agent-form-intro">由 Pi 使用这个连接。选择与你的服务一致的 API 协议。</p>
     <label>连接名称<input autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="例如：开发助手" /></label>
     <div className="agent-form-grid"><label>提供商 ID<input required value={provider} onChange={e => setProvider(e.target.value)} /></label><label>API 协议<select value={api} onChange={e => setApi(e.target.value)}><option value="openai-completions">OpenAI Chat Completions</option><option value="openai-responses">OpenAI Responses</option><option value="anthropic-messages">Anthropic Messages</option><option value="google-generative-ai">Google Generative AI</option></select></label></div>
@@ -75,5 +86,5 @@ function ConnectionForm({ initial, credential, runtimePath, onDirtyChange, onClo
     <label>认证归属<select value={owner} onChange={e => setOwner(e.target.value as AgentConnection['authOwner'])}><option value="horizon">Horizon API key</option><option value="external">本地服务 / 外部认证</option><option value="runtime">Pi 已有认证</option></select></label>
     {owner === 'horizon' ? <><label>API key<input type="password" autoComplete="off" value={key} onChange={e => setKey(e.target.value)} placeholder={credential?.configured ? '已保存，留空保持原凭据' : expiredSession ? '会话凭据已过期，请重新输入' : '输入凭据'} /><small><KeyRound size={12} />{credentialHint}</small></label><label className="agent-inline-label">凭据保存<select value={persistence} onChange={e => setPersistence(e.target.value as CredentialMetadata['persistence'])}><option value="system">系统凭据存储</option><option value="session">仅本次应用会话</option></select></label></> : owner === 'runtime' ? <p className="agent-notice">Pi 认证保存在 Horizon 专用 Pi 目录的 auth.json，由 Pi 管理。完成配置后可查看认证目录；不会读取用户全局 Pi 认证。</p> : <p className="agent-footnote">无认证的本机服务无需密钥。外部服务仍须自身提供访问控制。</p>}
     {error ? <div className="agent-notice error" role="alert">{error}</div> : null}<div className="agent-form-actions"><button type="button" onClick={() => void close()} disabled={saving}>取消</button><button type="submit" className="filled" disabled={saving || !model.trim() || !endpoint.trim()}><Check size={15} />{saving ? '保存中…' : '保存连接'}</button></div>
-  </form></Modal>{confirmation}</>;
+  </form></Modal>;
 }

@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { Compartment, EditorState, Text, Transaction, type Extension } from '@codemirror/state';
-import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightSpecialChars } from '@codemirror/view';
+import { EditorView, keymap, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightSpecialChars } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab, undo, redo, isolateHistory } from '@codemirror/commands';
-import { bracketMatching, indentOnInput, indentUnit, foldGutter, foldKeymap } from '@codemirror/language';
+import { bracketMatching, indentOnInput, foldGutter, foldKeymap } from '@codemirror/language';
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
 import { searchKeymap, highlightSelectionMatches, openSearchPanel, gotoLine } from '@codemirror/search';
 import type { EditorBuffer, EditorPreferences } from '../../../../../packages/editor/src/types';
@@ -11,28 +11,40 @@ import { clampSelection } from '../../../../../packages/editor/src/selection';
 import { editorLanguageReady, editorHighlightReady, editorViewCreated, editorViewDestroyed, finishEditorOpen, hasPendingEditorOpen } from '../../../../../packages/editor/src/metrics';
 import { call, nativeAvailable } from '../../bridge';
 import { editorStore, registerEditorDisposer, useEditor } from './store';
-import { syntaxService } from './syntax';
+import { theme, preferenceExtensions, editabilityExtensions } from './codePresentation';
+import { EDITOR_IDLE_MS, syntaxService } from './syntax';
 import { textmateHighlightReady } from './textmate';
 import { platform } from '../../platform';
 import { semanticExtension, getDefinitions, cancelDefinitionRequest, openDefinition, releaseLanguageServices, type DefinitionTarget } from './languageService';
+import { useEditorContextMenu } from './EditorContextMenu';
 import { DefinitionPicker, type DefinitionState } from './DefinitionPicker';
+import { activatePlugin, pluginRuntime } from '../plugins/service';
 
-const theme = EditorView.theme({
-  '&': { height: '100%', color: 'var(--h-ink)', backgroundColor: 'var(--h-surface)', fontSize: 'var(--code-font-size, var(--h-font, 14px))' },
-  '.cm-scroller': { overflow: 'auto', fontFamily: 'SFMono-Regular, Menlo, Consolas, monospace', lineHeight: '1.8' },
-  '.cm-content': { padding: '12px 0', caretColor: 'var(--h-accent)' },
-  '.cm-gutters': { color: 'var(--h-muted)', backgroundColor: 'var(--h-surface)', border: 'none', paddingRight: '6px', fontSize: '10px' },
-  '.cm-lineNumbers .cm-gutterElement': { paddingLeft: '18px', minWidth: '32px' },
-  // drawSelection paints behind the text, so line backgrounds must let it show through.
-  '.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--h-accent) 10%, transparent)' },
-  '.cm-activeLineGutter': { backgroundColor: 'var(--h-low)' },
-  '&.cm-focused .cm-selectionBackground,.cm-selectionBackground': { backgroundColor: 'var(--h-tonal) !important' },
-  '.cm-cursor': { borderLeftColor: 'var(--h-accent)' },
-  '.cm-panels': { backgroundColor: 'var(--h-low)', color: 'var(--h-ink)', borderColor: 'var(--h-line)' },
-  '.cm-textfield': { backgroundColor: 'var(--h-surface)', color: 'var(--h-ink)', border: '1px solid var(--h-line)', borderRadius: '4px' },
-  '.cm-button': { color: 'var(--h-ink)', background: 'var(--h-high)', border: '1px solid var(--h-line)' },
-  '.cm-foldPlaceholder': { backgroundColor: 'var(--h-high)', borderColor: 'var(--h-line)', color: 'var(--h-muted)' },
-});
+const minimapSlot = new Compartment();
+const noMinimap: Extension = [];
+function useMinimap(projectId: string, buffer?: EditorBuffer): Extension {
+  const eligible = buffer?.mode === 'editor' && !buffer.evicted && !buffer.simplified;
+  const plugin = useSyncExternalStore(pluginRuntime.subscribe, () => {
+    if (!eligible || !pluginRuntime.isEnabled('horizon.minimap', projectId) || !pluginRuntime.isEnabled('horizon.editor', projectId)) return;
+    return pluginRuntime.getSnapshot(projectId).find(item => item.id === 'horizon.minimap');
+  });
+  const status = plugin?.runState, workspaceId = plugin?.workspaceId;
+  const [loaded, setLoaded] = useState<{ projectId: string; workspaceId?: string; extension: Extension }>();
+  useEffect(() => {
+    let disposed = false;
+    const fail = (error: unknown) => { if (!disposed) editorStore.reportError(error); };
+    if (status === 'stopped' || status === 'sleeping') {
+      void activatePlugin('horizon.minimap', projectId).catch(fail);
+    } else if (status === 'active') {
+      void import('./minimap').then(module => module.loadMinimap(workspaceId)).then(extension => {
+        if (!disposed) setLoaded({ projectId, workspaceId, extension });
+      }).catch(fail);
+    }
+    return () => { disposed = true; };
+  }, [projectId, workspaceId, status, plugin?.revision]);
+  return status === 'active' && loaded?.projectId === projectId && loaded.workspaceId === workspaceId ? loaded.extension : noMinimap;
+}
+
 type CachedState = {
   state: EditorState;
   scroll?: ReturnType<EditorView['scrollSnapshot']>;
@@ -131,11 +143,6 @@ function measureOpen(instance: EditorView, buffer: EditorBuffer) {
     requestAnimationFrame(() => { if (activeKey !== buffer.key || activeView !== instance) return; if (result.highlighted && result.language !== 'plain') editorHighlightReady(buffer.projectId, buffer.fileId); finishEditorOpen(buffer.projectId, buffer.fileId, buffer.meta?.baseDiskRevision.byteLength ?? '0', buffer.version, activeViewId, result.language); });
   } });
 }
-function preferenceExtensions(prefs: EditorPreferences): Extension[] {
-  const tabSize = Math.max(1, Math.min(8, prefs.tabSize ?? 2));
-  const font = prefs.fontFamily === 'system' ? 'SFMono-Regular, Menlo, monospace' : `"${(prefs.fontFamily ?? 'Menlo').replace(/["\\]/g, '')}", SFMono-Regular, monospace`;
-  return [prefs.lineNumbers !== false ? lineNumbers() : [], prefs.wordWrap === 'on' ? EditorView.lineWrapping : [], EditorState.tabSize.of(tabSize), indentUnit.of(prefs.insertSpaces === false ? '\t' : ' '.repeat(tabSize)), EditorView.theme({ '.cm-scroller': { fontFamily: font } })];
-}
 function documentAttributes(buffer: EditorBuffer) { return EditorView.contentAttributes.of({ 'aria-label': `${buffer.path}${buffer.meta?.readOnly ? '，只读' : '，代码编辑器'}`, 'aria-describedby': 'editor-keyboard-help' }); }
 function configureLanguage(buffer: EditorBuffer, cached: CachedState, extension: Extension) {
   const effects = [
@@ -181,11 +188,21 @@ function refreshLanguage(buffer: EditorBuffer, cached: CachedState) {
     editorStore.reportError(error);
   });
 }
+// Hidden tabs may keep their EditorState (including unsaved edits and undo).
+// Detach only their retired grammars so they cannot pin the old WASM heap.
+syntaxService.onIdle(projectId => {
+  for (const [key, cached] of cachedStates) {
+    if (!key.startsWith(`${projectId}\u0000`) || key === activeKey) continue;
+    cached.syntaxRequest++;
+    cached.syntaxRevision = 0;
+    cached.state = cached.state.update({ effects: cached.language.reconfigure([]) }).state;
+  }
+});
 syntaxService.subscribe(() => {
   const buffers = editorStore.getSnapshot().buffers;
   for (const [key, cached] of cachedStates) {
     const buffer = buffers.get(key);
-    if (buffer?.mode === 'editor' && !buffer.evicted) refreshLanguage(buffer, cached);
+    if (cached.syntaxRevision && buffer?.mode === 'editor' && !buffer.evicted) refreshLanguage(buffer, cached);
   }
 });
 function cancelAutoSave(key: string) {
@@ -224,7 +241,7 @@ function scheduleAutoSave(buffer: EditorBuffer) {
 }
 function editability(buffer: EditorBuffer) {
   const readOnly = !!buffer.meta?.readOnly || !!buffer.closing;
-  return [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
+  return editabilityExtensions(readOnly);
 }
 function makeState(buffer: EditorBuffer): CachedState {
   const language = new Compartment(), semantic = new Compartment(), preferences = new Compartment(), documentInfo = new Compartment(), editing = new Compartment();
@@ -249,6 +266,7 @@ function makeState(buffer: EditorBuffer): CachedState {
     compositionend: () => { buffer.composing = false; if (autoSaveArmed.has(buffer.key)) scheduleAutoSave(buffer); },
     blur: () => { const prefs = preferencesByProject.get(buffer.projectId); if (prefs?.autoSave === 'onFocusChange' && autoSaveArmed.has(buffer.key) && !buffer.composing && !buffer.conflict && !buffer.proposalPending) void editorStore.save(buffer.fileId, buffer.projectId); },
   })];
+  extensions.push(minimapSlot.of(noMinimap));
   if (!buffer.simplified) extensions.push(foldGutter());
   const text = buffer.getText();
   const id = buffer.simplified ? 'plain' : syntaxService.languageId(buffer.projectId, buffer.path);
@@ -268,25 +286,28 @@ export async function applyReviewedEdit(input: { projectId: string; fileId: stri
   const buffer = editorStore.getBuffer(input.projectId, input.fileId);
   if (!buffer || buffer.evicted || buffer.mode !== 'editor' || buffer.meta?.readOnly || buffer.closing || buffer.composing || buffer.proposalPending || buffer.version !== input.expectedEditorRevision) return false;
   const cached = cachedStates.get(buffer.key) ?? makeState(buffer);
-  buffer.proposalPending = true;
-  const spec = { changes: { from: 0, to: cached.state.doc.length, insert: input.text }, annotations: [Transaction.userEvent.of('input.agent'), isolateHistory.of('full')] };
-  if (activeKey === buffer.key && activeView) activeView.dispatch(spec);
-  else { const transaction = cached.state.update(spec); cached.state = transaction.state; cached.scroll = cached.scroll?.map(transaction.changes); const text = cached.state.doc; editorStore.edited(buffer.projectId, buffer.fileId, () => text.toString(), { anchor: cached.state.selection.main.anchor, head: cached.state.selection.main.head }, text, transaction.changes); }
+  editorStore.setProposalPending(buffer, true);
   try {
+    const spec = { changes: { from: 0, to: cached.state.doc.length, insert: input.text }, annotations: [Transaction.userEvent.of('input.agent'), isolateHistory.of('full')] };
+    if (activeKey === buffer.key && activeView) activeView.dispatch(spec);
+    else { const transaction = cached.state.update(spec); cached.state = transaction.state; cached.scroll = cached.scroll?.map(transaction.changes); const text = cached.state.doc; editorStore.edited(buffer.projectId, buffer.fileId, () => text.toString(), { anchor: cached.state.selection.main.anchor, head: cached.state.selection.main.head }, text, transaction.changes); }
     await editorStore.flushDrafts(input.projectId);
     if (input.proposalId) await call('document_proposal_result', { proposalId: input.proposalId, expectedEditorRevision: input.expectedEditorRevision, editorRevision: buffer.version, applied: true }, input.projectId);
     return true;
   } catch (error) { editorStore.reportError(error); return false; }
-  finally { buffer.proposalPending = false; }
+  // Reviewed changes stay undoable and unsaved until the next user edit or manual save.
+  finally { editorStore.setProposalPending(buffer, false); }
 }
 export default function CodeSurface({ projectId, preferences = defaultPreferences }: { projectId: string; preferences?: EditorPreferences }) {
   const snapshot = useEditor(), buffer = editorStore.getActive(projectId);
+  const minimap = useMinimap(projectId, buffer);
   const host = useRef<HTMLDivElement>(null), view = useRef<EditorView | null>(null), current = useRef<EditorBuffer | undefined>(undefined);
+  const contextMenu = useEditorContextMenu(view, current, buffer, requestDefinition);
   const viewId = useRef(0);
   const [position, setPosition] = useState({ line: 1, column: 1 });
   const [definition, setDefinition] = useState<DefinitionState | null>(null);
   const [statusTarget, setStatusTarget] = useState<HTMLElement | null>(null);
-  useEffect(() => { setStatusTarget(document.getElementById('editor-status-slot')); });
+  useEffect(() => { setStatusTarget(document.getElementById('editor-status-slot')); }, []);
   const releaseView = useCallback(() => {
     const instance = view.current; if (!instance) return;
     const b = current.current;
@@ -296,6 +317,14 @@ export default function CodeSurface({ projectId, preferences = defaultPreference
     if (activeView === instance) { activeView = undefined; activeKey = undefined; activeViewProjectId = undefined; updatePosition = undefined; updateDefinition = undefined; disposeActiveView = undefined; }
   }, []);
   useEffect(() => releaseView, [releaseView]);
+  const editing = buffer?.mode === 'editor' && !buffer.evicted;
+  useEffect(() => {
+    if (editing) return syntaxService.retain(projectId);
+    const timer = setTimeout(() => {
+      if (!current.current) releaseView();
+    }, EDITOR_IDLE_MS);
+    return () => clearTimeout(timer);
+  }, [editing, projectId, releaseView]);
   useLayoutEffect(() => {
     const previous = preferencesByProject.get(projectId);
     if (previous && (previous.autoSave !== preferences.autoSave || previous.autoSaveDelay !== preferences.autoSaveDelay)) {
@@ -326,13 +355,22 @@ export default function CodeSurface({ projectId, preferences = defaultPreference
     if (host.current) host.current.hidden = false;
     measureOpen(instance, buffer);
     const reveal = () => { if (!buffer.reveal) return; const line = instance.state.doc.line(Math.max(1, Math.min(instance.state.doc.lines, buffer.reveal.line + 1))); const pos = Math.min(line.to, line.from + buffer.reveal.column); instance.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: 'center' }) }); buffer.reveal = undefined; instance.focus(); };
-    if (current.current?.key === buffer.key && cachedStates.get(buffer.key)?.contentVersion === buffer.contentVersion) { refreshLanguage(buffer, cachedStates.get(buffer.key)!); reveal(); return; }
+    if (current.current?.key === buffer.key && cachedStates.get(buffer.key)?.contentVersion === buffer.contentVersion) {
+      if (minimapSlot.get(instance.state) !== minimap) instance.dispatch({ effects: minimapSlot.reconfigure(minimap) });
+      refreshLanguage(buffer, cachedStates.get(buffer.key)!);
+      reveal();
+      return;
+    }
     const old = current.current;
     dismissDefinition(false);
     if (old) rememberView(old, instance);
     current.current = buffer; activeKey = buffer.key;
     let cached = cachedStates.get(buffer.key);
     if (!cached || cached.contentVersion !== buffer.contentVersion) cached = makeState(buffer);
+    // A tab may have been cached before a workspace plugin was paused or enabled.
+    if (minimapSlot.get(cached.state) !== minimap) {
+      cached.state = cached.state.update({ effects: minimapSlot.reconfigure(minimap) }).state;
+    }
     if (cached.state.readOnly !== (!!buffer.meta?.readOnly || !!buffer.closing)) {
       cached.state = cached.state.update({ effects: cached.editing.reconfigure(editability(buffer)) }).state;
     }
@@ -348,7 +386,7 @@ export default function CodeSurface({ projectId, preferences = defaultPreference
     const line = instance.state.doc.lineAt(instance.state.selection.main.head); setPosition({ line: line.number, column: instance.state.selection.main.head - line.from + 1 }); reveal();
     const clean = [...cachedStates].filter(([key]) => key !== buffer.key && !snapshot.buffers.get(key)?.dirty).sort((a, b) => a[1].used - b[1].used);
     while (clean.length >= 20) cachedStates.delete(clean.shift()![0]);
-  }, [snapshot.revision, projectId, releaseView]);
+  }, [snapshot.revision, projectId, releaseView, minimap]);
   const status = <footer className="editor-status"><span id="editor-keyboard-help">{buffer?.mode === 'editor' ? 'Esc 后按 Tab 离开编辑器' : ''}</span>{buffer?.dirty && <span title={buffer.checkpointVersion === buffer.version ? '当前编辑已写入恢复草稿' : '停止输入 2 秒后写入恢复草稿'}>{buffer.checkpointVersion === buffer.version ? '恢复稿已存' : '未保存'}</span>}{buffer?.mode === 'editor' && <button onClick={() => editorCommands.gotoLine()}>行 {position.line}，列 {position.column}</button>}<span>{buffer?.mode === 'unavailable' ? '无法读取' : buffer?.path.split('.').pop()?.toUpperCase() || '纯文本'}</span>{buffer?.meta && <span>{buffer.meta.encoding.toUpperCase()} · {buffer.meta.eol.toUpperCase()}</span>}</footer>;
-  return <div className="code-surface"><div className="code-surface-host" ref={host} />{definition?.projectId === projectId && definition.sourceKey === buffer?.key && <DefinitionPicker state={definition} onChoose={target => void chooseDefinition(definition, target)} onClose={() => dismissDefinition()} />}{statusTarget ? createPortal(status, statusTarget) : status}</div>;
+  return <div className="code-surface"><div className="code-surface-host" ref={host} {...contextMenu.handlers} />{contextMenu.menu}{definition?.projectId === projectId && definition.sourceKey === buffer?.key && <DefinitionPicker state={definition} onChoose={target => void chooseDefinition(definition, target)} onClose={() => dismissDefinition()} />}{statusTarget ? createPortal(status, statusTarget) : status}</div>;
 }

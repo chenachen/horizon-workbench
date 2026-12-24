@@ -27,6 +27,50 @@ async function tick() { await vi.advanceTimersByTimeAsync(0); }
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
+it('does not checkpoint discarded edits after a reload reuses the document ID', async () => {
+  const { store, call, edit } = fixture({ document_reload: () => opened('a', 'one', 'from disk') });
+  await store.openFile('one');
+  edit('one', 'discard this');
+  await store.reload('one', true);
+  await vi.advanceTimersByTimeAsync(10_050);
+  expect(store.getBuffer('a', 'one')?.getText()).toBe('from disk');
+  expect(call.mock.calls.filter(([method]) => method === 'document_checkpoint')).toHaveLength(0);
+});
+
+it('waits for the outstanding draft before discarding it, then resumes checkpoints if reload fails', async () => {
+  const pending = deferred<{ checkpointId: string; editorRevision: number }>();
+  const { store, call, edit } = fixture({
+    document_checkpoint: params => params.editorRevision === 1 ? pending.promise : { checkpointId: 'draft', editorRevision: params.editorRevision },
+    document_reload: () => { throw new Error('reload failed'); },
+  });
+  await store.openFile('one');
+  edit('one', 'first');
+  await vi.advanceTimersByTimeAsync(2000);
+  edit('one', 'second');
+  const reload = store.reload('one', true);
+  await tick();
+  expect(call.mock.calls.some(([method]) => method === 'document_reload')).toBe(false);
+  pending.resolve({ checkpointId: 'draft', editorRevision: 1 });
+  await reload;
+  expect(store.getActive()).toMatchObject({ dirty: true, error: 'reload failed' });
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(store.getActive()?.checkpointVersion).toBe(2);
+});
+
+it('keeps recent files ordered per project, including closed tabs but excluding background reads', async () => {
+  const { store } = fixture();
+  await store.openFile('one');
+  await store.openFile('two');
+  await store.openFile('background', { activate: false });
+  store.activate('one');
+  await store.close('one', 'saved');
+  expect(store.getSnapshot().projects.get('a')?.recentFileIds).toEqual(['one', 'two']);
+  store.setProject('b', 1);
+  await store.openFile('other');
+  expect(store.getSnapshot().projects.get('b')?.recentFileIds).toEqual(['other']);
+  expect(store.getSnapshot().projects.get('a')?.recentFileIds).toEqual(['one', 'two']);
+});
+
 describe('incremental document subscriptions', () => {
   it('publishes exact changes and version identities without materializing text or publishing every edit', async () => {
     const initial = EditorState.create({ doc: 'const 猫 = "🧭";\n猫();' });
@@ -551,6 +595,34 @@ describe('versioned editor documents', () => {
     await store.openFile('one'); expect(store.getActive()!.getText()).toBe('hello'); expect(store.getActive()!.evicted).not.toBe(true);
   });
 
+  it.each([true, false])('keeps the latest of two external writes (first response arrives first: %s)', async firstArrivesFirst => {
+    const first = deferred<OpenDocument>(), second = deferred<OpenDocument>();
+    let disk = 'first';
+    const { store, call } = fixture({
+      file_stat: () => ({ revision: revision(disk) }),
+      document_reload: params => (params.expectedDiskRevision as DiskRevision).token === 'first' ? first.promise : second.promise,
+    });
+    await store.openFile('one');
+    const a = store.externalChanged('a', 'one'); await tick();
+    disk = 'second';
+    const b = store.externalChanged('a', 'one'); await tick();
+    expect(call.mock.calls.filter(([method]) => method === 'document_reload')).toHaveLength(2);
+    const fromDisk = (token: string) => {
+      const result = opened('a', 'one', token);
+      if (result.mode === 'editor') result.meta.baseDiskRevision = revision(token);
+      return result;
+    };
+    if (firstArrivesFirst) {
+      first.resolve(fromDisk('first')); await a;
+      second.resolve(fromDisk('second')); await b;
+    } else {
+      second.resolve(fromDisk('second')); await b;
+      first.resolve(fromDisk('first')); await a;
+    }
+    expect(store.getActive()?.getText()).toBe('second');
+    expect(store.getActive()?.meta?.baseDiskRevision.token).toBe('second');
+  });
+
   it('retains input typed while an external clean-file reload is in flight', async () => {
     const reloaded = deferred<OpenDocument>();
     const { store, edit } = fixture({ document_reload: () => reloaded.promise });
@@ -818,6 +890,18 @@ describe('versioned editor documents', () => {
 describe('G01 real editor operation loading', () => {
   const session = (ids: string[]) => ({ schemaVersion: 1 as const, revision: 1, tabs: ids.map(fileId => ({ fileId, pinned: true, selection: { anchor: 1, head: 1 }, scrollTop: 10 })), activeFileId: ids.at(-1) ?? null, expandedEntryIds: [], searchDraft: '' });
 
+  it('persists one collapsed tree while keeping other projects and pending tabs intact', async () => {
+    const { store, call } = fixture({});
+    store.setExpanded('a', 'dir', true);
+    store.setProject('b', 2, { ...session(['one']), expandedEntryIds: ['dir', 'nested'], searchDraft: 'needle' });
+    store.collapseFolders('b');
+    await store.flushSessions('b');
+    const writes = call.mock.calls.filter(([method, , id]) => method === 'session_update' && id === 'b');
+    expect(writes).toHaveLength(1);
+    expect(writes[0][1]).toMatchObject({ expandedEntryIds: [], tabs: session(['one']).tabs, activeFileId: 'one', searchDraft: 'needle' });
+    expect(store.getSnapshot().projects.get('a')?.expanded.has('dir')).toBe(true);
+  });
+
   it('G01 cold open publishes actual pending before bytes, deduplicates and clears on success', async () => {
     const read = deferred<OpenDocument>();
     const { store, call } = fixture({ document_open: () => read.promise });
@@ -960,6 +1044,38 @@ describe('G01 real editor operation loading', () => {
     expect(store.getBuffer('a', 'missing')).toMatchObject({ mode: 'unavailable', accessError: { code: 'NOT_FOUND' } });
   });
 
+  it('replaces a preview without publishing an evicted neighbour or an empty tab strip', async () => {
+    const { store } = fixture();
+    store.setProject('a', 1, session(['neighbour', 'current']));
+    await store.restoreProjectSession('a');
+    await store.close('current', 'saved');
+    expect(store.getActive()).toMatchObject({ fileId: 'neighbour', evicted: true });
+    await store.openFile('first', { preview: true });
+    const seen = new Set<string | undefined>();
+    const unsubscribe = store.subscribe(() => seen.add(store.getActive()?.fileId));
+    await store.openFile('second', { preview: true });
+    await store.close('neighbour', 'saved');
+    await store.openFile('third', { preview: true });
+    unsubscribe();
+    expect([...seen]).toEqual(['first', 'second', 'third']);
+    expect(store.getSnapshot().projects.get('a')!.tabs).toEqual(['third']);
+  });
+
+  it('orders reveal requests by user action, including reselection during a pending read', async () => {
+    const read = deferred<OpenDocument>();
+    const { store } = fixture({ document_open: () => read.promise });
+    const project = store.getSnapshot().projects.get('a')!;
+    const first = store.openFile('cold', { preview: true });
+    const before = project.navigationVersion!;
+    const latest = store.openFile('cold', { preview: true });
+    expect(project.navigationVersion).toBeGreaterThan(before);
+    const requested = project.navigationVersion!;
+    read.resolve(opened('a', 'cold')); await Promise.all([first, latest]);
+    expect(project.activationVersion).toBe(requested);
+    store.activate('cold');
+    expect(project.activationVersion).toBeGreaterThan(requested);
+  });
+
   it('rechecks navigation after awaiting the previous preview close', async () => {
     const closing = deferred<unknown>();
     const { store } = fixture({ document_close: params => params.documentId === 'doc-a-previous' ? closing.promise : {} });
@@ -1043,6 +1159,43 @@ describe('G01 real editor operation loading', () => {
     const writes = call.mock.calls.filter(([method]) => method === 'session_update');
     expect(writes).toHaveLength(1);
     expect(writes[0][1]).toMatchObject({ activeFileId: 'two', tabs: session(['one', 'two']).tabs, expandedEntryIds: [], searchDraft: '' });
+  });
+
+  it('updates the pending session when the tree renames a folder before the editor is activated', async () => {
+    const { store, call } = fixture();
+    const saved = session(['one', 'two', 'deleted']);
+    const tabs = saved.tabs.map((tab, i) => ({ ...tab, displayPath: ['src\\one.ts', 'src\\two.ts', 'dst\\one.ts'][i] }));
+    store.setProject('a', 1, { ...saved, tabs });
+    store.renamePath('a', 'src', 'dst', ['deleted'], '\\');
+    await store.flushDrafts();
+    expect(call.mock.calls.find(([method]) => method === 'session_update')?.[1]).toMatchObject({
+      tabs: saved.tabs.slice(0, 2), activeFileId: null,
+    });
+    await store.restoreProjectSession('a');
+    expect(store.getBuffer('a', 'two')?.path).toBe('dst\\two.ts');
+    expect(store.getBuffer('a', 'deleted')).toBeUndefined();
+  });
+
+  it('can flush for sleep and exit after renaming over an unloaded deleted tab', async () => {
+    const { store, call } = fixture();
+    const saved = session(['deleted', 'other', 'one']);
+    const tabs = saved.tabs.map((tab, i) => ({ ...tab, displayPath: ['target.ts', 'sub/target.ts', 'one.ts'][i] }));
+    store.setProject('a', 1, { ...saved, tabs });
+    await store.restoreProjectSession('a');
+    store.setExpanded('a', 'old-folder', true);
+    store.setExpanded('a', 'sub', true);
+    expect(store.getBuffer('a', 'deleted')?.evicted).toBe(true);
+    store.renamePath('a', 'one.ts', 'target.ts', ['deleted', 'old-folder']);
+    await store.flushDrafts('a');
+    await store.flushDrafts();
+    expect(store.getActive()).toMatchObject({ fileId: 'one', path: 'target.ts' });
+    expect(store.getBuffer('a', 'deleted')).toBeUndefined();
+    expect(store.getBuffer('a', 'other')?.path).toBe('sub/target.ts');
+    const writes = call.mock.calls.filter(([method]) => method === 'session_update');
+    expect(writes).toHaveLength(2);
+    for (const [, params] of writes) expect(params).toMatchObject({
+      tabs: saved.tabs.slice(1), activeFileId: 'one', expandedEntryIds: ['sub'],
+    });
   });
 
   it('restores 40 tabs with one read and defers preview and cursor clamping until activation', async () => {

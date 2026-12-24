@@ -10,14 +10,23 @@ const fixtures = {
     export const start = async (...args) => ({ result: call(...args), cancel: async () => {} });
     export const subscribe = async ([topic], listener, projectId) => {
       const h = window.gitHarness;
-      const key = topic === 'horizon.settings.v1' ? 'settingsChanged' : 'filesChanged';
-      if (key === 'filesChanged' && (topic !== 'horizon.files.v1' || projectId !== 'project')) return;
-      h[key] = listener;
-      return { close: async () => { if (h[key] === listener) h[key] = undefined; } };
+      if (topic !== 'horizon.files.v1' || projectId !== 'project') return;
+      h.filesChanged = listener;
+      return { close: async () => { if (h.filesChanged === listener) h.filesChanged = undefined; } };
     };
     export const errorMessage = error => error.message;
   `,
   '../plugins/service': 'export const usePluginEnabled = () => true;',
+  '../settings/AppearanceProvider': `
+    import { useSyncExternalStore } from 'react';
+    function listen(callback) {
+      window.gitHarness.settingsChanged = callback;
+      return () => { window.gitHarness.settingsChanged = null; };
+    }
+    export const useSettings = () => ({ settings: { effective: {
+      'git.autoRefresh': useSyncExternalStore(listen, () => window.gitHarness.autoRefresh),
+    } } });
+  `,
   '../editor/store': 'export const editorStore = { getSnapshot: () => ({ buffers: new Map() }) };',
   './ConflictViewer': 'export const ConflictViewer = () => null;',
   './DiffViewer': 'export const DiffViewer = () => null;',
@@ -27,9 +36,9 @@ const bundle = await build({
   define: { 'process.env.NODE_ENV': '"production"' }, loader: { '.css': 'empty' },
   plugins: [{ name: 'git-panel-host', setup(builder) {
     builder.onResolve({ filter: /.*/ }, ({ path, importer }) => {
-      if (/\/(GitPanel\.tsx|DirtyStageDialog\.tsx|write\.ts)$/.test(importer) && Object.hasOwn(fixtures, path)) return { path, namespace: 'fixture' };
+      if (/[\\/](GitPanel\.tsx|DirtyStageDialog\.tsx|write\.ts)$/.test(importer) && Object.hasOwn(fixtures, path)) return { path, namespace: 'fixture' };
     });
-    builder.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path }) => ({ contents: fixtures[path] }));
+    builder.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path }) => ({ contents: fixtures[path], resolveDir: fileURLToPath(new URL('../', import.meta.url)) }));
   } }],
   stdin: { resolveDir: fileURLToPath(new URL('../../../', import.meta.url)), loader: 'tsx', contents: `
     import { createRoot } from 'react-dom/client';
@@ -42,7 +51,6 @@ const bundle = await build({
         flushSync(() => root.render(<GitPanel projectId="project" sidebarVisible={sidebarVisible} reviewVisible={reviewVisible} onSnapshot={({ snapshot }) => h.observed.push(snapshot.repoToken)} />));
       },
       async request(method, params) {
-        if (method === 'settings_get') return { effective: { 'git.autoRefresh': h.autoRefresh } };
         if (method === 'session_get') return { commitDraft: '' };
         h.calls.push({ method, params });
         const repoToken = h.repoToken;
@@ -57,7 +65,7 @@ const bundle = await build({
     };
   ` },
 });
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
 try {
   const page = await browser.newPage();
   const errors = [];

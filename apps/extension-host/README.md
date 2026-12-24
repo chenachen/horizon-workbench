@@ -28,7 +28,7 @@
 rtk cargo build --release --manifest-path apps/extension-host/Cargo.toml
 rtk cargo test --release --manifest-path apps/extension-host/Cargo.toml
 rtk cargo test --release --manifest-path apps/extension-host/Cargo.toml unresolved_activation_has_a_30_second_deadline -- --ignored
-rtk proxy python3 apps/extension-host/measure.py
+python3 apps/extension-host/measure.py
 ```
 
 无窗口原生集成使用独立临时 dataDir、真实 ZIP 安装和真实 Git 服务，并通过 `AppHandle` 订阅真实 Tauri 事件：
@@ -39,13 +39,13 @@ rtk cargo build --manifest-path apps/git-service/Cargo.toml
 rtk cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml --example extension_smoke
 ```
 
-`examples/extension_smoke.rs` 覆盖明确授权、安装不运行、A/B 独立激活与数据、项目暂停/恢复、暂停跨原生重启、全局禁用不可绕过、故障后在途 Git 请求及所属进程回收、实体包卸载、默认 Git 的 tombstone 与显式恢复。故障测试通过生产设置 API 指定延迟包装器，再执行系统 Git；不替换 broker 或服务实现。原始事件、PID 与逐步骤结果写入 `evidence/native-smoke.json`。该驱动使用调试版原生宿主，不创建窗口，也不计作 GUI 验收。
+`examples/extension_smoke.rs` 覆盖明确授权、安装不运行、A/B 独立激活与数据、项目暂停/恢复、暂停跨原生重启、全局禁用不可绕过、故障后在途 Git 请求及所属进程回收、实体包卸载、默认 Git 的 tombstone 与显式恢复。故障测试通过生产设置 API 指定延迟包装器，再执行系统 Git；不替换 broker 或服务实现。运行示例时会将原始事件、PID 与逐步骤结果写入 `evidence/native-smoke.json`（历史证据文件已从仓库工作树移除）。该驱动使用调试版原生宿主，不创建窗口，也不计作 GUI 验收。
 
 构建输出 `apps/extension-host/target/release/horizon-extension-host`。桌面统一脚本把对应 debug/release 产物复制为 `apps/desktop/src-tauri/binaries/horizon-extension-host-<target-triple>`，Tauri `externalBin` 配置 `binaries/horizon-extension-host`，安装后与主 executable 同目录。
 
 `tests/isolation.rs` 运行真实子进程，覆盖异步请求、无限循环、Promise 微任务循环、超堆分配、其他激活存活、危险 API 缺席、跨激活拒绝、帧上限、30 次启停及真实临时 Git 数据驱动官方示例。另覆盖并发命令 busy 后继续运行、权限拒绝 Promise、异步等待中 dispose；普通 12 项之外，30 秒等待期限测试独立执行。该测试中的能力 broker 是受控测试驱动；完整安装、授权和桌面生命周期由应用集成/GUI验收覆盖，不能用这里的测试替代。
 
-`evidence/release-sidecar.json` 保留原始性能样本、机器信息、二进制摘要和测量口径。RSS 是侧宿主驻留内存，不是全应用 physical footprint；Horizon、WebView 与其它 helper 需一起另测。
+运行 `measure.py` 会将原始性能样本、机器信息、二进制摘要和测量口径写入 `evidence/release-sidecar.json`（历史证据文件已从仓库工作树移除）。RSS 是侧宿主驻留内存，不是全应用 physical footprint；Horizon、WebView 与其它 helper 需一起另测。
 
 ## 上游依据与许可证
 

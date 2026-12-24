@@ -1,9 +1,11 @@
+mod auto_fetch;
 mod diff_cache;
+mod diff_preview;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -76,6 +78,12 @@ struct Repo {
     root: PathBuf,
     cache: PathBuf,
     git: PathBuf,
+    background: bool,
+}
+struct RepoLayout {
+    index: PathBuf,
+    git_dir: PathBuf,
+    shallow: bool,
 }
 struct Output {
     bytes: Vec<u8>,
@@ -102,6 +110,15 @@ fn file_hash(path: &Path) -> Result<String> {
         hasher.update(&buffer[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+fn disk_version(path: &Path) -> Result<String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_symlink() => Ok(format!("link:{}", file_hash(path)?)),
+        Ok(m) if m.is_file() => Ok(format!("file:{}", file_hash(path)?)),
+        Ok(_) => Ok("directory".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("missing".into()),
+        Err(e) => Err(e.into()),
+    }
 }
 fn text(v: &Value, key: &str) -> Result<String> {
     v.get(key)
@@ -147,6 +164,21 @@ fn safe_path(root: &Path, value: &str) -> Result<PathBuf> {
     }
     Ok(joined)
 }
+// Git reports index paths with '/' even when file IDs resolve to Windows paths.
+// Never pass an empty path or let a NUL turn one requested file into two.
+fn git_path(value: &Value) -> Result<String> {
+    let path = value
+        .as_str()
+        .filter(|p| !p.is_empty() && !p.contains('\0'))
+        .ok_or_else(|| Error::new("INVALID_ARGUMENT", "无效文件路径"))?;
+    #[cfg(windows)]
+    return Ok(path.replace('\\', "/"));
+    #[cfg(not(windows))]
+    Ok(path.to_owned())
+}
+fn request_path(p: &Value) -> Result<String> {
+    git_path(&p["path"])
+}
 fn paths(v: &Value) -> Result<Vec<String>> {
     let p = v
         .get("paths")
@@ -155,12 +187,14 @@ fn paths(v: &Value) -> Result<Vec<String>> {
     if p.is_empty() || p.len() > MAX_FILES {
         return Err(Error::new("INVALID_ARGUMENT", "请选择有效文件范围"));
     }
-    p.iter()
-        .map(|x| {
-            x.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| Error::new("INVALID_ARGUMENT", "无效文件路径"))
-        })
+    p.iter().map(git_path).collect()
+}
+fn files_by_path(snapshot: &Value) -> HashMap<&str, &Value> {
+    snapshot["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| (file["path"].as_str().unwrap(), file))
         .collect()
 }
 fn classify(stderr: &str) -> Error {
@@ -173,6 +207,9 @@ fn classify(stderr: &str) -> Error {
     } else if l.contains("authentication")
         || l.contains("permission denied (publickey)")
         || l.contains("could not read username")
+        || l.contains("could not read password")
+        || l.contains("interactivity has been disabled")
+        || l.contains("user interactivity is disabled")
         || l.contains("terminal prompts disabled")
     {
         "GIT_AUTH_REQUIRED"
@@ -191,22 +228,51 @@ fn classify(stderr: &str) -> Error {
     } else {
         "GIT_COMMAND_FAILED"
     };
-    // Credentials in remote URLs must never be surfaced in diagnostics.
+    // Keep Git's line breaks and spaces in file names while redacting credentials.
     let sanitized = stderr
-        .split_whitespace()
+        .split_inclusive(char::is_whitespace)
         .map(|s| {
             if s.contains("://") && s.contains('@') {
-                "[远端地址已隐藏]"
+                "[远端地址已隐藏] "
             } else {
                 s
             }
         })
-        .collect::<Vec<_>>()
-        .join(" ");
-    Error::new(code, sanitized.chars().take(4000).collect::<String>())
+        .collect::<String>();
+    Error::new(code, sanitized.trim().chars().take(4000).collect::<String>())
 }
+
+// Git rewrites progress lines with CR. Collapse updates before the size limit
+// so a long fetch can't crowd out the subsequent error and file list.
+fn append_diagnostic(kept: &mut Vec<u8>, chunk: &[u8]) {
+    for &byte in chunk {
+        if kept.last() == Some(&b'\r') && byte != b'\n' {
+            let start = kept.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            kept.truncate(start);
+        }
+        if kept.len() >= 64 * 1024 {
+            break;
+        }
+        kept.push(byte);
+    }
+}
+
+#[test]
+fn progress_does_not_hide_git_errors_or_change_paths() {
+    let mut kept = Vec::new();
+    append_diagnostic(&mut kept, b"From https://user:secret@example.org/repo\r\n");
+    append_diagnostic(&mut kept, &b"Receiving objects: 50%\r".repeat(4000));
+    append_diagnostic(&mut kept, b"error: would be overwritten by merge:\n\ta  b.txt\nAborting\n");
+    let error = classify(&String::from_utf8_lossy(&kept));
+    assert!(!error.message.contains("secret"));
+    assert!(error.message.contains("error: would be overwritten by merge:\n\ta  b.txt\nAborting"));
+}
+
 impl Repo {
     fn command(&self, args: &[String], progress: bool) -> Result<Output> {
+        self.command_with_input(args, progress, &[])
+    }
+    fn command_with_input(&self, args: &[String], progress: bool, input: &[u8]) -> Result<Output> {
         let mut command = Command::new(&self.git);
         command
             .current_dir(&self.root)
@@ -220,9 +286,15 @@ impl Repo {
             ])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
+            .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if self.background {
+            command.env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "")
+                .env("SSH_ASKPASS", "")
+                .env("SSH_ASKPASS_REQUIRE", "never");
+        }
         #[cfg(windows)]
         hide_console(&mut command);
         let mut child = command.spawn().map_err(|e| {
@@ -235,20 +307,28 @@ impl Repo {
                 e.to_string(),
             )
         })?;
+        // Git may produce output before it has consumed a long list of paths.
+        // Drain both streams while writing to avoid blocking on a full pipe.
+        let writer = child.stdin.take().map(|mut stdin| {
+            let input = input.to_owned();
+            std::thread::spawn(move || stdin.write_all(&input))
+        });
         let mut stderr = child.stderr.take().unwrap();
         let err_thread = std::thread::spawn(move || {
             let mut kept = Vec::new();
             let mut buf = [0; 4096];
+            let mut last_update: Option<std::time::Instant> = None;
             loop {
                 let n = stderr.read(&mut buf).unwrap_or(0);
                 if n == 0 {
                     break;
                 }
-                if kept.len() < 64 * 1024 {
-                    kept.extend_from_slice(&buf[..n.min(64 * 1024 - kept.len())]);
-                }
-                if progress {
-                    let phase = String::from_utf8_lossy(&buf[..n]);
+                append_diagnostic(&mut kept, &buf[..n]);
+                if progress && !last_update.is_some_and(|t| t.elapsed().as_millis() < 100) {
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    let Some(phase) = chunk.trim().rsplit(['\r', '\n']).next()
+                        .filter(|line| !line.is_empty() && !line.contains("://")) else { continue };
+                    last_update = Some(std::time::Instant::now());
                     println!(
                         "{}",
                         json!({"type":"progress","phase":phase.chars().take(2000).collect::<String>()})
@@ -273,13 +353,19 @@ impl Repo {
         }
         let status = child.wait()?;
         let stderr = err_thread.join().unwrap_or_default();
+        let written = writer.map(|handle| handle.join());
         if !status.success() {
             let empty = stderr.is_empty() && bytes.is_empty();
-            let mut error = classify(&String::from_utf8_lossy(if stderr.is_empty() {
-                &bytes
+            // With push --porcelain, ref rejections are on stdout.
+            let mut error = if args.first().is_some_and(|arg| arg == "push") {
+                classify(&format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&bytes),
+                    String::from_utf8_lossy(&stderr)
+                ))
             } else {
-                &stderr
-            }));
+                classify(&String::from_utf8_lossy(if stderr.is_empty() { &bytes } else { &stderr }))
+            };
             if error.message.is_empty() {
                 error.message = format!(
                     "Git 命令失败（退出状态 {}）",
@@ -291,6 +377,9 @@ impl Repo {
             }
             error.details = Some(json!({"exitCode":status.code(),"outputEmpty":empty}));
             return Err(error);
+        }
+        if let Some(written) = written {
+            written.map_err(|_| Error::new("IO_ERROR", "写入 Git 输入失败"))??;
         }
         Ok(Output { bytes, truncated })
     }
@@ -305,9 +394,13 @@ impl Repo {
             .trim()
             .to_owned())
     }
-    fn check_root(&self) -> Result<()> {
+    fn layout(&self) -> Result<RepoLayout> {
+        // Resolve all paths in one Git process, including linked worktree indexes.
         let output = self
-            .string(&["rev-parse", "--show-toplevel"])
+            .string(&[
+                "rev-parse", "--show-toplevel", "--git-path", "index",
+                "--absolute-git-dir", "--is-shallow-repository",
+            ])
             .map_err(|e| {
                 if e.code == "GIT_COMMAND_FAILED" {
                     Error::new("NOT_FOUND", "当前项目不是 Git 仓库；可单独添加仓库根目录")
@@ -316,25 +409,70 @@ impl Repo {
                     e
                 }
             })?;
-        if fs::canonicalize(output)? != fs::canonicalize(&self.root)? {
+        let fields = output.lines().collect::<Vec<_>>();
+        let [root, index, git_dir, shallow] = fields.as_slice() else {
+            return Err(Error::new("IO_ERROR", "无法解析 Git 仓库路径"));
+        };
+        if fs::canonicalize(root)? != fs::canonicalize(&self.root)? {
             return Err(Error::new(
                 "NOT_FOUND",
                 "项目位于父仓库内。请单独添加仓库根目录，避免无提示提交父目录。",
             )
             .details(json!({"notRepository":true})));
         }
-        Ok(())
+        Ok(RepoLayout {
+            index: self.root.join(index),
+            git_dir: PathBuf::from(git_dir),
+            shallow: *shallow == "true",
+        })
+    }
+    fn check_root(&self) -> Result<()> {
+        self.layout().map(|_| ())
     }
     fn status(&self) -> Result<Value> {
-        self.check_root()?;
-        let output = self.run(&[
+        self.status_in(&self.layout()?)
+    }
+    fn status_after_write(&self) -> Result<Value> {
+        // The root was verified before the write. Recheck layout (including
+        // shallow state after fetch and hooks) while Git scans the worktree.
+        // If the repository moved, do not start status in a parent repository.
+        if !self.root.join(".git").exists() {
+            return self.status();
+        }
+        std::thread::scope(|scope| {
+            let layout = scope.spawn(|| self.layout());
+            let output = self.status_output(None)?;
+            let layout = layout.join().map_err(|_| Error::new("IO_ERROR", "读取仓库路径失败"))??;
+            self.parse_status(&layout, None, output)
+        })
+    }
+    fn status_in(&self, layout: &RepoLayout) -> Result<Value> {
+        self.read_status(layout, None)
+    }
+    // Only a complete read may be published as a repository snapshot. A scoped
+    // read is private to a file operation, including its per-file disk hashes.
+    fn read_status(&self, layout: &RepoLayout, scope: Option<&[String]>) -> Result<Value> {
+        let output = self.status_output(scope)?;
+        self.parse_status(layout, scope, output)
+    }
+    fn status_output(&self, scope: Option<&[String]>) -> Result<Output> {
+        let mut args = vec![
+            "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "--branch",
             "-z",
             "--untracked-files=all",
-        ])?;
+        ];
+        if let Some(paths) = scope {
+            args.push("--");
+            args.extend(paths.iter().map(String::as_str));
+        }
+        self.run(&args)
+    }
+    fn parse_status(&self, layout: &RepoLayout, scope: Option<&[String]>, output: Output) -> Result<Value> {
         let mut files = Vec::new();
+        let mut records_for_files = Vec::new();
         let mut oid = None;
         let mut branch = None;
         let mut upstream = None;
@@ -383,9 +521,11 @@ impl Repo {
                         f["originalPath"] =
                             json!(String::from_utf8_lossy(records.next().unwrap_or_default()));
                     }
+                    records_for_files.push(raw);
                     files.push(f);
                 }
             } else if let Some(path) = s.strip_prefix("? ") {
+                records_for_files.push(raw);
                 files.push(json!({"path":path,"index":"?","worktree":"?","kind":"untracked"}));
             }
             if files.len() > MAX_FILES {
@@ -398,40 +538,43 @@ impl Repo {
         hash.update(self.root.as_os_str().as_encoded_bytes());
         hash.update(&output.bytes);
         // Git's index and changed disk content both participate in the write precondition.
-        if let Ok(index) = self.string(&["rev-parse", "--git-path", "index"]) {
-            let path = PathBuf::from(index);
-            if let Ok(bytes) = fs::read(if path.is_absolute() {
-                path
-            } else {
-                self.root.join(path)
-            }) {
+        if scope.is_none() {
+            if let Ok(bytes) = fs::read(&layout.index) {
                 hash.update(bytes);
             }
         }
-        for f in &files {
+        for (f, raw) in files.iter_mut().zip(records_for_files) {
             let p = safe_path(&self.root, f["path"].as_str().unwrap())?;
-            if p.is_symlink() {
-                hash.update(fs::read_link(p)?.as_os_str().as_encoded_bytes());
-            } else if let Ok(mut file) = fs::File::open(p) {
-                let mut buf = [0; 65536];
-                loop {
-                    let n = file.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    hash.update(&buf[..n]);
-                }
+            // The literal porcelain record includes the path, modes and HEAD/index
+            // blob IDs. Hash the disk once, even when several views need a token.
+            let disk = disk_version(&p)?;
+            let mut version = Sha256::new();
+            version.update(raw);
+            version.update([0]);
+            if let Some(original) = f["originalPath"].as_str() {
+                version.update(original.as_bytes());
+            }
+            version.update([0]);
+            version.update(&disk);
+            // A rename needs both sides for Git's rename detection. Preserve this
+            // hint inside the opaque token instead of accepting extra write paths.
+            let prefix = if f["kind"] == "rename" { "R:" } else { "" };
+            let token = format!("{prefix}{:x}", version.finalize());
+            hash.update(&token);
+            f["fileToken"] = json!(token);
+            if scope.is_some() {
+                f["beforeHash"] = json!(disk);
             }
         }
         let token = format!("{:x}", hash.finalize());
-        let git_dir = self.string(&["rev-parse", "--absolute-git-dir"])?;
-        let operation = if Path::new(&git_dir).join("rebase-merge").exists()
-            || Path::new(&git_dir).join("rebase-apply").exists()
+        let git_dir = &layout.git_dir;
+        let operation = if git_dir.join("rebase-merge").exists()
+            || git_dir.join("rebase-apply").exists()
         {
             Some("rebase")
-        } else if Path::new(&git_dir).join("MERGE_HEAD").exists() {
+        } else if git_dir.join("MERGE_HEAD").exists() {
             Some("merge")
-        } else if Path::new(&git_dir).join("CHERRY_PICK_HEAD").exists() {
+        } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
             Some("cherry-pick")
         } else {
             None
@@ -444,11 +587,11 @@ impl Repo {
             json!({"state":"branch","name":branch,"oid":oid})
         };
         Ok(
-            json!({"repoId":digest(self.root.as_os_str().as_encoded_bytes()),"generation":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,"repoToken":token,"head":head,"upstream":upstream.map(|name|json!({"name":name,"ahead":ahead,"behind":behind})),"files":files,"truncated":truncated,"operation":operation,"rootDisplayPath":self.root,"shallow":self.string(&["rev-parse","--is-shallow-repository"])?=="true"}),
+            json!({"repoId":digest(self.root.as_os_str().as_encoded_bytes()),"generation":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,"repoToken":token,"head":head,"upstream":upstream.map(|name|json!({"name":name,"ahead":ahead,"behind":behind})),"files":files,"truncated":truncated,"operation":operation,"rootDisplayPath":self.root,"shallow":layout.shallow}),
         )
     }
-    fn expected(&self, p: &Value) -> Result<Value> {
-        let s = self.status()?;
+    fn expected_in(&self, p: &Value, layout: &RepoLayout) -> Result<Value> {
+        let s = self.status_in(layout)?;
         if let Some(t) = p.get("expectedRepoToken").and_then(Value::as_str) {
             if s["repoToken"] != t {
                 return Err(Error::new(
@@ -476,7 +619,7 @@ impl Repo {
             serde_json::to_vec(value).map_err(|e| Error::new("IO_ERROR", e.to_string()))?;
         let id = digest(&encoded);
         fs::write(self.cache.join(format!("{kind}-{id}.json")), encoded)?;
-        self.prune_cache()?;
+        self.prune_cache(kind, &id)?;
         Ok(id)
     }
     fn open_cached(&self, name: &str, id: &str) -> Result<fs::File> {
@@ -494,7 +637,7 @@ impl Repo {
         let file = self.open_cached(&format!("{kind}-{id}.json"), id)?;
         serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| Error::new("IO_ERROR", e.to_string()))
     }
-    fn prune_cache(&self) -> Result<()> {
+    fn prune_cache(&self, kind: &str, current_id: &str) -> Result<()> {
         let mut entries = fs::read_dir(&self.cache)?
             .filter_map(|e| e.ok())
             .filter_map(|e| {
@@ -503,17 +646,26 @@ impl Repo {
                     .map(|m| (e.path(), m.modified().ok(), m.len()))
             })
             .collect::<Vec<_>>();
-        // A killed sidecar can leave a temporary file. Do not evict another
-        // live writer's temporary file while pruning completed records.
+        // Only prune this cache's completed files. Clone markers belong to
+        // in-flight operations; diff paging must not invalidate a discard plan.
+        let prefix = format!("{kind}-");
         entries.retain(|(path, modified, _)| {
-            !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".tmp")) ||
-                modified.and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 600)
+            let Some(name) = path.file_name() else { return false };
+            let name = name.to_string_lossy();
+            if name.starts_with(".tmp") && modified.and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 600) {
+                let _ = fs::remove_file(path);
+            }
+            name.starts_with(&prefix)
         });
-        entries.sort_by_key(|e| e.1);
+        let current = format!("{prefix}{current_id}.");
+        entries.sort_by_key(|(path, modified, _)| (
+            path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&current)),
+            *modified,
+        ));
         let mut bytes = entries.iter().map(|e| e.2).sum::<u64>();
         let count = entries.len();
         for (i, (p, _, n)) in entries.into_iter().enumerate() {
-            if count - i > 20 || bytes > 32 * 1024 * 1024 {
+            if count - i > 1 && (count - i > 20 || bytes > 32 * 1024 * 1024) {
                 let _ = fs::remove_file(p);
                 bytes = bytes.saturating_sub(n);
             } else {
@@ -529,25 +681,40 @@ pub fn dispatch(request: Request) -> Result<Value> {
         root: request.root,
         cache: request.cache_dir,
         git: request.git_path.unwrap_or_else(|| PathBuf::from("git")),
+        background: request.method == "git_auto_fetch",
     };
     let p = &request.params;
     match request.method.as_str() {
-        "git_status" => {
-            let mut status = repo.status()?;
-            if flag(p, "includeBranches") {
-                status["branches"] = branch_list(&repo, &status["repoToken"])?;
-            }
-            Ok(status)
-        },
+        "git_auto_fetch" => auto_fetch::fetch(&repo, p),
+        "git_status" if flag(p, "includeBranches") => status_with_branches(&repo),
+        "git_status" => repo.status(),
         "git_diff" => diff(&repo, p),
+        "git_diff_previews" => diff_preview::batch(&repo, p),
         "git_diff_page" => diff_page(&repo, p),
         "git_history" => history(&repo, p),
-        "git_branches" => branches(&repo),
+        "git_branches" if flag(p, "refsOnly") => {
+            repo.check_root()?;
+            read_branches(&repo)
+        }
+        "git_branches" => Ok(status_with_branches(&repo)?["branches"].take()),
         "git_compare" => compare(&repo, p),
         "git_conflict_get" => conflict_get(&repo, p),
         "git_blob_read" => blob_read(&repo, p),
         "git_conflict_resolve" => resolve_conflict(&repo, p),
         "git_mutate" => mutate(&repo, p),
+        // Private host job. The desktop does not expose this as a client RPC.
+        "git_maintenance" => {
+            repo.check_root()?;
+            // An explicit "maintenance run" bypasses maintenance.auto. Preserve
+            // the user's opt-out and keep the job inside the host's process tree.
+            if repo.string(&["config", "--bool", "--default", "true", "--get", "maintenance.auto"])? == "true" {
+                repo.run(&[
+                    "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+                    "maintenance", "run", "--auto", "--quiet",
+                ])?;
+            }
+            Ok(json!({}))
+        }
         "git_discard_plan" => discard_plan(&repo, p),
         "git_clone" => clone_repo(&repo, p),
         "git_clone_cleanup" => clone_cleanup(&repo, p),
@@ -581,12 +748,109 @@ pub fn dispatch(request: Request) -> Result<Value> {
     }
 }
 
+// Both cat-file --batch and --batch-check emit an object header before each result.
+fn object_header(line: &str) -> Result<(&str, &str, usize)> {
+    let mut fields = line.split_whitespace();
+    if let (Some(oid), Some(kind), Some(size), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    {
+        if (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(size) = size.parse() {
+                return Ok((oid, kind, size));
+            }
+        }
+    }
+    Err(Error::new("GIT_COMMAND_FAILED", "无法读取 Git 对象信息"))
+}
+
+fn object_headers(repo: &Repo, input: &str) -> Result<String> {
+    let out = repo.command_with_input(
+        &["cat-file".into(), "--batch-check".into()], false, input.as_bytes(),
+    )?;
+    String::from_utf8(out.bytes).map_err(|_| Error::new("GIT_COMMAND_FAILED", "无效对象信息"))
+}
+
+// Resolve the exact pair in one process. A missing implicit first parent is
+// valid for a root commit, but an explicit source must always resolve.
+fn comparison_commits(repo: &Repo, target: &str, source: Option<&str>) -> Result<(String, Option<String>)> {
+    for name in std::iter::once(target).chain(source) {
+        if name.is_empty() || name.starts_with('-') || name.contains(['\0', '\n', '\r']) {
+            return Err(Error::new("INVALID_ARGUMENT", "无效 Git 引用"));
+        }
+    }
+    let parent = match source {
+        Some(name) => format!("{name}^{{commit}}"),
+        None => format!("{target}^{{commit}}^1"),
+    };
+    let raw = object_headers(repo, &format!("{target}^{{commit}}\n{parent}\n"))?;
+    let commit = |line: &str| {
+        let (oid, kind, _) = object_header(line)?;
+        if kind != "commit" {
+            return Err(Error::new("GIT_COMMAND_FAILED", "Git 引用未指向提交"));
+        }
+        Ok(oid.to_owned())
+    };
+    let mut lines = raw.lines();
+    let oid = commit(lines.next().unwrap_or_default())?;
+    let line = lines.next().unwrap_or_default();
+    let parent = if source.is_none() && line.strip_suffix(" missing") == Some(&parent) {
+        None
+    } else {
+        Some(commit(line)?)
+    };
+    Ok((oid, parent))
+}
+
+fn untracked_patch(repo: &Repo, path: &str) -> Result<Output> {
+    let disk = safe_path(&repo.root, path)?;
+    let mut bytes = Vec::new();
+    if disk.is_symlink() {
+        bytes = fs::read_link(disk)?.as_os_str().as_encoded_bytes().to_vec();
+    } else {
+        fs::File::open(disk)?
+            .take(MAX_OUTPUT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+    }
+    let truncated = bytes.len() > MAX_OUTPUT;
+    bytes.truncate(MAX_OUTPUT);
+    Ok(if bytes.contains(&0) {
+        Output {
+            bytes: b"Binary files /dev/null and worktree differ\n".to_vec(),
+            truncated,
+        }
+    } else {
+        let text = String::from_utf8_lossy(&bytes);
+        let mut patch = format!(
+            "--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+            text.split_inclusive('\n').count()
+        );
+        for line in text.split_inclusive('\n') {
+            patch.push('+');
+            patch.push_str(line);
+            if !line.ends_with('\n') {
+                patch.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+        Output {
+            bytes: patch.into_bytes(),
+            truncated,
+        }
+    })
+}
+
 fn diff(repo: &Repo, p: &Value) -> Result<Value> {
-    let snapshot = repo.expected(p)?;
-    let path = text(p, "path")?;
+    let path = request_path(p)?;
     safe_path(&repo.root, &path)?;
     let base = text(p, "base")?;
     let full_context = flag(p, "fullContext");
+    // Compact/context requests always validate the whole repository. A full
+    // editor read may instead validate the selected path against its snapshot.
+    let file_token = p["expectedFileToken"].as_str().filter(|token| {
+        full_context && matches!(base.as_str(), "indexToWorktree" | "headToIndex")
+            && !token.starts_with("R:") && p["originalPath"].is_null()
+            && p["expectedRepoToken"].is_string()
+    });
+    let layout = if file_token.is_none() { Some(repo.layout()?) } else { None };
     let mut args = vec![
         "diff".into(),
         "--no-ext-diff".into(),
@@ -598,12 +862,7 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
         "headToIndex" => args.push("--cached".into()),
         "indexToWorktree" => {}
         "commitToParent" => {
-            let oid = repo.revision(&text(p, "commitOid")?)?;
-            let parent = p["parentOid"]
-                .as_str()
-                .map(|r| repo.revision(r))
-                .transpose()?
-                .or_else(|| repo.string(&["rev-parse", &format!("{oid}^1")]).ok());
+            let (oid, parent) = comparison_commits(repo, &text(p, "commitOid")?, p["parentOid"].as_str())?;
             args = if let Some(parent) = &parent {
                 vec![
                     "diff".into(),
@@ -639,7 +898,34 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
         },
     );
     args.extend(["--".into(), path.clone()]);
-    let original = p["originalPath"].as_str().or_else(|| {
+    args.splice(0..0, ["--no-optional-locks".into(), "-c".into(), "diff.suppressBlankEmpty=false".into()]);
+    let requested_original = p["originalPath"].as_str();
+    if let Some(original) = requested_original {
+        safe_path(&repo.root, original)?;
+        if original != path {
+            args.push(original.into());
+        }
+    }
+    let (snapshot, patch) = if let Some(layout) = layout {
+        std::thread::scope(|scope| -> Result<_> {
+            let verify = scope.spawn(|| repo.expected_in(p, &layout));
+            let patch = repo.command(&args, false);
+            let snapshot = verify.join().map_err(|_| Error::new("IO_ERROR", "读取仓库状态失败"))??;
+            Ok((snapshot, patch))
+        })?
+    } else {
+        let (mut scoped, patch) = diff_preview::read(repo, std::slice::from_ref(&path), &args)?;
+        let file = &scoped["files"][0];
+        if scoped["truncated"] != false || file["path"] != path || file["fileToken"] != p["expectedFileToken"]
+            || !matches!(file["kind"].as_str(), Some("ordinary" | "untracked"))
+        {
+            return Err(Error::new("STALE_VERSION", "当前文件已变化，请刷新差异"));
+        }
+        // This is the originating snapshot, never a newly computed repo token.
+        scoped["repoToken"] = p["expectedRepoToken"].clone();
+        (scoped, patch)
+    };
+    let original = requested_original.or_else(|| {
         snapshot["files"]
             .as_array()
             .unwrap()
@@ -647,12 +933,6 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
             .find(|f| f["path"] == path && f["kind"] == "rename")
             .and_then(|f| f["originalPath"].as_str())
     });
-    if let Some(original) = original {
-        safe_path(&repo.root, original)?;
-        if original != path {
-            args.push(original.into());
-        }
-    }
     let untracked = base == "indexToWorktree"
         && snapshot["files"]
             .as_array()
@@ -660,51 +940,21 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
             .iter()
             .any(|f| f["path"] == path && f["kind"] == "untracked");
     let mut output = if untracked {
-        let disk = safe_path(&repo.root, &path)?;
-        let mut bytes = Vec::new();
-        if disk.is_symlink() {
-            bytes = fs::read_link(disk)?.as_os_str().as_encoded_bytes().to_vec();
-        } else {
-            fs::File::open(disk)?
-                .take(MAX_OUTPUT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-        }
-        let truncated = bytes.len() > MAX_OUTPUT;
-        bytes.truncate(MAX_OUTPUT);
-        if bytes.contains(&0) {
-            Output {
-                bytes: b"Binary files /dev/null and worktree differ\n".to_vec(),
-                truncated,
-            }
-        } else {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut patch = format!(
-                "--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
-                text.split_inclusive('\n').count()
-            );
-            for line in text.split_inclusive('\n') {
-                patch.push('+');
-                patch.push_str(line);
-                if !line.ends_with('\n') {
-                    patch.push_str("\n\\ No newline at end of file\n");
-                }
-            }
-            Output {
-                bytes: patch.into_bytes(),
-                truncated,
-            }
-        }
-    } else {
-        args.splice(0..0, ["-c".into(), "diff.suppressBlankEmpty=false".into()]);
+        untracked_patch(repo, &path)?
+    } else if let Some(original) = original.filter(|_| requested_original.is_none()) {
+        // A caller without rename metadata needs the old path as well.
+        safe_path(&repo.root, original)?;
+        args.push(original.into());
         repo.command(&args, false)?
+    } else {
+        patch?
     };
-    let initial_patch = String::from_utf8_lossy(&output.bytes);
-    let has_hunks = initial_patch.lines().any(|line| line.starts_with("@@ "));
-    let binary = initial_patch.lines().any(|line| {
-        line.starts_with("Binary files ") || line == "GIT binary patch"
-    });
     // Git omits text hunks for pure renames and mode-only changes.
-    if full_context && !output.truncated && !has_hunks && !binary {
+    let needs_content = full_context && !output.truncated
+        && !output.bytes.split(|&b| b == b'\n').any(|line| {
+            line.starts_with(b"@@ ") || line.starts_with(b"Binary files ") || line == b"GIT binary patch"
+        });
+    if needs_content {
         let content = match base.as_str() {
             "headToIndex" => {
                 let deleted = snapshot["files"]
@@ -780,14 +1030,14 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
         output.truncated = true;
     }
     let patch = String::from_utf8_lossy(&output.bytes);
-    let binary = patch.lines().any(|line| {
-        line.starts_with("Binary files ") || line == "GIT binary patch"
-    });
+    let mut binary = false;
     let mut added = 0;
     let mut removed = 0;
     let mut in_hunk = false;
     for line in patch.lines() {
-        if line.starts_with("@@ ") {
+        if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            binary = true;
+        } else if line.starts_with("@@ ") {
             in_hunk = true;
         } else if line.starts_with("diff --git ") {
             in_hunk = false;
@@ -796,7 +1046,10 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
             removed += usize::from(line.starts_with('-'));
         }
     }
-    let record = json!({"repoId":snapshot["repoId"],"repoToken":snapshot["repoToken"],"base":base,"path":path,"byteLength":patch.len().to_string(),"binary":binary,"truncated":output.truncated,"oldOid":old_oid,"newOid":new_oid,"fullContext":full_context,"added":added,"removed":removed});
+    let mut record = json!({"repoId":snapshot["repoId"],"repoToken":snapshot["repoToken"],"base":base,"path":path,"byteLength":patch.len().to_string(),"binary":binary,"truncated":output.truncated,"oldOid":old_oid,"newOid":new_oid,"fullContext":full_context,"added":added,"removed":removed});
+    if let Some(token) = file_token {
+        record["fileToken"] = json!(token);
+    }
     let (id, page, next) = diff_cache::store(repo, &record, &patch)?;
     let mut result = record;
     result["patch"] = json!(page);
@@ -808,20 +1061,30 @@ fn diff(repo: &Repo, p: &Value) -> Result<Value> {
     Ok(result)
 }
 fn diff_page(repo: &Repo, p: &Value) -> Result<Value> {
-    diff_cache::load(repo, &text(p, "diffId")?, &text(p, "cursor")?)
+    diff_cache::load(
+        repo,
+        &text(p, "diffId")?,
+        &text(p, "cursor")?,
+        flag(p, "throughFirstChange"),
+    )
+}
+fn history_head(repo: &Repo) -> Result<Option<String>> {
+    match repo.string(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+        Ok(oid) => Ok(Some(oid)),
+        Err(error) if error.details.as_ref().is_some_and(|d| d["exitCode"] == 1 && d["outputEmpty"] == true) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 fn history(repo: &Repo, p: &Value) -> Result<Value> {
-    repo.check_root()?;
-    let head = match repo.string(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
-        Ok(oid) => oid,
-        Err(error) if error.details.as_ref().is_some_and(|d| d["exitCode"] == 1 && d["outputEmpty"] == true) => {
-            return Ok(json!({"items":[],"nextCursor":null,"shallow":false}));
-        }
-        Err(error) => return Err(error),
-    };
-    let shallow = repo.string(&["rev-parse", "--is-shallow-repository"])? == "true";
+    let shallow = repo.layout()?.shallow;
+    // The first log record already contains HEAD. Only continuations need a
+    // separate HEAD check to detect a cursor invalidated by another commit.
+    let mut head = "HEAD".to_owned();
     let mut offset = 0;
     if let Some(c) = p["cursor"].as_str() {
+        head = history_head(repo)?.ok_or_else(|| Error::new("STALE_CURSOR", "历史已变化，请重新加载"))?;
         let parts = c.split(':').collect::<Vec<_>>();
         if parts.len() != 2 || parts[0] != head {
             return Err(Error::new("STALE_CURSOR", "历史已变化，请重新加载"));
@@ -831,14 +1094,24 @@ fn history(repo: &Repo, p: &Value) -> Result<Value> {
             .map_err(|_| Error::new("INVALID_ARGUMENT", "无效分页偏移"))?;
     }
     let limit = p["limit"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
-    let raw = repo.string(&[
+    let raw = match repo.string(&[
         "log",
         &head,
         &format!("--skip={offset}"),
         &format!("--max-count={}", limit + 1),
         "--format=%H%x00%P%x00%s%x00%an%x00%aI%x00",
-    ])?;
+        "--",
+    ]) {
+        Ok(raw) => raw,
+        Err(_) if head == "HEAD" && history_head(repo)?.is_none() => {
+            return Ok(json!({"items":[],"nextCursor":null,"shallow":shallow}));
+        }
+        Err(error) => return Err(error),
+    };
     let fields = raw.split('\0').collect::<Vec<_>>();
+    if head == "HEAD" {
+        head = fields[0].trim().to_owned();
+    }
     let mut items = Vec::new();
     for row in fields.chunks(5) {
         if row.len() == 5 {
@@ -851,33 +1124,64 @@ fn history(repo: &Repo, p: &Value) -> Result<Value> {
         json!({"items":items,"nextCursor":more.then(||format!("{head}:{}",offset+limit)),"shallow":shallow}),
     )
 }
-fn branches(repo: &Repo) -> Result<Value> {
-    let status = repo.status()?;
-    branch_list(repo, &status["repoToken"])
+fn branch_name(reference: &str) -> &str {
+    reference.strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/remotes/"))
+        .unwrap_or(reference)
 }
-fn branch_list(repo: &Repo, token: &Value) -> Result<Value> {
-    let raw = repo.string(&[
-        "for-each-ref",
-        "--format=%(refname:short)%00%(objectname)%00%(HEAD)%00%(upstream:short)%00%(refname)%00%(symref)",
-        "refs/heads",
-        "refs/remotes",
-    ])?;
-    let items=raw.lines().filter_map(|line|{let p=line.split('\0').collect::<Vec<_>>();(p.len()==6 && p[5].is_empty()).then(||json!({"name":p[0],"oid":p[1],"current":p[2]=="*","remote":p[4].starts_with("refs/remotes/"),"upstream":if p[3].is_empty(){None}else{Some(p[3])}}))}).collect::<Vec<_>>();
-    let remotes = repo
-        .string(&["remote"])?
-        .lines()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    Ok(json!({"items":items,"repoToken":token,"remotes":remotes}))
+
+// Display-only reads don't scan the worktree or mint a token. Git's :short
+// format probes other namespaces for ambiguity for every single ref.
+fn read_branches(repo: &Repo) -> Result<Value> {
+    let (refs, remote_names) = std::thread::scope(|scope| -> Result<_> {
+        let remotes = scope.spawn(|| repo.string(&["remote"]));
+        let refs = repo.run(&[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(upstream)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ])?;
+        let names = remotes.join().map_err(|_| Error::new("IO_ERROR", "读取远端失败"))??;
+        Ok((refs, names))
+    })?;
+    if refs.truncated {
+        return Err(Error::new("RESOURCE_LIMIT", "分支列表超过读取上限"));
+    }
+    let items = String::from_utf8_lossy(&refs.bytes).lines().filter_map(|line| {
+        let mut fields = line.split('\0');
+        let reference = fields.next()?;
+        let oid = fields.next()?;
+        let current = fields.next()? == "*";
+        let upstream = fields.next()?;
+        if !fields.next()?.is_empty() {
+            return None; // e.g. origin/HEAD
+        }
+        Some(json!({
+            "name": branch_name(reference), "oid": oid, "current": current,
+            "remote": reference.starts_with("refs/remotes/"),
+            "upstream": (!upstream.is_empty()).then(|| branch_name(upstream))
+        }))
+    }).collect();
+    let mut result = json!({"remotes": remote_names.lines().collect::<Vec<_>>()});
+    result["items"] = Value::Array(items);
+    Ok(result)
+}
+
+fn status_with_branches(repo: &Repo) -> Result<Value> {
+    let layout = repo.layout()?;
+    let (mut status, mut branches) = std::thread::scope(|scope| -> Result<_> {
+        let refs = scope.spawn(|| read_branches(repo));
+        let status = repo.status_in(&layout)?;
+        let branches = refs.join().map_err(|_| Error::new("IO_ERROR", "读取分支失败"))??;
+        Ok((status, branches))
+    })?;
+    branches["repoToken"] = status["repoToken"].clone();
+    status["branches"] = branches;
+    Ok(status)
 }
 fn compare(repo: &Repo, p: &Value) -> Result<Value> {
     repo.check_root()?;
-    let target = repo.revision(&text(p, "target")?)?;
-    let source = p["source"]
-        .as_str()
-        .map(|s| repo.revision(s))
-        .transpose()?
-        .or_else(|| repo.string(&["rev-parse", &format!("{target}^1")]).ok());
+    let (target, source) = comparison_commits(repo, &text(p, "target")?, p["source"].as_str())?;
     let args = if let Some(source) = &source {
         vec![
             "diff",
@@ -921,14 +1225,23 @@ fn compare(repo: &Repo, p: &Value) -> Result<Value> {
     Ok(json!({"source":source,"target":target,"items":items,"truncated":out.truncated}))
 }
 fn conflict_get(repo: &Repo, p: &Value) -> Result<Value> {
-    let s = repo.expected(p)?;
-    let path = text(p, "path")?;
+    let layout = repo.layout()?;
+    let path = request_path(p)?;
     safe_path(&repo.root, &path)?;
-    let raw = repo.run(&["ls-files", "--unmerged", "-z", "--", &path])?;
+    let (s, raw) = std::thread::scope(|scope| -> Result<_> {
+        let stages = scope.spawn(|| repo.run(&["ls-files", "--unmerged", "-z", "--", &path]));
+        let snapshot = repo.expected_in(p, &layout)?;
+        let raw = stages.join().map_err(|_| Error::new("IO_ERROR", "读取冲突版本失败"))??;
+        Ok((snapshot, raw))
+    })?;
     let mut result = json!({"repoToken":s["repoToken"],"base":null,"ours":null,"theirs":null,"path":path,"operation":s["operation"]});
+    let mut keys = Vec::new();
+    let mut input = String::new();
     for record in raw.bytes.split(|b| *b == 0) {
         let raw = String::from_utf8_lossy(record);
-        let fields = raw.split_whitespace().collect::<Vec<_>>();
+        let Some((metadata, entry)) = raw.split_once('\t') else { continue };
+        if entry != path { continue; }
+        let fields = metadata.split_whitespace().collect::<Vec<_>>();
         if fields.len() >= 3 {
             let key = match fields[2] {
                 "1" => "base",
@@ -936,8 +1249,17 @@ fn conflict_get(repo: &Repo, p: &Value) -> Result<Value> {
                 "3" => "theirs",
                 _ => continue,
             };
-            let size = repo.string(&["cat-file", "-s", fields[1]])?;
-            result[key] = json!({"oid":fields[1],"byteLength":size});
+            keys.push(key);
+            input.push_str(fields[1]);
+            input.push('\n');
+        }
+    }
+    if !keys.is_empty() {
+        let headers = object_headers(repo, &input)?;
+        let mut lines = headers.lines();
+        for key in keys {
+            let (oid, _, size) = object_header(lines.next().unwrap_or_default())?;
+            result[key] = json!({"oid":oid,"byteLength":size.to_string()});
         }
     }
     let disk = safe_path(&repo.root, &path)?;
@@ -975,19 +1297,14 @@ fn conflict_get(repo: &Repo, p: &Value) -> Result<Value> {
     Ok(result)
 }
 fn blob_read(repo: &Repo, p: &Value) -> Result<Value> {
+    use std::io::{BufRead, BufReader};
+
     let oid = p["blob"]["oid"]
         .as_str()
         .ok_or_else(|| Error::new("INVALID_ARGUMENT", "无效 blob"))?;
     if !oid.chars().all(|c| c.is_ascii_hexdigit()) || !(oid.len() == 40 || oid.len() == 64) {
         return Err(Error::new("INVALID_ARGUMENT", "无效 blob"));
     }
-    if repo.string(&["cat-file", "-t", oid])? != "blob" {
-        return Err(Error::new("INVALID_ARGUMENT", "所选对象不是文件内容"));
-    }
-    let size = repo
-        .string(&["cat-file", "-s", oid])?
-        .parse::<usize>()
-        .map_err(|_| Error::new("GIT_COMMAND_FAILED", "无法读取 Git 对象大小"))?;
     let offset = p["cursor"]
         .as_str()
         .unwrap_or("0")
@@ -997,35 +1314,42 @@ fn blob_read(repo: &Repo, p: &Value) -> Result<Value> {
         .as_u64()
         .unwrap_or(PAGE_BYTES as u64)
         .clamp(4, 1024 * 1024) as usize;
-    if offset > size {
-        return Err(Error::new("INVALID_ARGUMENT", "分页偏移超过文件大小"));
-    }
+    repo.check_root()?;
+    // --batch returns type, byte length and raw data together. Read only the
+    // requested byte range, never the trailing delimiter or the rest of a blob.
     let mut command = Command::new(&repo.git);
     command
         .current_dir(&repo.root)
-        .args(["cat-file", "blob", oid])
-        .stdin(Stdio::null())
+        .args(["cat-file", "--batch"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(windows)]
     hide_console(&mut command);
     let mut child = command.spawn()?;
-    let mut stdout = child.stdout.take().unwrap();
-    let mut bytes = Vec::new();
-    let read = (|| -> std::io::Result<()> {
-        std::io::copy(
-            &mut stdout.by_ref().take(offset as u64),
-            &mut std::io::sink(),
-        )?;
-        stdout.by_ref().take(limit as u64).read_to_end(&mut bytes)?;
-        Ok(())
+    let read = (|| -> Result<_> {
+        writeln!(child.stdin.take().unwrap(), "{oid}")?;
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut header = String::new();
+        stdout.by_ref().take(256).read_line(&mut header)?;
+        let (_, kind, size) = object_header(&header)?;
+        if kind != "blob" {
+            return Err(Error::new("INVALID_ARGUMENT", "所选对象不是文件内容"));
+        }
+        if offset > size {
+            return Err(Error::new("INVALID_ARGUMENT", "分页偏移超过文件大小"));
+        }
+        std::io::copy(&mut stdout.by_ref().take(offset as u64), &mut std::io::sink())?;
+        let mut bytes = vec![0; limit.min(size - offset)];
+        stdout.read_exact(&mut bytes)?;
+        Ok((size, bytes))
     })();
     // This is a read-only stream. Once this page is collected, release its Git
     // process without accumulating the remaining (possibly huge) blob.
-    drop(stdout);
     let _ = child.kill();
     let _ = child.wait();
-    read?;
+    let (size, mut bytes) = read?;
     if bytes.contains(&0) {
         return Ok(json!({"binary":true,"nextCursor":null}));
     }
@@ -1046,8 +1370,9 @@ fn blob_read(repo: &Repo, p: &Value) -> Result<Value> {
 }
 fn resolve_conflict(repo: &Repo, p: &Value) -> Result<Value> {
     text(p, "expectedRepoToken")?;
-    let s = repo.expected(p)?;
-    let path = text(p, "path")?;
+    let layout = repo.layout()?;
+    let s = repo.expected_in(p, &layout)?;
+    let path = request_path(p)?;
     let disk = safe_path(&repo.root, &path)?;
     if !s["files"]
         .as_array()
@@ -1071,23 +1396,31 @@ fn resolve_conflict(repo: &Repo, p: &Value) -> Result<Value> {
         }
         _ => return Err(Error::new("INVALID_ARGUMENT", "无效整文件选择")),
     }
-    Ok(json!({"snapshot":repo.status()?,"saved":true,"staged":false}))
+    let mut result = json!({"saved":true,"staged":false});
+    result["snapshot"] = repo.status_in(&layout)?;
+    Ok(result)
 }
 fn discard_plan(repo: &Repo, p: &Value) -> Result<Value> {
-    let s = repo.status()?;
     let source = text(p, "source")?;
     if source != "index" && source != "head" {
         return Err(Error::new("INVALID_ARGUMENT", "无效恢复来源"));
     }
     let paths = paths(p)?;
-    let mut files = Vec::new();
-    for path in &paths {
+    let s = repo.status()?;
+    let files = discard_files(repo, &paths, &s)?;
+    let plan = json!({"repoToken":s["repoToken"],"root":repo.root,"source":source,"files":files,"createdAt":now()});
+    let id = repo.cache_write("plan", &plan)?;
+    Ok(
+        json!({"planId":id,"digest":digest(serde_json::to_vec(&plan).unwrap()),"repoToken":s["repoToken"],"files":files}),
+    )
+}
+fn discard_files(repo: &Repo, paths: &[String], snapshot: &Value) -> Result<Vec<Value>> {
+    let by_path = files_by_path(snapshot);
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
         let disk = safe_path(&repo.root, path)?;
-        let f = s["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["path"] == *path)
+        let f = by_path
+            .get(path.as_str())
             .ok_or_else(|| Error::new("FILE_CHANGED", "所选文件状态已变化"))?;
         if f["kind"] == "unmerged" {
             return Err(Error::new("GIT_CONFLICT", "请在冲突页面处理该文件"));
@@ -1098,57 +1431,233 @@ fn discard_plan(repo: &Repo, p: &Value) -> Result<Value> {
                 "子模块内部更改请在其独立项目中处理",
             ));
         }
-        let hash = file_hash(&disk)?;
+        let hash = match f["beforeHash"].as_str() {
+            Some(hash) => hash.to_owned(),
+            None => file_hash(&disk)?,
+        };
         files.push(json!({"path":path,"beforeHash":hash,"operation":if f["kind"]=="untracked"{"trash"}else{"restore"}}));
     }
-    let plan = json!({"repoToken":s["repoToken"],"root":repo.root,"source":source,"files":files,"createdAt":now()});
-    let id = repo.cache_write("plan", &plan)?;
-    Ok(
-        json!({"planId":id,"digest":digest(serde_json::to_vec(&plan).unwrap()),"repoToken":s["repoToken"],"files":files}),
-    )
+    Ok(files)
 }
+
+// Submit the reviewed index paths together. On failure, the per-file path
+// below rechecks each disk version before retrying or reporting an error.
+fn restore_batch(repo: &Repo, files: &[Value]) -> Result<()> {
+    let mut input = Vec::new();
+    for f in files.iter().filter(|f| f["operation"] == "restore") {
+        let path = text(f, "path")?;
+        let disk = safe_path(&repo.root, &path)?;
+        if disk_version(&disk)? != f["beforeHash"] {
+            return Err(Error::new("FILE_CHANGED", "文件在确认后发生变化"));
+        }
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let args = ["restore", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"]
+        .map(String::from);
+    repo.command_with_input(&args, false, &input).map(|_| ())
+}
+
+fn selected_snapshot(repo: &Repo, p: &Value, operation: &str) -> Result<(RepoLayout, Value, Vec<String>)> {
+    let paths = paths(p)?;
+    let tokens = p["expectedFileTokens"].as_array()
+        .ok_or_else(|| Error::new("INVALID_ARGUMENT", "缺少所选文件版本"))?;
+    if paths.len() != tokens.len() || paths.iter().collect::<BTreeSet<_>>().len() != paths.len()
+        || !matches!(operation, "stage" | "unstage" | "discard")
+        || p.get("planId").is_some() || p.get("planDigest").is_some()
+    {
+        return Err(Error::new("INVALID_ARGUMENT", "文件操作和版本清单不匹配"));
+    }
+    for path in &paths {
+        safe_path(&repo.root, path)?;
+    }
+    // status has no --pathspec-from-file. Large batches and rename pairs
+    // require the full listing, but still validate only the reviewed files.
+    let full = paths.iter().map(|p| p.len() + 3).sum::<usize>() > 24 * 1024
+        || tokens.iter().any(|t| t.as_str().is_some_and(|s| s.starts_with("R:")));
+    let scope = if full { &[][..] } else { paths.as_slice() };
+    // Both commands are read-only. Wait for root validation before accessing
+    // the returned paths or starting a mutation.
+    let (layout, output) = std::thread::scope(|threads| -> Result<_> {
+        let root = threads.spawn(|| repo.layout());
+        let output = repo.status_output(Some(scope))?;
+        let layout = root.join().map_err(|_| Error::new("IO_ERROR", "读取仓库路径失败"))??;
+        Ok((layout, output))
+    })?;
+    let s = repo.parse_status(&layout, Some(scope), output)?;
+    let by_path = files_by_path(&s);
+    for (path, token) in paths.iter().zip(tokens) {
+        let valid = by_path.get(path.as_str()).is_some_and(|f| {
+            token.is_string() && f["fileToken"] == *token && match operation {
+                "unstage" => f["index"] != "." && f["index"] != "?" && f["kind"] != "unmerged",
+                "discard" => f["worktree"] != "." && f["kind"] != "unmerged",
+                _ => f["worktree"] != "." || f["kind"] == "unmerged",
+            }
+        });
+        if !valid {
+            return Err(Error::new("STALE_VERSION", format!("「{path}」已变化，请刷新后重新确认。")));
+        }
+    }
+    Ok((layout, s, if full { vec![] } else { paths }))
+}
+// Configured remotes and branch names can be checked read-only alongside the
+// full snapshot. Never issue the write until every required check succeeds.
+fn mutation_snapshot(repo: &Repo, layout: &RepoLayout, p: &Value, operation: &str) -> Result<Value> {
+    let (needs_remote, refs): (bool, &[&str]) = match operation {
+        "fetch" if p.get("branch").is_some() => (true, &["branch"]),
+        "fetch" => (true, &[]),
+        "pull" => (true, &["branch"]),
+        "push" => (true, &["sourceRef", "targetRef"]),
+        "switch" => (p.get("trackRemote").is_some(), &["branch"]),
+        "createBranch" => (false, &["name"]),
+        _ => return repo.expected_in(p, layout),
+    };
+    std::thread::scope(|scope| {
+        let remote_check = needs_remote.then(|| scope.spawn(|| {
+            remote(repo, p, if operation == "switch" { "trackRemote" } else { "remote" })
+        }));
+        let ref_check = (!refs.is_empty()).then(|| scope.spawn(|| -> Result<()> {
+            let mut checked = None;
+            for key in refs {
+                let name = text(p, key)?;
+                if checked.as_ref() != Some(&name) {
+                    valid_ref(repo, &name)?;
+                    checked = Some(name);
+                }
+            }
+            Ok(())
+        }));
+        let snapshot = repo.expected_in(p, layout)?;
+        if let Some(check) = remote_check {
+            check.join().map_err(|_| Error::new("IO_ERROR", "读取远端配置失败"))??;
+        }
+        if let Some(check) = ref_check {
+            check.join().map_err(|_| Error::new("IO_ERROR", "检查分支名失败"))??;
+        }
+        Ok(snapshot)
+    })
+}
+
+// Resolve the toolbar action inside the write lock, alongside the mandatory
+// status check. Never infer a remote by splitting at the first slash.
+fn upstream_mutation(
+    repo: &Repo,
+    layout: &RepoLayout,
+    p: &Value,
+    operation: &str,
+) -> Result<(Value, Value)> {
+    let upstream = text(p, "upstream")?;
+    let source = text(p, "sourceRef")?;
+    let (snapshot, target) = std::thread::scope(|scope| -> Result<_> {
+        // A local upstream can have exactly the same short name as a remote
+        // branch. Check the configured mapping of this one local ref as well.
+        let local = format!("refs/heads/{source}");
+        let mapping = scope.spawn(move || repo.string(&[
+            "for-each-ref", "--count=1",
+            "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)",
+            &local,
+        ]));
+        let target = scope.spawn(|| -> Result<_> {
+            let names = repo.string(&["remote"])?;
+            let mut candidates = names.lines().filter_map(|name| {
+                upstream.strip_prefix(name)?.strip_prefix('/').map(|branch| (name, branch))
+            });
+            let Some((remote, branch)) = candidates.next() else {
+                return Err(Error::new("GIT_TARGET_REQUIRED", "找不到上游远端，请手动选择同步目标。"));
+            };
+            if candidates.next().is_some() || remote.starts_with('-') {
+                return Err(Error::new("GIT_TARGET_REQUIRED", "上游匹配多个远端，请手动选择同步目标。"));
+            }
+            valid_ref(repo, branch)?;
+            Ok((remote.to_owned(), branch.to_owned()))
+        });
+        let snapshot = repo.expected_in(p, layout)?;
+        if snapshot["head"]["state"] != "branch" || snapshot["head"]["name"] != source
+            || snapshot["upstream"]["name"] != upstream {
+            return Err(Error::new("STALE_VERSION", "上游已变化，请刷新后确认同步目标。"));
+        }
+        let (remote, branch) = target.join().map_err(|_| Error::new("IO_ERROR", "检查上游失败"))??;
+        let mapping = mapping.join().map_err(|_| Error::new("IO_ERROR", "读取上游配置失败"))??;
+        if mapping != format!("refs/heads/{source}\0{remote}\0refs/heads/{branch}") {
+            return Err(Error::new("GIT_TARGET_REQUIRED", "上游映射与远端分支不一致，请手动选择同步目标。"));
+        }
+        Ok((snapshot, (remote, branch)))
+    })?;
+    let (remote, branch) = target;
+    let params = match operation {
+        "fetch" => json!({"remote":remote,"branch":branch}),
+        "pull" => json!({"remote":remote,"branch":branch,"strategy":p["strategy"]}),
+        "push" => json!({"remote":remote,"sourceRef":format!("refs/heads/{source}"),"targetRef":format!("refs/heads/{branch}")}),
+        _ => return Err(Error::new("INVALID_ARGUMENT", "此操作不支持上游目标")),
+    };
+    Ok((snapshot, params))
+}
+
 fn mutate(repo: &Repo, p: &Value) -> Result<Value> {
-    let s = repo.expected(p)?;
     if p["expectedRepoToken"].as_str().is_none() {
         return Err(Error::new("INVALID_ARGUMENT", "写操作必须携带仓库版本"));
     }
+    let operation = text(p, "operation")?;
+    let resolved;
+    let (layout, s, scope, p) = if p.get("upstream").is_some() {
+        let layout = repo.layout()?;
+        let (snapshot, params) = upstream_mutation(repo, &layout, p, &operation)?;
+        resolved = params;
+        (layout, snapshot, None, &resolved)
+    } else if p.get("expectedFileTokens").is_some() {
+        let (layout, snapshot, scope) = selected_snapshot(repo, p, &operation)?;
+        (layout, snapshot, Some(scope), p)
+    } else {
+        let layout = repo.layout()?;
+        let snapshot = mutation_snapshot(repo, &layout, p, &operation)?;
+        (layout, snapshot, None, p)
+    };
+    let scoped = scope.is_some();
     if s["truncated"] == true {
         return Err(Error::new(
             "RESOURCE_LIMIT",
             "更改列表超过上限，请在外部 Git 缩小范围后操作",
         ));
     }
-    let operation = text(p, "operation")?;
+    // Git checks whether the target tree would overwrite local files or index entries.
+    let updates_worktree = matches!(operation.as_str(), "switch" | "pull")
+        || (operation == "createBranch" && flag(p, "switchAfter"));
+    if updates_worktree && !s["operation"].is_null() {
+        return Err(Error::new(
+            "RESOURCE_BUSY",
+            "请先完成当前 Git 操作，再切换分支或拉取",
+        ));
+    }
+    // These operations only touch index/worktree contents. Reuse the validated
+    // layout, never the old status or hashes. Hooks and network operations may
+    // change repository metadata (for example, the shallow boundary).
+    let after_status = || match operation.as_str() {
+        "stage" | "unstage" | "discard" => repo.status_in(&layout),
+        "switch" | "createBranch" | "fetch" | "pull" | "push" => repo.status_after_write(),
+        _ => repo.status(),
+    };
     let mut args = Vec::<String>::new();
+    let mut path_input = Vec::new();
     let mut commit = false;
     let mut per_file = Vec::new();
     match operation.as_str() {
         "stage" | "unstage" => {
             let mut paths = paths(p)?;
+            let by_path = files_by_path(&s);
             // A rename is one UI file, but both index entries must be unstaged.
             if operation == "unstage" {
-                let originals = s["files"]
-                    .as_array()
-                    .unwrap()
+                let originals = paths
                     .iter()
-                    .filter(|f| {
-                        f["kind"] == "rename"
-                            && f["path"]
-                                .as_str()
-                                .is_some_and(|path| paths.iter().any(|p| p == path))
-                    })
-                    .filter_map(|f| f["originalPath"].as_str().map(str::to_owned))
-                    .collect::<Vec<_>>();
+                    .filter_map(|path| by_path.get(path.as_str()))
+                    .filter(|f| f["kind"] == "rename")
+                    .map(|f| git_path(&f["originalPath"]))
+                    .collect::<Result<Vec<_>>>()?;
                 paths.extend(originals);
             }
             for path in &paths {
                 let disk = safe_path(&repo.root, path)?;
                 if operation == "stage"
-                    && s["files"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|f| f["path"] == *path && f["kind"] == "unmerged")
+                    && by_path.get(path.as_str()).is_some_and(|f| f["kind"] == "unmerged")
                     && disk.is_file()
                 {
                     let mut data = Vec::new();
@@ -1165,7 +1674,14 @@ fn mutate(repo: &Repo, p: &Value) -> Result<Value> {
                     }
                 }
             }
-            args = if operation == "stage" {
+            // Leave headroom below CreateProcess's command-line limit. Keep the
+            // normal form for smaller selections on older versions of Git.
+            let use_stdin = paths.iter().map(|p| p.len() + 3).sum::<usize>() > 24 * 1024;
+            args = if operation == "stage" && use_stdin {
+                // With explicit paths Git also stages deletions. Omitting --all
+                // avoids staging the entire repo if stdin unexpectedly closes.
+                vec!["add".into()]
+            } else if operation == "stage" {
                 vec!["add".into(), "--all".into()]
             } else if s["head"]["state"] == "unborn" {
                 vec![
@@ -1174,11 +1690,23 @@ fn mutate(repo: &Repo, p: &Value) -> Result<Value> {
                     "--force".into(),
                     "--ignore-unmatch".into(),
                 ]
+            } else if scoped || use_stdin {
+                // restore requires explicit paths and avoids reset's extra
+                // refresh of unrelated working tree files.
+                vec!["restore".into(), "--staged".into(), "--source=HEAD".into()]
             } else {
                 vec!["reset".into(), "--quiet".into(), "HEAD".into()]
             };
-            args.push("--".into());
-            args.extend(paths);
+            if use_stdin {
+                args.extend(["--pathspec-from-file=-".into(), "--pathspec-file-nul".into()]);
+                for path in paths {
+                    path_input.extend_from_slice(path.as_bytes());
+                    path_input.push(0);
+                }
+            } else {
+                args.push("--".into());
+                args.extend(paths);
+            }
         }
         "commit" => {
             let message = text(p, "message")?;
@@ -1211,31 +1739,39 @@ fn mutate(repo: &Repo, p: &Value) -> Result<Value> {
             commit = true;
         }
         "fetch" => {
-            let remote = remote(repo, p)?;
-            args = vec!["fetch".into(), "--progress".into(), remote];
+            let remote = text(p, "remote")?;
+            args = vec!["fetch".into(), "--progress".into(), "--no-auto-maintenance".into()];
+            if p.get("branch").is_some() {
+                // Limit negotiation to the requested head. Let Git's configured
+                // refmap update the tracking ref, without pruning other branches.
+                let branch = text(p, "branch")?;
+                args.extend(["--no-tags".into(), "--no-prune".into(), remote, format!("refs/heads/{branch}")]);
+            } else {
+                args.push(remote);
+            }
+            println!("{}", json!({"type":"progress","phase":"正在连接远端…"}));
+            let _ = std::io::stdout().flush();
         }
         "pull" => {
             if p["strategy"] != "ffOnly" {
                 return Err(Error::new("INVALID_ARGUMENT", "只支持仅快进拉取"));
             }
-            clean(&s)?;
-            let remote = remote(repo, p)?;
+            let remote = text(p, "remote")?;
             let branch = text(p, "branch")?;
-            valid_ref(repo, &branch)?;
             args = vec![
                 "pull".into(),
+                "--no-rebase".into(),
                 "--ff-only".into(),
+                "--no-autostash".into(),
                 "--progress".into(),
                 remote,
                 branch,
             ];
         }
         "push" => {
-            let remote = remote(repo, p)?;
+            let remote = text(p, "remote")?;
             let source = text(p, "sourceRef")?;
             let target = text(p, "targetRef")?;
-            valid_ref(repo, &source)?;
-            valid_ref(repo, &target)?;
             // Fully qualified refs cannot accidentally turn a legal '+name'
             // branch into Git's force-refspec syntax.
             let source = if source.starts_with("refs/heads/") {
@@ -1248,40 +1784,57 @@ fn mutate(repo: &Repo, p: &Value) -> Result<Value> {
             } else {
                 format!("refs/heads/{target}")
             };
-            args = vec!["push".into(), "--progress".into()];
+            args = vec!["push".into(), "--progress".into(), "--porcelain".into()];
             if flag(p, "setUpstream") {
                 args.push("--set-upstream".into());
             }
             args.extend([remote, format!("{source}:{target}")]);
         }
         "switch" => {
-            clean(&s)?;
             let branch = text(p, "branch")?;
-            valid_ref(repo, &branch)?;
-            args = vec!["switch".into(), "--".into(), branch];
+            args = if p.get("trackRemote").is_some() {
+                let remote = text(p, "trackRemote")?;
+                let start = format!("refs/remotes/{remote}/{branch}");
+                // -c refuses to overwrite a local branch created since the list was read.
+                vec!["switch".into(), "-c".into(), branch, "--track".into(), "--".into(), start]
+            } else {
+                vec!["switch".into(), "--no-guess".into(), "--".into(), branch]
+            };
         }
         "createBranch" => {
             let name = text(p, "name")?;
-            valid_ref(repo, &name)?;
             let start = repo.revision(&text(p, "startOid")?)?;
             if flag(p, "switchAfter") {
-                clean(&s)?;
                 args = vec!["switch".into(), "-c".into(), name, start];
             } else {
                 args = vec!["branch".into(), name, start];
             }
         }
         "discard" => {
-            let id = text(p, "planId")?;
-            let plan = repo.cache_read("plan", &id)?;
-            if plan["root"] != json!(repo.root)
-                || plan["repoToken"] != s["repoToken"]
-                || text(p, "planDigest")? != digest(serde_json::to_vec(&plan).unwrap())
-            {
-                return Err(Error::new("STALE_VERSION", "放弃计划已过期，请重新审查"));
-            }
-            for f in plan["files"].as_array().unwrap() {
+            let plan = if scoped {
+                // The confirmed IDs and versions are the complete review. Derive
+                // trash vs restore from Git, never from a caller-provided action.
+                json!({"source":"index","files":discard_files(repo, &paths(p)?, &s)?})
+            } else {
+                let id = text(p, "planId")?;
+                let plan = repo.cache_read("plan", &id)?;
+                if plan["root"] != json!(repo.root)
+                    || plan["repoToken"] != s["repoToken"]
+                    || text(p, "planDigest")? != digest(serde_json::to_vec(&plan).unwrap())
+                {
+                    return Err(Error::new("STALE_VERSION", "放弃计划已过期，请重新审查"));
+                }
+                plan
+            };
+            let files = plan["files"].as_array().unwrap();
+            let restored = scoped && files.iter().filter(|f| f["operation"] == "restore").count() > 1
+                && restore_batch(repo, files).is_ok();
+            for f in files {
                 let path = f["path"].as_str().unwrap();
+                if restored && f["operation"] == "restore" {
+                    per_file.push(json!({"path":path,"state":"applied"}));
+                    continue;
+                }
                 let disk = match safe_path(&repo.root, path) {
                     Ok(path) => path,
                     Err(error) => {
@@ -1289,7 +1842,8 @@ fn mutate(repo: &Repo, p: &Value) -> Result<Value> {
                         continue;
                     }
                 };
-                let hash = match file_hash(&disk) {
+                let version = if scoped { disk_version(&disk) } else { file_hash(&disk) };
+                let hash = match version {
                     Ok(hash) => hash,
                     Err(error) => {
                         per_file.push(json!({"path":path,"state":"failed","error":error}));
@@ -1318,7 +1872,18 @@ fn mutate(repo: &Repo, p: &Value) -> Result<Value> {
         _ => return Err(Error::new("INVALID_ARGUMENT", "未知 Git 操作")),
     }
     if !args.is_empty() {
-        if let Err(mut error) = repo.command(&args, true) {
+        let result = if path_input.is_empty() {
+            repo.command(&args, true)
+        } else {
+            repo.command_with_input(&args, true, &path_input)
+        };
+        let result = result.and_then(|output| {
+            if operation == "push" && !push_confirmed(&output.bytes, args.last().unwrap()) {
+                return Err(Error::new("OUTCOME_UNKNOWN", "Git 未返回目标分支的推送结果，请获取远端后核对。"));
+            }
+            Ok(output)
+        });
+        if let Err(mut error) = result {
             if operation == "push"
                 && matches!(
                     error.code.as_str(),
@@ -1338,7 +1903,11 @@ fn mutate(repo: &Repo, p: &Value) -> Result<Value> {
             let effect = if error.code == "OUTCOME_UNKNOWN" {
                 "unknown"
             } else {
-                match repo.status() {
+                let state = match &scope {
+                    Some(paths) => repo.read_status(&layout, Some(paths)),
+                    None => after_status(),
+                };
+                match state {
                     Ok(after) if after["repoToken"] != s["repoToken"] => "partial",
                     Ok(_) => "none",
                     Err(_) => "unknown",
@@ -1350,20 +1919,39 @@ fn mutate(repo: &Repo, p: &Value) -> Result<Value> {
             return Err(error);
         }
     }
-    let snapshot = repo.status().map_err(|mut error|{error.message=format!("Git 操作已执行，但后续状态读取失败，请先刷新核对：{}",error.message);error.details=Some(json!({"effect":if per_file.iter().any(|f|f["state"]=="failed"){"partial"}else{"applied"}}));error})?;
-    Ok(
-        json!({"commitOid":if commit{snapshot["head"]["oid"].clone()}else{Value::Null},"snapshot":snapshot,"perFile":per_file}),
-    )
-}
-fn clean(s: &Value) -> Result<()> {
-    if !s["files"].as_array().unwrap().is_empty() {
-        return Err(Error::new(
-            "RESOURCE_BUSY",
-            "请先处理工作目录与暂存区更改，再切换分支或拉取",
-        ));
+    if scoped {
+        let failed = per_file.iter().enumerate()
+            .filter_map(|(i, f)| (f["state"] == "failed").then_some(i))
+            .collect::<Vec<_>>();
+        println!("{}", json!({"type":"filesApplied","failed":failed}));
+        let _ = std::io::stdout().flush();
+    } else if matches!(operation.as_str(), "switch" | "createBranch" | "pull" | "push" | "fetch") {
+        println!("{}", json!({"type":"progress","phase":"正在刷新 Git 状态…"}));
+        let _ = std::io::stdout().flush();
     }
-    Ok(())
+    let snapshot = after_status().map_err(|mut error|{error.message=format!("Git 操作已执行，但后续状态读取失败，请先刷新核对：{}",error.message);error.details=Some(json!({"effect":if per_file.iter().any(|f|f["state"]=="failed"){"partial"}else{"applied"}}));error})?;
+    let mut result = json!({"commitOid":if commit{snapshot["head"]["oid"].clone()}else{Value::Null}});
+    result["snapshot"] = snapshot;
+    result["perFile"] = Value::Array(per_file);
+    Ok(result)
 }
+fn push_confirmed(output: &[u8], refspec: &str) -> bool {
+    String::from_utf8_lossy(output).lines().any(|line| {
+        let mut fields = line.split('\t');
+        matches!(fields.next(), Some(" " | "*" | "=" | "+")) && fields.next() == Some(refspec)
+    })
+}
+
+#[test]
+fn push_result_must_confirm_the_requested_destination() {
+    let target = "refs/heads/work:refs/heads/main";
+    assert!(push_confirmed(b"To test\n*\trefs/heads/work:refs/heads/main\t[new branch]\nDone\n", target));
+    assert!(push_confirmed(b"=\trefs/heads/work:refs/heads/main\t[up to date]\n", target));
+    assert!(!push_confirmed(b"", target));
+    assert!(!push_confirmed(b"!\trefs/heads/work:refs/heads/main\t[rejected]\n", target));
+    assert!(!push_confirmed(b" \trefs/heads/work:refs/heads/other\tabc..def\n", target));
+}
+
 fn valid_ref(repo: &Repo, name: &str) -> Result<()> {
     if name.starts_with('-') || name.contains(':') {
         return Err(Error::new("INVALID_ARGUMENT", "无效分支名"));
@@ -1372,8 +1960,8 @@ fn valid_ref(repo: &Repo, name: &str) -> Result<()> {
         .map(|_| ())
         .map_err(|_| Error::new("INVALID_ARGUMENT", "无效分支名"))
 }
-fn remote(repo: &Repo, p: &Value) -> Result<String> {
-    let remote = text(p, "remote")?;
+fn remote(repo: &Repo, p: &Value, key: &str) -> Result<String> {
+    let remote = text(p, key)?;
     if remote.starts_with('-') {
         return Err(Error::new("INVALID_ARGUMENT", "远端名称不能以选项前缀开头"));
     }

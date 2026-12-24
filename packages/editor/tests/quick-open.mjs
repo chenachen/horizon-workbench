@@ -37,7 +37,7 @@ const bundled = await build({ bundle: true, format: 'esm', platform: 'browser', 
 const assets = new Map(bundled.outputFiles.map(file => [path.basename(file.path), file.contents]));
 const server = createServer((request, response) => { response.setHeader('Content-Type', request.url.endsWith('.js') ? 'text/javascript' : request.url.endsWith('.css') ? 'text/css' : 'text/html'); response.end(assets.get(request.url.slice(1)) ?? '<!doctype html><html><head><link rel="stylesheet" href="/quick-open-regression.css"></head><body><button id="origin">Origin</button><div id="root"></div><script type="module" src="/quick-open-regression.js"></script></body></html>'); });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const browser = await chromium.launch({ headless: true }), page = await browser.newPage(), pageErrors = [];
+const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }), page = await browser.newPage(), pageErrors = [];
 page.on('pageerror', error => pageErrors.push(error.message));
 const input = page.getByRole('combobox'), options = page.getByRole('option');
 const show = async props => { await page.evaluate(props => window.quickHarness.show(props), props); await input.waitFor(); };
@@ -97,6 +97,35 @@ try {
   const commandCount = await page.evaluate(() => window.quickHarness.commands.length); await input.press('Enter');
   assert.equal(await page.evaluate(() => window.quickHarness.commands.length), commandCount);
   phase('standalone find/goto/definition execute; disabled command cannot execute and explains why');
+
+  await show({ projectId: 'refresh', initialMode: 'files' });
+  await waitQuery('');
+  const preview = async query => page.evaluate(query => {
+    const rpc = window.quickHarness.pending.find(p => p.projectId === 'refresh' && !p.done && p.params.query === query && p.params.preview);
+    rpc.done = true;
+    rpc.resolve({ items: [{ file: { projectId: 'refresh', fileId: 'from-history', displayPath: 'scripts\\\\mkVar.js' }, score: 1 }], needsRefresh: true });
+  }, query);
+  await preview('');
+  await options.first().waitFor();
+  assert.equal(await options.first().locator('strong').textContent(), 'mkVar.js');
+  await input.fill('var'); await waitQuery('var');
+  assert.equal(await options.first().isDisabled(), true);
+  await input.press('Enter'); assert.equal(await input.count(), 1);
+  await preview('var');
+  await input.fill('var.js'); await waitQuery('var.js'); await preview('var.js');
+  await page.waitForFunction(() => document.querySelector('[role=listbox]').getAttribute('aria-busy') === 'false');
+  assert.equal(await page.evaluate(() => {
+    const warms = window.quickHarness.pending.filter(p => p.projectId === 'refresh' && p.params.warmup);
+    warms[0].done = true; warms[0].resolve({});
+    return warms.length;
+  }), 1);
+  await waitQuery('var.js');
+  assert.deepEqual(await page.evaluate(() => window.quickHarness.pending.filter(p => p.projectId === 'refresh' && p.params.preview === false).map(p => p.params.query)), ['var.js']);
+  await resolve('var.js', 'exact-root');
+  await page.waitForFunction(() => document.querySelector('[role=option] strong')?.textContent === 'exact-root.ts');
+  await input.press('Enter');
+  assert.equal(await page.evaluate(() => window.quickHarness.opened.at(-1)?.fileId), 'exact-root');
+  phase('shared index refresh reruns only latest query, stale Enter is blocked, Windows basenames are separated');
 
   await page.evaluate(() => window.quickHarness.showSearch());
   const searchInput = page.getByRole('textbox', { name: '搜索文本', exact: true });

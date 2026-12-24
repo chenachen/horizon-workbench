@@ -1,6 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { call, onEvent, nativeAvailable } from '../../bridge';
-import { applyAppearance, normalizeColor, visibleBackgroundRegion, type AppearanceSnapshot, type AppearanceTarget, type GeometryKey, type LayoutDefinition, type ThemeDefinition } from '../../../../../packages/appearance/src';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { call, onEvent, nativeAvailable, subscribe } from '../../bridge';
+import { applyAppearance, normalizeColor, visibleBackgroundRegion, wallpaperOpacity, type AppearanceSnapshot, type AppearanceTarget, type BackgroundAppearance, type GeometryKey, type LayoutDefinition, type ThemeDefinition } from '../../../../../packages/appearance/src';
 import { platform } from '../../platform';
 import { builtinLayouts, builtinPackages, builtinThemes } from '../../../../../packages/plugins/src/builtins';
 import type { ExtensionState } from '../../../../../packages/plugins/src/types';
@@ -11,7 +11,8 @@ import { useWallpaper } from './useWallpaper';
 interface AppearanceContextValue {
   snapshot: AppearanceSnapshot | null;
   workbenchBackground: boolean;
-  wallpaperId?: string;
+  wallpaperHost(region: BackgroundAppearance['region']): ((host: HTMLElement | null) => void) | undefined;
+  previewWallpaper(background: BackgroundAppearance | null): void;
   showWallpaper(id: string): void;
   layouts: LayoutDefinition[];
   themes: ThemeDefinition[];
@@ -21,13 +22,24 @@ interface AppearanceContextValue {
   preview(snapshot: AppearanceSnapshot): void;
   composing: React.MutableRefObject<boolean>;
 }
+const WallpaperIdContext = createContext<string | undefined>(undefined);
+export const useWallpaperId = () => useContext(WallpaperIdContext);
 const AppearanceContext = createContext<AppearanceContextValue | null>(null);
 const builtinAppearanceChange = appearancePackageChanges(builtinPackages);
 export const appearanceTarget = (): AppearanceTarget => ({ kind: 'global' });
 export const windowGeometry = () => ({ width: window.innerWidth, height: window.innerHeight, scale: window.devicePixelRatio });
 const readAppearance = () => call<AppearanceSnapshot>('appearance_get', { target: appearanceTarget(), windowGeometry: windowGeometry() });
-export function AppearanceProvider({ workspaceId, onError, children }: { workspaceId?: string; onError?: (error: unknown) => void; children: ReactNode }) {
+export function AppearanceProvider({ onError, children }: { onError?: (error: unknown) => void; children: ReactNode }) {
   const { settings } = useSettings();
+  useEffect(() => {
+    if (!nativeAvailable()) return;
+    // HostState sends settings changes on the service channel, including
+    // preset changes with no corresponding browser event.
+    const subscription = subscribe<SettingsChange>(['horizon.settings.v1'], change => {
+      settingsScopes.forEach(scope => scope.invalidate(change));
+    }).catch(() => undefined);
+    return () => { void subscription.then(sub => sub?.close()).catch(() => {}); };
+  }, []);
   const [snapshot, setSnapshot] = useState<AppearanceSnapshot | null>(null);
   const [extensions, setExtensions] = useState<ExtensionState[]>([]);
   const [systemDark, setSystemDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
@@ -42,22 +54,26 @@ export function AppearanceProvider({ workspaceId, onError, children }: { workspa
     const next = await readAppearance();
     if (current !== generation.current) return;
     setSnapshot(next);
-  }, [workspaceId]);
+  }, []);
+  const preview = useCallback((next: AppearanceSnapshot) => {
+    ++generation.current;
+    setSnapshot(previous => previous && previous.revision > next.revision ? previous : next);
+  }, []);
   const setGeometry = useCallback((key: GeometryKey, value: number) => {
     const pending = geometryQueue.current.then(async () => {
       try {
         const current = await readAppearance();
-        await call('appearance_patch', { target: appearanceTarget(), expectedRevision: current.revision, changes: [{ field: { kind: 'geometry', layoutId: current.effective.layoutId, key }, operation: 'set', value }] });
+        const saved = await call<AppearanceSnapshot>('appearance_patch', { target: appearanceTarget(), expectedRevision: current.revision, changes: [{ field: { kind: 'geometry', layoutId: current.effective.layoutId, key }, operation: 'set', value }] });
+        preview(saved);
       } catch (error) {
         // Restore the authoritative geometry without replacing the write error.
         await refresh().catch(() => undefined);
         throw error;
       }
-      await refresh();
     });
     geometryQueue.current = pending.catch(() => undefined);
     return pending;
-  }, [refresh]);
+  }, [refresh, preview]);
   useEffect(() => {
     let catalogueRequest = 0;
     let affectsAppearance = builtinAppearanceChange;
@@ -95,7 +111,21 @@ export function AppearanceProvider({ workspaceId, onError, children }: { workspa
     document.addEventListener('compositionstart', start); document.addEventListener('compositionend', end);
     return () => { query.removeEventListener('change', changed); motionQuery.removeEventListener('change', motionChanged); document.removeEventListener('compositionstart', start); document.removeEventListener('compositionend', end); };
   }, []);
-  const { url: backgroundUrl, currentId: wallpaperId, show: showWallpaper } = useWallpaper(snapshot?.effective.background, onError);
+  const [wallpaperPreview, setWallpaperPreview] = useState<{ background: BackgroundAppearance; deferCaption: boolean } | null>(null);
+  const previewWallpaper = useCallback((background: BackgroundAppearance | null) => {
+    // If the image was hidden when editing began, revealing it must not
+    // resize the native window under the pointer either.
+    setWallpaperPreview(previous => background && {
+      background,
+      deferCaption: previous?.background.region === background.region && previous.background.assetId === background.assetId
+        ? previous.deferCaption : wallpaperOpacity(background) === 0,
+    });
+  }, []);
+  const background = wallpaperPreview?.background ?? snapshot?.effective.background;
+  const { setHost, ready: wallpaperReady, currentId: wallpaperId, show: showWallpaper } = useWallpaper(background, !!wallpaperPreview, onError);
+  const wallpaperHost = useCallback((region: BackgroundAppearance['region']) => region === background?.region ? setHost : undefined,
+    [background?.region, setHost]);
+  const wallpaperRegion = background ? visibleBackgroundRegion(background, wallpaperReady, !!wallpaperPreview) : 'none';
   const layouts = useMemo(() => {
     const installed = extensions.flatMap(item => item.installState === 'installed' ? item.manifest?.contributes.layouts ?? [] : []);
     const items = installed.length ? installed : builtinLayouts;
@@ -120,7 +150,7 @@ export function AppearanceProvider({ workspaceId, onError, children }: { workspa
   }, [nativeBackground, nativeText]);
   useLayoutEffect(() => {
     if (snapshot) {
-      applyAppearance(document.documentElement, snapshot, layout, theme, systemDark, backgroundUrl);
+      applyAppearance(document.documentElement, snapshot, layout, theme, systemDark, wallpaperRegion);
       document.documentElement.style.setProperty('--ui-font-size', `${settings?.effective['ui.fontSize'] ?? 13}px`);
       document.documentElement.style.setProperty('--code-font-size', `${settings?.effective['editor.fontSize'] ?? 14}px`);
       const font = String(settings?.effective['editor.fontFamily'] ?? 'Menlo');
@@ -130,12 +160,20 @@ export function AppearanceProvider({ workspaceId, onError, children }: { workspa
         document.documentElement.dataset.density = String(density);
         document.documentElement.style.setProperty('--h-row', density === 'compact' ? '28px' : density === 'spacious' ? '38px' : '34px');
       }
+      const treeDensity = document.documentElement.dataset.density;
+      const autoPadding = treeDensity === 'compact' ? 1 : treeDensity === 'spacious' ? 4 : 2;
+      const treePadding = settings?.effective['files.treeRowPadding'];
+      document.documentElement.style.setProperty('--h-tree-padding', `${typeof treePadding === 'number' ? treePadding : autoPadding}px`);
       const reducedMotion = settings?.effective['ui.reduceMotion'] ?? 'system';
       document.documentElement.dataset.reducedMotion = String(reducedMotion === 'system' ? systemReducedMotion : reducedMotion === 'on');
     }
-  }, [snapshot, layout, theme, systemDark, backgroundUrl, settings, systemReducedMotion]);
-  const workbenchBackground = !!snapshot && visibleBackgroundRegion(snapshot.effective.background, backgroundUrl) === 'workbench';
-  return <AppearanceContext.Provider value={{ snapshot, workbenchBackground, wallpaperId, showWallpaper, layouts, themes, extensions, refresh, setGeometry, preview: setSnapshot, composing }}>{children}</AppearanceContext.Provider>;
+  }, [snapshot, layout, theme, systemDark, wallpaperRegion, settings, systemReducedMotion]);
+  const workbenchBackground = wallpaperRegion === 'workbench' && !wallpaperPreview?.deferCaption;
+  const value = useMemo(() => ({ snapshot, workbenchBackground, wallpaperHost, previewWallpaper, showWallpaper, layouts, themes, extensions, refresh, setGeometry, preview, composing }),
+    [snapshot, workbenchBackground, wallpaperHost, previewWallpaper, showWallpaper, layouts, themes, extensions, refresh, setGeometry, preview]);
+  return <AppearanceContext.Provider value={value}>
+    <WallpaperIdContext.Provider value={wallpaperId}>{children}</WallpaperIdContext.Provider>
+  </AppearanceContext.Provider>;
 }
 export function useAppearance() {
   const value = useContext(AppearanceContext);
@@ -144,22 +182,65 @@ export function useAppearance() {
 }
 
 export interface SettingsSnapshot { revision: number; global: Record<string, unknown>; overrides: Record<string, unknown>; effective: Record<string, unknown>; sources: Record<string, string> }
-export function useSettings(projectId?: string) {
-  const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
-  const [loadedProject, setLoadedProject] = useState(projectId);
-  const generation = useRef(0);
-  const refresh = useCallback(async () => {
-    if (!nativeAvailable()) return;
-    const current = ++generation.current;
+// The shell, editor and overlays consume the same snapshot. Keep only one
+// initial read per scope and release the snapshot with the last observer.
+type SettingsChange = { entityId: string; entityRevision: number };
+const settingsScopes = new Map<string | undefined, ReturnType<typeof createSettingsScope>>();
+function createSettingsScope(projectId?: string) {
+  let snapshot: SettingsSnapshot | null = null;
+  let generation = 0;
+  let pending: ReturnType<typeof setTimeout> | undefined;
+  const listeners = new Set<() => void>();
+  const refresh = async (): Promise<SettingsSnapshot | null> => {
+    clearTimeout(pending);
+    if (!nativeAvailable()) return null;
+    const current = ++generation;
     const result = await call<SettingsSnapshot>('settings_get', projectId ? { projectId } : {});
-    if (current === generation.current) { setSettings(result); setLoadedProject(projectId); }
-  }, [projectId]);
-  useEffect(() => {
+    if (current !== generation) return null;
+    snapshot = result;
+    listeners.forEach(notify => notify());
+    return result;
+  };
+  const changed = (event?: Event) => {
+    if (event instanceof CustomEvent && event.detail?.refreshedProject !== undefined) {
+      const source = event.detail.refreshedProject ?? undefined;
+      if (source === projectId || (snapshot && settingsScopes.get(source)?.read()?.revision === snapshot.revision)) return;
+    }
     void refresh().catch(() => {});
-    const changed = () => void refresh().catch(() => {});
-    window.addEventListener('horizon:settings-changed', changed);
-    const listener = nativeAvailable() ? onEvent('horizon.settings.v1', changed) : null;
-    return () => { ++generation.current; window.removeEventListener('horizon:settings-changed', changed); if (listener) void listener.then(stop => stop()); };
-  }, [projectId, refresh]);
-  return { settings: loadedProject === projectId ? settings : null, refresh };
+  };
+  window.addEventListener('horizon:settings-changed', changed);
+  changed();
+  return {
+    listeners, refresh, read: () => snapshot,
+    invalidate(change: SettingsChange) {
+      // The saving view also refreshes after the write. Let it consume this
+      // invalidation, otherwise refresh once for a burst of host changes.
+      const revisioned = change.entityId === 'global' || change.entityId === projectId;
+      if (revisioned && snapshot && snapshot.revision >= change.entityRevision) return;
+      clearTimeout(pending);
+      pending = setTimeout(changed, 32);
+    },
+    close() {
+      ++generation;
+      clearTimeout(pending);
+      window.removeEventListener('horizon:settings-changed', changed);
+    },
+  };
+}
+export function useSettings(projectId?: string) {
+  const subscribe = useCallback((notify: () => void) => {
+    const scope = settingsScopes.get(projectId) ?? createSettingsScope(projectId);
+    settingsScopes.set(projectId, scope);
+    scope.listeners.add(notify);
+    return () => {
+      scope.listeners.delete(notify);
+      if (!scope.listeners.size) {
+        scope.close();
+        settingsScopes.delete(projectId);
+      }
+    };
+  }, [projectId]);
+  const settings = useSyncExternalStore(subscribe, () => settingsScopes.get(projectId)?.read() ?? null);
+  const refresh = useCallback(() => settingsScopes.get(projectId)?.refresh() ?? Promise.resolve(null), [projectId]);
+  return { settings, refresh };
 }

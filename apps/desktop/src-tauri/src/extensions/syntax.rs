@@ -42,7 +42,7 @@ fn strings(value: &Value, field: &str, valid: impl Fn(&str) -> bool) -> Result<(
     Ok(())
 }
 
-fn package_relative_path(value: &str) -> bool {
+pub(super) fn package_relative_path(value: &str) -> bool {
     !value.is_empty()
         && !value.contains(['\\', ':', '\0'])
         && value
@@ -182,7 +182,7 @@ pub fn read_grammar(
     let root = fs::canonicalize(str_param(package, "packageDir")?).map_err(io)?;
     if let Some(expected_digest) = package["packageDigest"].as_str() {
         let files = super::package_files(&root)?;
-        if super::package_digest(&files) != expected_digest {
+        if !super::matches_package_digest(&files, expected_digest) {
             return Err(err(
                 "EXTENSION_FAILED",
                 "已安装扩展内容已变化，请重新检查并安装",

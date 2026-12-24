@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 
 export function ResizeHandle({ label, variable, currentValue, direction = 'horizontal', min, max, defaultValue, reverse = false, onCommit }: { label: string; variable: string; currentValue: number; direction?: 'horizontal' | 'vertical'; min: number; max: number; defaultValue: number; reverse?: boolean; onCommit: (value: number) => Promise<void> }) {
+  const handle = useRef<HTMLDivElement>(null);
   const [preview, setPreview] = useState<number>();
   const previewValue = useRef<number | undefined>(undefined);
   const commitSequence = useRef(0);
@@ -9,7 +10,6 @@ export function ResizeHandle({ label, variable, currentValue, direction = 'horiz
   const value = () => previewValue.current ?? currentValue;
   const apply = (n: number) => {
     const next = Math.round(Math.max(min, Math.min(max, n)));
-    document.documentElement.style.setProperty(variable, `${next}px`);
     previewValue.current = next; setPreview(next);
     return next;
   };
@@ -19,9 +19,14 @@ export function ResizeHandle({ label, variable, currentValue, direction = 'horiz
     const settled = () => { --pendingCommits.current; if (sequence === commitSequence.current && !cancelDrag.current) clearPreview(); };
     void onCommit(next).then(settled, settled);
   };
-  useEffect(() => { document.documentElement.style.setProperty(variable, `${preview ?? currentValue}px`); }, [variable, preview, currentValue]);
+  useLayoutEffect(() => {
+    const host = handle.current?.closest<HTMLElement>('.horizon-app');
+    if (!host || preview === undefined) return;
+    host.style.setProperty(variable, `${preview}px`);
+    return () => { host.style.removeProperty(variable); };
+  }, [variable, preview]);
   useEffect(() => () => cancelDrag.current?.(), []);
-  return <div role="separator" tabIndex={0} aria-label={label} aria-orientation={direction === 'horizontal' ? 'vertical' : 'horizontal'} aria-valuemin={min} aria-valuemax={max} aria-valuenow={preview ?? currentValue} className={`resize-handle resize-${direction}`} style={{ '--resize-cursor': direction === 'horizontal' ? 'col-resize' : 'row-resize' } as CSSProperties}
+  return <div ref={handle} role="separator" tabIndex={0} aria-label={label} aria-orientation={direction === 'horizontal' ? 'vertical' : 'horizontal'} aria-valuemin={min} aria-valuemax={max} aria-valuenow={preview ?? currentValue} className={`resize-handle resize-${direction}`} style={{ '--resize-cursor': direction === 'horizontal' ? 'col-resize' : 'row-resize' } as CSSProperties}
     onDoubleClick={() => { const previous = value(); const next = apply(defaultValue); if (next !== previous) commit(next); else if (!pendingCommits.current) clearPreview(); }}
     onKeyDown={event => {
       const step = event.shiftKey ? 10 : 1;

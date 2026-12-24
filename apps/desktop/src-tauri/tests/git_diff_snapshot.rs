@@ -43,6 +43,13 @@ async fn agent_reads_git_sidecar_snapshot_and_rejects_stale_or_incomplete_text()
         })
         .unwrap()
     };
+    let snapshot = call("git_status", json!({}));
+    let scoped = call("git_diff", json!({
+        "path":"file.txt", "base":"indexToWorktree", "fullContext":true,
+        "expectedRepoToken":snapshot["repoToken"], "expectedFileToken":snapshot["files"][0]["fileToken"]
+    }));
+    assert!(read_diff_snapshot(&state, &project_id, scoped["diffId"].as_str().unwrap(),
+        snapshot["repoToken"].as_str().unwrap()).await.is_err());
     let diff = call(
         "git_diff",
         json!({"path":"file.txt","base":"indexToWorktree","fullContext":false}),

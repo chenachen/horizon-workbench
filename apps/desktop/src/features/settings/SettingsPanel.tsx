@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
 import { call, start, errorMessage, getBridgeDiagnostics, HorizonError, nativeAvailable } from '../../bridge';
 import { appearanceTarget, useAppearance, useSettings, windowGeometry, type SettingsSnapshot } from './AppearanceProvider';
 import { contrastRatio, fieldKey, geometryLabels, normalizeColor, sourceLabel, tokenLabels, type AppearanceChange, type AppearanceField, type AppearancePreset, type AppearanceSnapshot, type BackgroundAppearance, type BackgroundAsset, type ColorMode, type GeometryKey, type LayoutDefinition, type ThemeDefinition, type ThemeToken } from '../../../../../packages/appearance/src';
 import type { ExtensionState } from '../../../../../packages/plugins/src/types';
 import type { RecoveryList } from '../../../../../packages/editor/src/types';
 import type { Bootstrap, Project } from '../../workspace';
-import { TerminalSettings, type TerminalDraft } from './TerminalSettings';
+import { TerminalSettings, terminalDraftFor, updatedProfiles, type TerminalDraft } from './TerminalSettings';
+import type { CustomProfile } from '../processes/terminalProfiles';
 import { Terminal, Palette, PanelsTopLeft, Ruler, Image, Bookmark, BookmarkPlus, Code, Folders, Sparkles, GitBranch, Keyboard, Shield, Check, Info, AlertCircle, Pencil, Puzzle, Download, Trash2, X } from 'lucide-react';
 import './settings.css';
 import { anonymizeEditorDiagnostics } from './diagnostics';
@@ -14,7 +15,7 @@ import { WallpaperGallery } from './WallpaperGallery';
 import { defaultShortcuts, shortcutLabels, shortcutDisplay, shortcutFromEvent, isReservedShortcut, shortcutModifierHint } from './shortcuts';
 import { platformLabel } from '../../platform';
 import { previewAppearanceChanges, settleAppearanceChanges } from './pendingAppearance';
-import { useFormDirty, type FormDirtyListener } from '../../components/UnsavedChanges';
+import { useFormState, type FormDirtyListener, type FormState, type PendingChange } from '../../components/UnsavedChanges';
 import type { ProjectActivitySource } from '../../useProjectActivity';
 
 const sections = [
@@ -24,6 +25,7 @@ const sections = [
   ['presets', '外观方案', '外观', '保存布局、配色、尺寸与背景，随时换回。'],
   ['editor', '编辑器', '编辑器', '字体、缩进与保存方式，适合你的工作习惯。'],
   ['projects', '项目与资源', '项目与资源', '会话常在，后台能力按需恢复。'],
+  ['launch', '启动方案', '项目与资源', '为当前项目配置启动方案。'],
   ['ai', 'AI 连接', 'AI 连接', '管理 Pi 与模型连接。'],
   ['terminal', '终端', '终端', '设置默认 Shell，管理本机终端配置与显示方式。'],
   ['git', 'Git', 'Git', '沿用本机 Git 与各仓库配置。'],
@@ -33,7 +35,7 @@ const sections = [
 type Section = typeof sections[number][0];
 export type SettingsSection = Section | 'sizes' | 'colors';
 const appearanceSections: Section[] = ['appearance', 'layout', 'background', 'presets'];
-const globalSettings = new Set(['ui.fontSize', 'ui.density', 'ui.reduceMotion', 'editor.fontSize', 'editor.fontFamily', 'git.path', 'git.diffView', 'shortcuts', 'terminal.profiles']);
+const globalSettings = new Set(['ui.fontSize', 'ui.density', 'files.treeRowPadding', 'ui.reduceMotion', 'editor.fontSize', 'editor.fontFamily', 'git.path', 'git.diffView', 'shortcuts', 'terminal.profiles']);
 function initialSettingsSection(section: SettingsSection): Section {
   if (section === 'sizes') return 'layout';
   if (section === 'colors') return 'appearance';
@@ -43,7 +45,7 @@ function initialSettingsSection(section: SettingsSection): Section {
 type DataExportCategory = 'settings' | 'diagnostics';
 type DataExportPlan = { planId: string; expiresAt: string; byteCount: string; suggestedName: string; data: Record<string, unknown> };
 type DataExportPreview = DataExportPlan & { category: DataExportCategory; chunks: string[] };
-const sectionIcons = { appearance: Palette, layout: PanelsTopLeft, background: Image, presets: Bookmark, editor: Code, projects: Folders, ai: Sparkles, terminal: Terminal, git: GitBranch, keys: Keyboard, data: Shield };
+const sectionIcons = { appearance: Palette, layout: PanelsTopLeft, background: Image, presets: Bookmark, editor: Code, projects: Folders, launch: Folders, ai: Sparkles, terminal: Terminal, git: GitBranch, keys: Keyboard, data: Shield };
 const navigationDescriptions: Record<LayoutDefinition['navigation'], string> = { rail: '项目导航与文件侧栏分列', unified: '项目与文件集中在一侧', tabs: '从顶部切换项目', compact: '缩小导航占用空间', drawer: '按需展开项目导航', expressive: '独立卡片与宽松分区', expanded: '直接浏览项目和文件', dock: '从底部切换项目' };
 const projectStateLabels: Record<Project['state'], string> = { registered: '尚未打开', activating: '正在打开', active: '活动中', idle: '会话已保存', sleeping: '已休眠', unavailable: '路径不可用' };
 const extensionForResource = (extensions: ExtensionState[], id: string) => extensions.find(item => item.id === id || item.manifest?.contributes.layouts?.some(layout => layout.id === id) || item.manifest?.contributes.themes?.some(theme => theme.id === id));
@@ -129,10 +131,11 @@ function DataExportDialog({ preview, busy, error, onClose, onConfirm }: { previe
   </dialog>;
 }
 
-export function SettingsPanel({ formStatus, projectId, projectName, projects = [], resourceActivity, onSelectProject, onError, agentSettings, projectSettings, initialSection = 'appearance', onSectionChange, onManagePlugins, onManageRecovery, onDirtyChange, onClose }: { formStatus?: string; projectId?: string; projectName?: string; projects?: Project[]; resourceActivity: ProjectActivitySource; onSelectProject?: (id: string) => Promise<boolean | 'cancelled'>; onError?: (error: unknown) => void; agentSettings?: ReactNode; projectSettings?: ReactNode; initialSection?: SettingsSection; onSectionChange?: (section: SettingsSection) => void; onManagePlugins?: () => void; onManageRecovery?: () => void; onDirtyChange?: FormDirtyListener; onClose?: () => void }) {
+export function SettingsPanel({ launcherForm, preferLauncher, projectId, projectName, projects = [], resourceActivity, onSelectProject, onError, agentSettings, projectSettings, initialSection = 'appearance', onSectionChange, onManagePlugins, onManageRecovery, onDirtyChange, onClose }: { launcherForm?: FormState | null; projectId?: string; projectName?: string; projects?: Project[]; resourceActivity: ProjectActivitySource; onSelectProject?: (id: string) => Promise<boolean | 'cancelled'>; onError?: (error: unknown) => void; agentSettings?: ReactNode; preferLauncher?: boolean; projectSettings?: (footer: HTMLDivElement | null, reveal: () => void) => ReactNode; initialSection?: SettingsSection; onSectionChange?: (section: SettingsSection) => void; onManagePlugins?: () => void; onManageRecovery?: () => void; onDirtyChange?: FormDirtyListener; onClose?: () => void }) {
   const appearance = useAppearance();
   const [section, setSection] = useState<Section>(() => initialSettingsSection(initialSection));
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const [launcherFooter, setLauncherFooter] = useState<HTMLDivElement | null>(null);
   useEffect(() => { contentRef.current?.scrollTo({ top: 0 }); }, [section]);
   const [visited, setVisited] = useState(() => new Set<Section>([initialSettingsSection(initialSection)]));
   useEffect(() => { const next = initialSettingsSection(initialSection); setSection(next); setVisited(previous => new Set([...previous, next])); }, [initialSection]);
@@ -193,10 +196,27 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
   }, [onError]);
   const presetDirty = editingPreset !== null && JSON.stringify(editingPreset) !== JSON.stringify(presets.find(preset => preset.id === editingPreset.id));
   const [terminalDraft, setTerminalDraft] = useState<TerminalDraft | null>(null);
-  const formDirty = !!terminalDraft || !!presetName || !!pendingShortcut || !!conflict || presetDirty;
-  useFormDirty(formDirty, onDirtyChange, formDirty && !!busy);
   useEffect(() => setGitVersion(''), [settings?.effective['git.path']]);
-  const updateSnapshot = useCallback((value: AppearanceSnapshot) => { snapshotRef.current = value; setSnapshot(value); }, []);
+  // Reads and successful appearance writes already return the resolved snapshot
+  // for this window. Apply it to both consumers without a second round trip.
+  const updateSnapshot = useCallback((value: AppearanceSnapshot, wallpaperOnly = false) => {
+    snapshotRef.current = value;
+    setSnapshot(value);
+    if (!wallpaperOnly) appearance.preview(value);
+  }, [appearance.preview]);
+  // Keep the live image independent of resize reads and save notifications.
+  // Closing the tab before the debounced write must keep the last adjustment.
+  const background = snapshot?.effective.background;
+  useLayoutEffect(() => {
+    if (section === 'background' && background) appearance.previewWallpaper(background);
+  }, [section, background, appearance.previewWallpaper]);
+  useLayoutEffect(() => {
+    if (section !== 'background') return;
+    return () => {
+      if (snapshotRef.current && pendingChanges.current.has('background')) appearance.preview(snapshotRef.current);
+      appearance.previewWallpaper(null);
+    };
+  }, [section, appearance.preview, appearance.previewWallpaper]);
   const reload = useCallback(async () => {
     if (!nativeAvailable()) return;
     const generation = ++loadGeneration.current;
@@ -205,8 +225,8 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
       call<{ items: AppearancePreset[] }>('appearance_preset_list'),
     ]);
     if (generation !== loadGeneration.current) return;
-    updateSnapshot(next); setPresets(list.items); await appearance.refresh();
-  }, [updateSnapshot, appearance.refresh]);
+    updateSnapshot(next); setPresets(list.items);
+  }, [updateSnapshot]);
   useEffect(() => { void reload().catch(reportError); return () => { ++loadGeneration.current; }; }, [reload, reportError]);
   useEffect(() => { if (!projectId) setScope('global'); }, [projectId]);
   useEffect(() => {
@@ -241,20 +261,21 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
       if (!current) return;
       const next = await call<AppearanceSnapshot>('appearance_patch', { target: appearanceTarget(), expectedRevision: current.revision, changes });
       updateSnapshot(settleAppearanceChanges(next, pendingChanges.current, changes));
-      await appearance.refresh();
-      if (pendingChanges.current.size && snapshotRef.current) appearance.preview(snapshotRef.current);
       setMessage(pendingChanges.current.size ? '正在保存外观…' : '已保存');
     });
-  }, [appearance.refresh, appearance.preview, run, updateSnapshot]);
+  }, [run, updateSnapshot]);
   const flushRef = useRef(persistChanges); flushRef.current = persistChanges;
   useEffect(() => () => { void flushRef.current().catch(() => {}); }, []);
+  const enqueueChange = (change: AppearanceChange) => {
+    const key = fieldKey(change.field);
+    queuedChanges.current.set(key, change);
+    pendingChanges.current.set(key, change);
+  };
   const patch = (change: AppearanceChange, immediate = false) => {
-    queuedChanges.current.set(fieldKey(change.field), change);
-    pendingChanges.current.set(fieldKey(change.field), change);
+    enqueueChange(change);
     if (change.operation === 'set' && snapshotRef.current) {
       const preview = previewAppearanceChanges(snapshotRef.current, [change]);
-      updateSnapshot(preview);
-      appearance.preview(preview);
+      updateSnapshot(preview, change.field.kind === 'background');
     }
     if (timer.current) clearTimeout(timer.current);
     if (immediate) void persistChanges().catch(() => {});
@@ -265,11 +286,15 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
   const settingSource = (key: string) => globalSettings.has(key) ? '全局设置' : settings?.sources[key] === 'project' ? '项目覆盖' : settings?.sources[key] === 'global' ? '全局默认' : '应用默认';
   const writeSettings = (values: Record<string, unknown>, unsetKeys: string[] = []) => run('正在保存设置…', async () => {
     const current = settingsRef.current;
-    if (!current) return;
+    if (!current) throw new Error('正在读取设置，请稍后重试。');
     const targetProject = [...Object.keys(values), ...unsetKeys].some(key => globalSettings.has(key)) ? undefined : selectedProject;
     await call('settings_patch', { scope: targetProject ? 'project' : 'global', ...(targetProject ? { projectId: targetProject } : {}), expectedRevision: current.revision, set: values, unset: unsetKeys }, targetProject);
-    settingsRef.current = await call<SettingsSnapshot>('settings_get', selectedProject ? { projectId: selectedProject } : {}, selectedProject);
-    await refreshSettings(); window.dispatchEvent(new Event('horizon:settings-changed')); setMessage('已保存');
+    const refreshed = await refreshSettings();
+    if (refreshed) settingsRef.current = refreshed;
+    window.dispatchEvent(new CustomEvent('horizon:settings-changed', {
+      detail: refreshed ? { refreshedProject: selectedProject ?? null } : undefined,
+    }));
+    setMessage('已保存');
   });
   const enablePackage = async (id: string) => {
     const result = await call<{ items: ExtensionState[] }>('extension_list', {});
@@ -295,7 +320,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
     const plan = await call<{ planId: string; digest: string }>('appearance_layout_prepare', { target: appearanceTarget(), expectedRevision: current.revision, layoutId: id });
     if (cancelled) return;
     const result = await call<{ snapshot: AppearanceSnapshot }>('appearance_layout_apply', { planId: plan.planId, digest: plan.digest });
-    updateSnapshot(result.snapshot); applied = true; await appearance.refresh(); setMessage('全局布局已切换');
+    updateSnapshot(result.snapshot); applied = true; setMessage('全局布局已切换');
     } catch (error) { if (!applied) setLayoutError(errorMessage(error)); throw error; }
     }, error => reportError(error, applied));
   };
@@ -303,7 +328,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
     await enablePackage(id);
     const current = await call<AppearanceSnapshot>('appearance_get', { target: appearanceTarget(), windowGeometry: windowGeometry() });
     const next = await call<AppearanceSnapshot>('appearance_patch', { target: appearanceTarget(), expectedRevision: current.revision, changes: [{ field: { kind: 'themeId' }, operation: 'set', value: id }] });
-    updateSnapshot(next); await appearance.refresh(); setMessage('主题已切换');
+    updateSnapshot(next); setMessage('主题已切换');
   });
   const importBackground = async () => {
     await persistChanges();
@@ -344,7 +369,6 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
             changes: [{ field: { kind: 'background' }, operation: 'set', value: background }] });
           updateSnapshot(next);
           appearance.showWallpaper(first);
-          await appearance.refresh();
         } catch (error) {
           // Imports are already durable even if the active selection could not be saved.
           await reload();
@@ -369,7 +393,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
     const plan = await call<{ planId: string; digest: string; missingPackages: string[]; missingAssets: string[] }>('appearance_preset_prepare', { target: appearanceTarget(), expectedRevision: current.revision, presetId: preset.id });
     if (plan.missingPackages.length || plan.missingAssets.length) throw new Error(`组合尚不可用。${plan.missingPackages.length ? `请在插件中心安装或启用：${plan.missingPackages.join('、')}。` : ''}${plan.missingAssets.length ? '背景图片缺失，请重新导入包含背景的资源包。' : ''}`);
     if (appearance.composing.current) await new Promise<void>(resolve => document.addEventListener('compositionend', () => resolve(), { once: true }));
-    updateSnapshot(await call<AppearanceSnapshot>('appearance_preset_apply', { planId: plan.planId, digest: plan.digest })); await appearance.refresh(); setMessage('外观方案已应用于全部项目');
+    updateSnapshot(await call<AppearanceSnapshot>('appearance_preset_apply', { planId: plan.planId, digest: plan.digest })); setMessage('外观方案已应用于全部项目');
   });
   const exportPreset = (preset: AppearancePreset) => run('正在导出组合…', async () => {
     const picked = await call<{ selectionToken: string | null }>('appearance_preset_pick', { purpose: 'export' }); if (!picked.selectionToken) return;
@@ -380,7 +404,14 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
     const result = await call<{ warnings: string[] }>('appearance_preset_import', picked); await reload(); setMessage(result.warnings.length ? result.warnings.join('；') : '组合已导入，点击“应用”后生效');
   });
   const savePreset = () => run('正在保存组合…', async () => {
-    await call('appearance_preset_save', { name: presetName, values: snapshotRef.current?.effective }); setPresetName(''); await reload(); setMessage('组合已保存');
+    if (!presetName.trim()) throw new Error('请填写组合名称。');
+    await call('appearance_preset_save', { name: presetName, values: snapshotRef.current?.effective });
+    setPresetName(''); await reload().catch(reportError); setMessage('组合已保存');
+  });
+  const updatePreset = () => run('正在更新组合…', async () => {
+    if (!editingPreset?.name.trim()) throw new Error('请填写组合名称。');
+    await call('appearance_preset_save', { id: editingPreset.id, expectedRevision: editingPreset.revision, name: editingPreset.name, values: editingPreset.values });
+    setEditingPreset(null); await reload().catch(reportError); setMessage('组合引用已更新；点击应用后生效');
   });
   const prepareClear = (category: string) => run('正在检查本地数据…', async () => {
     setClearPlan(null);
@@ -464,12 +495,42 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
   const theme = appearance.themes.find(item => item.id === prefs?.themeId) ?? appearance.themes[0];
   const colors = { ...theme?.[tokenMode], ...prefs?.colorsByTheme[theme?.id]?.[tokenMode] };
   const ratio = colors.text && colors.surface ? contrastRatio(colors.text, colors.surface) : 0;
-  const background = prefs?.background;
   const updateBackground = (values: Partial<Omit<BackgroundAppearance, 'position'>> & { position?: Partial<BackgroundAppearance['position']> }) => {
     const current = snapshotRef.current?.effective.background;
     if (current) patch({ field: { kind: 'background' }, operation: 'set', value: { ...current, ...values, position: { ...current.position, ...values.position } } });
   };
   const activeShortcutValues = { ...defaultShortcuts, ...(setting('shortcuts', {}) as Record<string, string>) };
+  const saveShortcut = async () => {
+    if (!pendingShortcut) return;
+    await writeSettings({ shortcuts: { ...(setting('shortcuts', {}) as object), [pendingShortcut.action]: pendingShortcut.value } });
+    setPendingShortcut(null);
+  };
+  const changes: PendingChange[] = [];
+  if (terminalDraft) {
+    const profiles = (settings?.global['terminal.profiles'] ?? []) as CustomProfile[];
+    const original = terminalDraftFor(terminalDraft.id, profiles.find(item => item.id === terminalDraft.id));
+    if (JSON.stringify(terminalDraft) !== JSON.stringify(original)) {
+      changes.push({ label: '终端配置', save: async () => {
+        if (!settings) throw new Error('正在读取设置，请稍后重试。');
+        await writeSettings({ 'terminal.profiles': updatedProfiles(terminalDraft, profiles) });
+        setTerminalDraft(null);
+      } });
+    }
+  }
+  if (presetName.trim()) changes.push({ label: '新外观组合', save: savePreset });
+  if (presetDirty) changes.push({ label: '外观组合', save: updatePreset });
+  if (pendingShortcut) changes.push({ label: '快捷键', save: saveShortcut });
+  if (conflict) changes.push({ label: '快捷键冲突', review: () => changeSection('keys') });
+  const form = useFormState(changes, !!busy && changes.length > 0, onDirtyChange);
+  const unsaved = [launcherForm?.labels, form.labels].filter(Boolean).join('、');
+  const projectSection = section === 'projects' || section === 'launch';
+  const switchProject = (id: string) => run('正在切换项目…', async () => {
+    const opened = await onSelectProject?.(id);
+    if (opened === 'cancelled') return;
+    if (!opened) throw new Error('未能切换项目，请检查项目路径后重试。');
+    setGitIdentity(null);
+  }).catch(() => {});
+  const showLauncherDraft = () => launcherForm?.changes()[0]?.edit?.();
   const keyDown = (event: KeyboardEvent<HTMLInputElement>, action: string) => {
     event.preventDefault(); event.stopPropagation();
     if (event.key === 'Escape') { setRecording(null); return; }
@@ -480,9 +541,30 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
     bindShortcut(action, value);
   };
   return <div className="settings-panel" data-section={section} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) void persistChanges().catch(() => {}); }}>
-    <nav className="settings-navigation" aria-label="设置分类">{sections.filter(([id]) => (!appearanceSections.includes(id) || id === 'appearance') && (id !== 'ai' || agentSettings) && (id !== 'projects' || projectSettings)).map(([id, label]) => { const Icon = sectionIcons[id]; const selected = id === 'appearance' ? appearanceSections.includes(section) : section === id; return <button key={id} className={selected ? 'selected' : ''} aria-current={selected ? 'page' : undefined} onClick={() => { void persistChanges().catch(() => {}); changeSection(id === 'appearance' ? initialSettingsSection('appearance') : id); }}><Icon size={16} aria-hidden="true" />{id === 'appearance' ? '外观' : label}</button>; })}</nav>
+    <nav className="settings-navigation" aria-label="设置分类">
+      {sections.filter(([id]) => (!appearanceSections.includes(id) || id === 'appearance') && (id !== 'ai' || agentSettings) && (id !== 'projects' || projectSettings) && id !== 'launch').map(([id, label]) => {
+        const Icon = sectionIcons[id];
+        const selected = id === 'appearance' ? appearanceSections.includes(section) : id === 'projects' ? projectSection : section === id;
+        return <button key={id} className={selected ? 'selected' : ''} aria-current={selected ? 'page' : undefined} onClick={() => {
+          void persistChanges().catch(() => {});
+          changeSection(id === 'appearance' ? initialSettingsSection('appearance') : id === 'projects' && (preferLauncher || launcherForm?.labels) ? 'launch' : id);
+        }}><Icon size={16} aria-hidden="true" />{id === 'appearance' ? '外观' : label}</button>;
+      })}
+    </nav>
     <div className="settings-content" ref={contentRef}>
-      {section !== 'ai' ? <header className="settings-heading"><h2>{recoveryVisible ? '布局未能启用' : selectedSection[2]}</h2><p>{recoveryVisible ? '新的布局没有完成加载，已经保留上次可用布局。' : selectedSection[3]}</p></header> : null}
+      {projectSection ? <div className="project-settings-header">
+        <nav className="appearance-tabs" aria-label="项目设置分类">
+          <button aria-current={section === 'launch' ? 'page' : undefined} onClick={() => changeSection('launch')}>启动方案</button>
+          <button aria-current={section === 'projects' ? 'page' : undefined} onClick={() => changeSection('projects')}>资源与休眠</button>
+        </nav>
+        {section === 'launch' && projects.length > 0 && <label>当前项目
+          <select value={projectId ?? ''} aria-label="当前项目" title={projectName} disabled={!!busy || launcherForm?.busy}
+            onChange={event => void switchProject(event.target.value)}>
+            {!projectId && <option disabled value="">选择项目</option>}
+            {projects.map(project => <option value={project.id} key={project.id}>{project.displayName}</option>)}
+          </select>
+        </label>}
+      </div> : section !== 'ai' ? <header className="settings-heading"><h2>{recoveryVisible ? '布局未能启用' : selectedSection[2]}</h2><p>{recoveryVisible ? '新的布局没有完成加载，已经保留上次可用布局。' : selectedSection[3]}</p></header> : null}
       {appearanceSections.includes(section) ? <nav className="appearance-tabs" aria-label="外观分类">{sections.filter(([id]) => appearanceSections.includes(id)).map(([id, label]) => <button key={id} aria-current={section === id ? 'page' : undefined} onClick={() => { void persistChanges().catch(() => {}); changeSection(id); }}>{label}</button>)}</nav> : null}
       {['editor', 'projects', 'git', 'terminal'].includes(section) ? <div className="settings-scope"><label className="settings-scope-label">设置对象<select aria-label="设置对象" value={scope === 'project' && projectId ? projectId : 'global'} disabled={!!busy} onChange={event => { const next = event.target.value; void persistChanges().then(() => run('正在切换设置对象…', async () => { if (next === 'global') { setScope('global'); return; } if (next !== projectId) { const opened = await onSelectProject?.(next); if (opened === 'cancelled') return; if (!opened) throw new Error('未能切换项目，请检查项目路径后重试。'); } setScope('project'); setMessage(''); setGitIdentity(null); })).catch(() => {}); }}><option value="global">全局默认设置</option>{projects.length ? <optgroup label="项目设置">{projects.map(item => <option key={item.id} value={item.id}>{item.displayName}</option>)}</optgroup> : projectId ? <option value={projectId}>{projectName ?? '当前项目'}</option> : null}</select></label><span>{scope === 'project' ? '单独设置此项目；未单独设置的选项使用全局值' : '各项目默认使用这里的设置'}</span></div> : null}
       {visited.has('ai') ? <div className="settings-external" hidden={section !== 'ai'}>{agentSettings}</div> : null}
@@ -503,7 +585,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
           <div className="custom-color-grid">{(Object.keys(tokenLabels) as ThemeToken[]).map(token => <ColorControl key={`${theme.id}:${tokenMode}:${token}`} token={token} value={colors[token]} source={sourceLabel(snapshot!, { kind: 'color', themeId: theme.id, mode: tokenMode, token })} onChange={value => patch({ field: { kind: 'color', themeId: theme.id, mode: tokenMode, token }, operation: 'set', value })} onReset={() => unset({ kind: 'color', themeId: theme.id, mode: tokenMode, token })} />)}</div>
           <MiniPreview layout={layout} theme={theme} colors={colors} />
           <p className={`custom-contrast${ratio < 4.5 ? ' low-contrast' : ''}`} role="status">正文 / 表面对比度 {ratio.toFixed(1)}:1 · {ratio >= 4.5 ? '适合普通文本' : '偏低，建议调整正文或表面颜色'}。背景图片请结合预览检查。</p>
-          <button onClick={() => { for (const token of Object.keys(tokenLabels) as ThemeToken[]) queuedChanges.current.set(`color:${theme.id}:${tokenMode}:${token}`, { field: { kind: 'color', themeId: theme.id, mode: tokenMode, token }, operation: 'unset' }); void persistChanges().catch(() => {}); }}>恢复当前模式配色</button>
+          <button onClick={() => { for (const token of Object.keys(tokenLabels) as ThemeToken[]) enqueueChange({ field: { kind: 'color', themeId: theme.id, mode: tokenMode, token }, operation: 'unset' }); void persistChanges().catch(() => {}); }}>恢复当前模式配色</button>
           </details>
         </> : null}
         {recoveryVisible ? <section aria-label="布局恢复"><Note error><strong>{layoutError}</strong><br />当前文件、未保存修改与任务均已保留。</Note><MiniPreview layout={layout} theme={theme} /><div className="settings-button-row"><button className="filled" onClick={() => { setLayoutError(null); setError(''); }}><PanelsTopLeft size={16} />选择可用布局</button>{onManagePlugins ? <button onClick={onManagePlugins}><Puzzle size={16} />管理插件</button> : null}</div></section> : null}
@@ -515,13 +597,20 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
           <div className="settings-button-row"><button className="custom-reset" onClick={() => void selectLayout(null)}>恢复默认布局</button>{onManagePlugins ? <button onClick={onManagePlugins}><Puzzle size={16} />管理布局插件</button> : null}</div>
           <Row label="界面字号" source={settingSource('ui.fontSize')} onReset={() => void writeSettings({}, ['ui.fontSize'])}><select aria-label="界面字号" value={Number(setting('ui.fontSize', 13))} onChange={event => void writeSettings({ 'ui.fontSize': Number(event.target.value) })}>{Array.from({ length: 10 }, (_, i) => i + 11).map(size => <option key={size} value={size}>{size} px</option>)}</select></Row>
           <Row label="界面密度" source={settingSource('ui.density')} onReset={() => void writeSettings({}, ['ui.density'])}><select aria-label="界面密度" value={String(setting('ui.density', 'theme'))} onChange={event => void writeSettings({ 'ui.density': event.target.value })}><option value="theme">跟随主题</option><option value="compact">紧凑</option><option value="comfortable">舒适</option><option value="spacious">宽松</option></select></Row>
+          <Row label="目录树上下内边距" description="数值为每行上、下各自的留白，行高随界面字号调整。" source={settingSource('files.treeRowPadding')} onReset={() => void writeSettings({}, ['files.treeRowPadding'])}>
+            <select aria-label="目录树上下内边距" value={String(setting('files.treeRowPadding', 'auto'))}
+              onChange={event => void writeSettings({ 'files.treeRowPadding': event.target.value === 'auto' ? 'auto' : Number(event.target.value) })}>
+              <option value="auto">跟随界面密度</option>
+              {Array.from({ length: 13 }, (_, i) => i).map(size => <option key={size} value={size}>{size} px</option>)}
+            </select>
+          </Row>
           <details className="appearance-details"><summary>区域尺寸</summary>
           <div className="custom-section-heading">{layout.label} · 首选尺寸</div>
           {(Object.keys(geometryLabels) as GeometryKey[]).filter(key => key !== 'codeFontSize' && key !== 'uiFontSize').map(key => {
             const rule = layout.geometry[key];
             return rule ? <NumberControl key={`${layout.id}:${key}`} label={geometryLabels[key]} value={prefs.geometryByLayout[layout.id]?.[key] ?? rule.initial} min={rule.min} max={rule.max} step={rule.step} effective={snapshot?.effectiveGeometry[key]} source={sourceLabel(snapshot!, { kind: 'geometry', layoutId: layout.id, key })} onChange={value => patch({ field: { kind: 'geometry', layoutId: layout.id, key }, operation: 'set', value })} onReset={() => unset({ kind: 'geometry', layoutId: layout.id, key })} /> : null;
           })}
-          <div className="settings-button-row"><button onClick={() => { for (const key of (Object.keys(layout.geometry) as GeometryKey[]).filter(key => key !== 'codeFontSize' && key !== 'uiFontSize')) queuedChanges.current.set(`geometry:${layout.id}:${key}`, { field: { kind: 'geometry', layoutId: layout.id, key }, operation: 'unset' }); void persistChanges().catch(() => {}); }}>重置本布局尺寸</button></div>
+          <div className="settings-button-row"><button onClick={() => { for (const key of (Object.keys(layout.geometry) as GeometryKey[]).filter(key => key !== 'codeFontSize' && key !== 'uiFontSize')) enqueueChange({ field: { kind: 'geometry', layoutId: layout.id, key }, operation: 'unset' }); void persistChanges().catch(() => {}); }}>重置本布局尺寸</button></div>
           <Note><strong>小窗口会临时收起面板</strong><br />保留首选尺寸；窗口变宽后自动恢复。顶部系统控制保持可操作。</Note>
           </details>
         </> : null}
@@ -532,8 +621,8 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
             onRemove={asset => void removeBackground(asset).catch(() => {})} />
           <Row label="显示区域"><select aria-label="背景显示区域" value={background.region} onChange={event => updateBackground({ region: event.target.value as BackgroundAppearance['region'] })}><option value="workbench">整个工作台</option><option value="sidebar">文件侧栏</option><option value="editor">编辑区</option></select></Row>
           <Row label="适应方式"><select aria-label="背景适应方式" value={background.fit} onChange={event => updateBackground({ fit: event.target.value as 'cover' | 'contain' })}><option value="cover">填满</option><option value="contain">完整显示</option></select></Row>
-          <NumberControl label="图片可见度" value={Math.round(background.opacity * 100)} min={0} max={40} unit="%" onChange={value => updateBackground({ opacity: value / 100 })} />
-          <NumberControl label="表面遮罩" value={Math.round(background.overlay * 100)} min={40} max={100} unit="%" onChange={value => updateBackground({ overlay: value / 100 })} />
+          <NumberControl label="图片可见度" value={Math.round(background.opacity * 100)} min={0} max={100} unit="%" onChange={value => updateBackground({ opacity: value / 100 })} />
+          <NumberControl label="表面遮罩" value={Math.round(background.overlay * 100)} min={0} max={100} unit="%" onChange={value => updateBackground({ overlay: value / 100 })} />
           <NumberControl label="水平位置" value={Math.round(background.position.x * 100)} min={0} max={100} unit="%" onChange={value => updateBackground({ position: { x: value / 100 } })} />
           <NumberControl label="垂直位置" value={Math.round(background.position.y * 100)} min={0} max={100} unit="%" onChange={value => updateBackground({ position: { y: value / 100 } })} />
           <div className="settings-button-row"><button onClick={() => updateBackground({ assetId: null, rotation: undefined })} disabled={!background.assetId || !!busy}>关闭背景</button><button className="custom-reset" disabled={!!busy} onClick={() => unset({ kind: 'background' })}>恢复默认</button></div>
@@ -548,7 +637,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
             <Row label="布局引用"><select aria-label="组合布局引用" value={editingPreset.values.layoutId} onChange={event => setEditingPreset({ ...editingPreset, values: { ...editingPreset.values, layoutId: event.target.value } })}>{!appearance.layouts.some(layout => layout.id === editingPreset.values.layoutId) ? <option value={editingPreset.values.layoutId}>{editingPreset.values.layoutId} · 未安装</option> : null}{appearance.layouts.map(layout => <option key={layout.id} value={layout.id}>{layout.label}</option>)}</select></Row>
             <Row label="主题引用"><select aria-label="组合主题引用" value={editingPreset.values.themeId} onChange={event => setEditingPreset({ ...editingPreset, values: { ...editingPreset.values, themeId: event.target.value } })}>{!appearance.themes.some(theme => theme.id === editingPreset.values.themeId) ? <option value={editingPreset.values.themeId}>{editingPreset.values.themeId} · 未安装</option> : null}{appearance.themes.map(theme => <option key={theme.id} value={theme.id}>{theme.label}</option>)}</select></Row>
             {editingPreset.values.background.assetId ? <Row label="组合背景" description="背景缺失时可移除引用，再应用组合。"><button onClick={() => setEditingPreset({ ...editingPreset, values: { ...editingPreset.values, background: selectWallpaper(editingPreset.values.background, null) } })}>移除背景引用</button></Row> : null}
-            <div className="settings-button-row"><button className="filled" disabled={!editingPreset.name.trim() || !!busy} onClick={() => void run('正在更新组合…', async () => { await call('appearance_preset_save', { id: editingPreset.id, expectedRevision: editingPreset.revision, name: editingPreset.name, values: editingPreset.values }); setEditingPreset(null); await reload(); setMessage('组合引用已更新；点击应用后生效'); })}>保存组合</button><button onClick={() => setEditingPreset(null)}>取消</button></div>
+            <div className="settings-button-row"><button className="filled" disabled={!editingPreset.name.trim() || !!busy} onClick={() => void updatePreset()}>保存组合</button><button onClick={() => setEditingPreset(null)}>取消</button></div>
           </div> : null}
           <div className="settings-button-row"><button onClick={() => void importPreset()} disabled={!!busy}>导入组合 JSON</button><label className="settings-checkbox"><input type="checkbox" checked={includeBackground} onChange={event => setIncludeBackground(event.target.checked)} />导出时包含背景</label></div>
           <Note><strong>组合引用已安装插件</strong><br />导入后先检查依赖。纯 JSON 导出不包含图片；包含背景时会导出当前方案引用的所有图片，资源包上限 50 MiB。</Note>
@@ -565,6 +654,13 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
           <Row label="代码字体" source={settingSource('editor.fontFamily')} onReset={() => void writeSettings({}, ['editor.fontFamily'])}><select aria-label="代码字体" value={String(setting('editor.fontFamily', 'system'))} onChange={event => void writeSettings({ 'editor.fontFamily': event.target.value })}><option value="system">系统等宽字体</option><option value="Menlo">Menlo</option><option value="JetBrains Mono">JetBrains Mono</option></select></Row>
           <Row label="代码字号" source={settingSource('editor.fontSize')} onReset={() => void writeSettings({}, ['editor.fontSize'])}><select aria-label="代码字号" value={Number(setting('editor.fontSize', 14))} onChange={event => void writeSettings({ 'editor.fontSize': Number(event.target.value) })}>{Array.from({ length: 33 }, (_, i) => i + 8).map(size => <option key={size} value={size}>{size} px</option>)}</select></Row>
           <Row label="显示行号" source={settingSource('editor.lineNumbers')} onReset={() => void writeSettings({}, ['editor.lineNumbers'])}><Toggle label="显示行号" value={Boolean(setting('editor.lineNumbers', true))} onChange={value => void writeSettings({ 'editor.lineNumbers': value })} /></Row>
+          <Row label="目录树文件显示" description="默认显示 .env、.gitignore 等项目文件，隐藏 .git 等版本库目录和系统文件。" source={settingSource('files.showHidden')} onReset={() => void writeSettings({}, ['files.showHidden'])}>
+            <select aria-label="目录树文件显示" value={String(setting('files.showHidden', 'auto'))} onChange={event => void writeSettings({ 'files.showHidden': event.target.value === 'auto' ? 'auto' : event.target.value === 'true' })}>
+              <option value="auto">默认</option>
+              <option value="true">显示全部</option>
+              <option value="false">隐藏以点开头的文件和目录</option>
+            </select>
+          </Row>
           <Row label="自动换行" source={settingSource('editor.wordWrap')} onReset={() => void writeSettings({}, ['editor.wordWrap'])}><Toggle label="自动换行" value={setting('editor.wordWrap', 'off') === 'on'} onChange={value => void writeSettings({ 'editor.wordWrap': value ? 'on' : 'off' })} /></Row>
           <Row label="缩进" source={settingSource('editor.tabSize')} onReset={() => void writeSettings({}, ['editor.tabSize'])}><select aria-label="缩进" value={String(setting('editor.tabSize', 2))} onChange={event => void writeSettings({ 'editor.tabSize': Number(event.target.value) })}><option value="2">2 个空格</option><option value="4">4 个空格</option><option value="8">8 个空格</option></select></Row>
           <Row label="缩进字符" source={settingSource('editor.insertSpaces')} onReset={() => void writeSettings({}, ['editor.insertSpaces'])}><select aria-label="缩进字符" value={setting('editor.insertSpaces', true) ? 'spaces' : 'tabs'} onChange={event => void writeSettings({ 'editor.insertSpaces': event.target.value === 'spaces' })}><option value="spaces">空格</option><option value="tabs">Tab</option></select></Row>
@@ -577,7 +673,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
           <Row label="Git 程序" source={settingSource('git.path')} onReset={() => void writeSettings({}, ['git.path'])}><input aria-label="Git 程序路径" defaultValue={String(setting('git.path', 'git'))} key={`${selectedProject}:git.path:${settings?.revision}`} onBlur={event => { if (event.target.value.trim() !== setting('git.path', 'git')) void writeSettings({ 'git.path': event.target.value.trim() }); }} /><button onClick={() => void call<{ path: string | null }>('settings_pick_git').then(result => { if (result.path) return writeSettings({ 'git.path': result.path }); }).catch(reportError)}>选择文件</button></Row>
           <Row label="Git 状态" description={gitVersion || '尚未检测当前设置中的 Git 程序。'}><button disabled={!!busy} onClick={() => void run('正在检测 Git…', async () => { const result = await call<{ version: string }>('git_detect', {}); setGitVersion(result.version); })}>检测 Git</button></Row>
           <Row label="自动刷新更改" source={settingSource('git.autoRefresh')} onReset={() => void writeSettings({}, ['git.autoRefresh'])}><Toggle label="自动刷新更改" value={Boolean(setting('git.autoRefresh', true))} onChange={value => void writeSettings({ 'git.autoRefresh': value })} /></Row>
-          <Row label="自动 fetch" description="只获取远端引用；默认关闭。" source={settingSource('git.autoFetch')} onReset={() => void writeSettings({}, ['git.autoFetch'])}><Toggle label="自动 fetch" value={Boolean(setting('git.autoFetch', false))} onChange={value => void writeSettings({ 'git.autoFetch': value })} /></Row>
+          <Row label="自动 fetch" description="窗口聚焦且 Git 面板可见时，自动检查当前上游分支。首次打开立即检查，之后每 3 分钟检查一次。不会合并到本地分支。" source={settingSource('git.autoFetch')} onReset={() => void writeSettings({}, ['git.autoFetch'])}><Toggle label="自动 fetch" value={Boolean(setting('git.autoFetch', true))} onChange={value => void writeSettings({ 'git.autoFetch': value })} /></Row>
           <Row label="默认差异视图" source={settingSource('git.diffView')} onReset={() => void writeSettings({}, ['git.diffView'])}><select aria-label="默认差异视图" value={String(setting('git.diffView', 'inline'))} onChange={event => void writeSettings({ 'git.diffView': event.target.value })}><option value="inline">行内</option><option value="split">并排</option></select></Row>
           <Row label="拉取策略" description="分支分叉时保留本地状态并显示处理入口。"><span className="settings-pill">仅快进</span></Row>
           <Row label="提交者身份" description={gitIdentity ? `${gitIdentity.name.value ?? '姓名未配置'} · ${gitIdentity.email.value ?? '邮箱未配置'}\n来源：${gitIdentity.name.source} / ${gitIdentity.email.source}` : projectId ? '使用当前仓库的 user.name 与 user.email。' : '选择项目后可查看仓库身份。'}><button disabled={!projectId || !!busy} onClick={() => void run('正在读取仓库身份…', async () => { setGitIdentity(await call('git_identity', {}, projectId)); })}>查看仓库身份</button></Row>
@@ -589,7 +685,7 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
           <input className="shortcut-search" aria-label="查找快捷键" placeholder="搜索操作或按键" value={shortcutSearch} onChange={event => setShortcutSearch(event.target.value)} />
           {Object.entries(shortcutLabels).filter(([action, label]) => `${label} ${activeShortcutValues[action]}`.toLowerCase().includes(shortcutSearch.toLowerCase())).map(([action, label]) => <div className="shortcut-row" key={action}><span>{label}<small>{settingSource('shortcuts')}</small></span><div>{recording === action ? <input autoFocus aria-label={`${label}快捷键录入`} placeholder="按下组合键，Esc 取消" onKeyDown={event => keyDown(event, action)} onBlur={() => setRecording(null)} /> : <button className="shortcut-key" onClick={() => setRecording(action)} aria-label={`修改${label}快捷键`}><Pencil size={15} aria-hidden="true" /><kbd>{activeShortcutValues[action] ? shortcutDisplay(activeShortcutValues[action]) : '未绑定'}</kbd></button>}<button className="custom-reset" onClick={() => { const overrides = { ...(setting('shortcuts', {}) as Record<string, string>) }; delete overrides[action]; void writeSettings({ shortcuts: overrides }); }}>恢复默认</button></div></div>)}
           {conflict ? <div className="settings-error" role="alert"><strong>快捷键冲突</strong><p>{shortcutDisplay(conflict.value)} 已用于「{shortcutLabels[conflict.other]}」。替换会解除原绑定。</p><div className="settings-button-row"><button onClick={() => { void writeSettings({ shortcuts: { ...(setting('shortcuts', {}) as object), [conflict.other]: '', [conflict.action]: conflict.value } }).then(() => setConflict(null)).catch(() => {}); }}>替换绑定</button><button onClick={() => setConflict(null)}>取消</button></div></div> : null}
-          {pendingShortcut ? <div className="setting-note"><strong>{shortcutLabels[pendingShortcut.action]}</strong><p>新快捷键：<kbd>{shortcutDisplay(pendingShortcut.value)}</kbd></p><div className="settings-button-row"><button className="filled" onClick={() => void writeSettings({ shortcuts: { ...(setting('shortcuts', {}) as object), [pendingShortcut.action]: pendingShortcut.value } }).then(() => setPendingShortcut(null)).catch(() => {})}>保存快捷键</button><button onClick={() => setPendingShortcut(null)}>取消</button></div></div> : null}
+          {pendingShortcut ? <div className="setting-note"><strong>{shortcutLabels[pendingShortcut.action]}</strong><p>新快捷键：<kbd>{shortcutDisplay(pendingShortcut.value)}</kbd></p><div className="settings-button-row"><button className="filled" onClick={() => void saveShortcut().catch(() => {})}>保存快捷键</button><button onClick={() => setPendingShortcut(null)}>取消</button></div></div> : null}
           <Note>鼠标与快捷键触发同一操作。Esc 关闭弹窗或退出专注，保留正在运行的任务。</Note>
         </> : null}
         {section === 'data' ? <>
@@ -607,10 +703,19 @@ export function SettingsPanel({ formStatus, projectId, projectName, projects = [
           <Note><strong>你的项目保留在原目录</strong><br />Horizon 在本机管理工作区和配置，不默认上传源码或采集遥测。</Note>
         </> : null}
       </> : null}
-      {visited.has('projects') ? <div className="settings-external settings-project-launcher" hidden={section !== 'projects'}>{projectId ? <p className="settings-group-label">当前项目 · {projectName ?? '启动方案'}</p> : null}{projectSettings}</div> : null}
+      {visited.has('launch') && <div className="settings-external settings-project-launcher" hidden={section !== 'launch'}>
+        {projectSettings?.(section === 'launch' ? launcherFooter : null, () => changeSection('launch'))}
+      </div>}
       <div className="settings-save-status" role="status" aria-live="polite">{busy || message}{busy && cancelTask ? <button className="custom-reset" onClick={() => void cancelTask().catch(reportError)}>取消</button> : null}</div>
     </div>
-    <footer className="settings-footer"><span><Check size={15} aria-hidden="true" />{formStatus ?? '偏好即时生效'}</span>{onClose ? <button disabled={!!busy} onClick={() => void persistChanges().then(onClose).catch(() => {})}>完成</button> : null}</footer>
+    <footer className="settings-footer">
+      <div className="launcher-footer" ref={setLauncherFooter} />
+      <span>{unsaved ? <AlertCircle size={15} aria-hidden="true" /> : <Check size={15} aria-hidden="true" />}
+        {launcherForm?.busy ? '正在处理启动方案…' : unsaved ? `${unsaved}尚未保存` : section === 'launch' && projectId ? '启动方案仅用于当前项目' : '偏好即时生效'}
+        {launcherForm?.labels && section !== 'launch' && !launcherForm.busy ? <button className="text-button" onClick={showLauncherDraft}>查看草稿</button> : null}
+      </span>
+      {onClose ? <button disabled={!!busy || launcherForm?.busy} onClick={() => void persistChanges().then(onClose).catch(() => {})}>完成</button> : null}
+    </footer>
     {dataExportPreview ? <DataExportDialog key={dataExportPreview.planId} preview={dataExportPreview} busy={dataExportBusy} error={dataExportError} onClose={() => void closeDataExport()} onConfirm={() => void confirmDataExport()} /> : null}
   </div>;
 }

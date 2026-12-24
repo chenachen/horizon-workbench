@@ -318,7 +318,13 @@ fn read_session(
                         let result = crate::extensions::broker_call(state, app, call).await;
                         owned.broker_pending.fetch_sub(1, Ordering::AcqRel);
                         if !owned.stopping.load(Ordering::Acquire) {
-                            let _=owned.send(json!({"type":"reply","id":id,"result":crate::protocol::reply(&id,result)}));
+                            let reply = crate::protocol::reply(&id, result);
+                            if let Err(error) = owned.send(json!({"type":"reply","id":id,"result":reply})) {
+                                if error.code == "RESOURCE_LIMIT" {
+                                    let failure = crate::protocol::reply(&id, Err(error));
+                                    let _ = owned.send(json!({"type":"reply","id":id,"result":failure}));
+                                }
+                            }
                         }
                     });
                 }
@@ -476,9 +482,12 @@ async fn start_session(
 async fn stop_sessions(targets: Vec<Arc<Session>>) -> Result<(), HostError> {
     for session in targets {
         session.stopping.store(true, Ordering::Release);
-        let _ = session.send(
-            json!({"type":"dispose","activationHandle":session.activation_id,"reason":"stop"}),
-        );
+        // A busy extension may not be reading stdin. Start the existing
+        // shutdown deadline independently of writing the dispose frame.
+        let writer = session.clone();
+        let dispose = tauri::async_runtime::spawn_blocking(move || writer.send(
+            json!({"type":"dispose","activationHandle":writer.activation_id,"reason":"stop"}),
+        ));
         let owned = session.clone();
         tauri::async_runtime::spawn_blocking(move || {
             for _ in 0..25 {
@@ -502,6 +511,7 @@ async fn stop_sessions(targets: Vec<Arc<Session>>) -> Result<(), HostError> {
         })
         .await
         .map_err(|error| HostError::new("CLEANUP_FAILED", error.to_string()))??;
+        let _ = dispose.await;
         let mut registry = sessions().lock().unwrap();
         let session_key = key(&session.extension_id, session.project_id.as_deref());
         if registry

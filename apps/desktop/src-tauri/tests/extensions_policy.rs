@@ -45,6 +45,36 @@ impl Fixture {
 }
 
 #[test]
+fn minimap_is_optional_and_follows_the_workspace_editor_dependency() {
+    let fixture = Fixture::new();
+    let id = "horizon.minimap";
+    // Existing installations get the new built-in without changing their preset.
+    fixture.edit(|registry| { registry["records"].as_object_mut().unwrap().remove(id); });
+    extensions::initialize(&fixture.state).unwrap();
+    let record = &fixture.registry()["records"][id];
+    assert_eq!(record["installed"], true);
+    assert_eq!(record["enabledGlobal"], false);
+    assert_eq!(record["manifest"]["capabilities"], json!([]));
+    fixture.edit(|registry| {
+        registry["records"][id]["workspaces"]["workspace-a"] = json!({"policy":"enabled"});
+        registry["records"][id]["manifest"]["contributes"]["settings"] = json!([]);
+        registry["records"][id]["config"] = json!({"maxHeight":"360 px"});
+        registry["records"][id]["workspaceConfig"]["workspace-a"] = json!({"maxHeight":"160 px"});
+    });
+    extensions::initialize(&fixture.state).unwrap();
+    let refreshed = &fixture.registry()["records"][id];
+    assert_eq!(refreshed["manifest"]["contributes"]["settings"], record["manifest"]["contributes"]["settings"]);
+    assert_eq!(refreshed["config"]["maxHeight"], "360 px");
+    assert_eq!(refreshed["workspaceConfig"]["workspace-a"]["maxHeight"], "160 px");
+    extensions::extension_gate(&fixture.state, id, Some("project-a")).unwrap();
+    assert_eq!(extensions::extension_gate(&fixture.state, id, Some("project-b")).unwrap_err().code, "EXTENSION_DISABLED");
+    fixture.edit(|registry| {
+        registry["records"]["horizon.editor"]["workspaces"]["workspace-a"] = json!({"paused":true});
+    });
+    assert_eq!(extensions::extension_gate(&fixture.state, id, Some("project-a")).unwrap_err().code, "RESOURCE_BUSY");
+}
+
+#[test]
 fn workspace_override_enables_user_disabled_extension_for_all_members() {
     let fixture = Fixture::new();
     fixture.edit(|registry| {
@@ -249,7 +279,7 @@ fn startup_syncs_builtin_presentation_without_replacing_capabilities_or_user_pol
     let fixture = Fixture::new();
     let original = fixture.registry();
     let ids: Vec<String> = original["records"].as_object().unwrap().keys().cloned().collect();
-    assert_eq!(ids.len(), 35);
+    assert_eq!(ids.len(), 36);
     assert!(ids.iter().any(|id| id == "horizon.language.vue"));
     fixture.edit(|registry| {
         for id in &ids {

@@ -3,7 +3,8 @@ use std::io::{self, Read};
 fn main() {
     let mut input = String::new();
     let result = io::stdin()
-        .take(1024 * 1024)
+        // Up to 10,000 file tokens plus the existing path list.
+        .take(2 * 1024 * 1024)
         .read_to_string(&mut input)
         .map_err(|e| horizon_git::Error::new("IO_ERROR", e.to_string()))
         .and_then(|_| {

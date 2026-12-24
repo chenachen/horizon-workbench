@@ -5,6 +5,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Registry, type IGrammar, type IRawGrammar } from 'vscode-textmate';
 import { loadWASM, OnigScanner, OnigString } from 'vscode-oniguruma';
 import { createTextmateLanguage, disposeTextmateLanguage, TextmateDocument } from './textmate';
+import { loadOniguruma, releaseOniguruma, shareScanners } from './textmateOniguruma';
 import type { TokenColorRule } from '../../../../../packages/plugins/src/types';
 
 const grammarDefinition: IRawGrammar = {
@@ -30,6 +31,7 @@ beforeAll(async () => {
 afterEach(() => {
   registries.splice(0).forEach(registry => registry.dispose());
   languageExtensions.splice(0).forEach(disposeTextmateLanguage);
+  releaseOniguruma();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -62,6 +64,46 @@ async function fixture(source: string) {
   };
   return { state, cache, tokenize, color, grammar: trackedGrammar };
 }
+
+describe('Oniguruma lifetime', () => {
+  it('shares ordered patterns, preserves match indices and releases the last reference once', () => {
+    const create = vi.fn((patterns: string[]) => new OnigScanner(patterns));
+    const lib = shareScanners({ createOnigScanner: create, createOnigString: text => new OnigString(text) });
+    const a = lib.createOnigScanner(['foo', 'bar']);
+    const b = lib.createOnigScanner(['foo', 'bar']);
+    const c = lib.createOnigScanner(['bar', 'foo']);
+    expect(create).toHaveBeenCalledTimes(2);
+    const free = vi.spyOn(create.mock.results[0].value, 'dispose');
+    a.dispose!(); a.dispose!();
+    expect(free).not.toHaveBeenCalled();
+    expect(b.findNextMatchSync('bar', 0, 0)?.index).toBe(1);
+    expect(c.findNextMatchSync('bar', 0, 0)?.index).toBe(0);
+    b.dispose!(); c.dispose!();
+    expect(free).toHaveBeenCalledOnce();
+    lib.createOnigScanner(['foo', 'bar']).dispose!();
+    expect(create).toHaveBeenCalledTimes(3);
+  });
+
+  it('creates a fresh WASM binding after release and ignores errors from an obsolete load', async () => {
+    let reject!: (error: Error) => void;
+    vi.stubGlobal('fetch', vi.fn()
+      .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+      .mockImplementation(async () => new Response(wasmBytes)));
+    const stale = loadOniguruma();
+    releaseOniguruma();
+    const first = await loadOniguruma();
+    reject(new Error('obsolete'));
+    await expect(stale).rejects.toThrow('obsolete');
+    expect(await loadOniguruma()).toBe(first);
+    releaseOniguruma();
+    const next = await loadOniguruma();
+    const oldText = first.createOnigString('old'), newText = next.createOnigString('new');
+    expect(newText.constructor).not.toBe(oldText.constructor);
+    const scanner = next.createOnigScanner(['new']);
+    expect(scanner.findNextMatchSync(newText, 0, 0)?.index).toBe(0);
+    scanner.dispose!(); oldText.dispose!(); newText.dispose!();
+  });
+});
 
 describe('TextMate document highlighting', () => {
   it('uses a supplied token palette independently from fallback scope rules', async () => {

@@ -209,6 +209,9 @@ pub struct CommandBuilder {
     #[cfg(windows)]
     #[cfg_attr(feature = "serde_support", serde(default))]
     pub(crate) creation_flags: u32,
+    #[cfg(windows)]
+    #[cfg_attr(feature = "serde_support", serde(default))]
+    cmd_command: Option<usize>,
     controlling_tty: bool,
 }
 
@@ -224,6 +227,8 @@ impl CommandBuilder {
             umask: None,
             #[cfg(windows)]
             creation_flags: 0,
+            #[cfg(windows)]
+            cmd_command: None,
             controlling_tty: true,
         }
     }
@@ -238,6 +243,8 @@ impl CommandBuilder {
             umask: None,
             #[cfg(windows)]
             creation_flags: 0,
+            #[cfg(windows)]
+            cmd_command: None,
             controlling_tty: true,
         }
     }
@@ -263,6 +270,13 @@ impl CommandBuilder {
         self.creation_flags = flags;
     }
 
+    /// Quote the following program and arguments as one cmd.exe /s /c command.
+    #[cfg(windows)]
+    pub fn cmd_command(&mut self, argv: &[String]) {
+        self.cmd_command = Some(self.args.len());
+        self.args(argv);
+    }
+
     /// Create a new builder instance that will run some idea of a default
     /// program.  Such a builder will panic if `arg` is called on it.
     pub fn new_default_prog() -> Self {
@@ -274,6 +288,8 @@ impl CommandBuilder {
             umask: None,
             #[cfg(windows)]
             creation_flags: 0,
+            #[cfg(windows)]
+            cmd_command: None,
             controlling_tty: true,
         }
     }
@@ -692,6 +708,12 @@ impl CommandBuilder {
             self.search_path(&self.args[0])
         };
 
+        if Path::new(&exe).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+        }) {
+            return self.batch_cmdline(&exe);
+        }
+
         Self::append_quoted(&exe, &mut cmdline);
 
         // Ensure that we nul terminate the module name, otherwise we'll
@@ -699,7 +721,9 @@ impl CommandBuilder {
         let mut exe: Vec<u16> = exe.encode_wide().collect();
         exe.push(0);
 
-        for arg in self.args.iter().skip(1) {
+        let end = self.cmd_command.unwrap_or(self.args.len());
+        anyhow::ensure!(end <= self.args.len(), "invalid cmd.exe argument boundary");
+        for arg in self.args[..end].iter().skip(1) {
             cmdline.push(' ' as u16);
             anyhow::ensure!(
                 !arg.encode_wide().any(|c| c == 0),
@@ -708,9 +732,49 @@ impl CommandBuilder {
             );
             Self::append_quoted(arg, &mut cmdline);
         }
+        if let Some(start) = self.cmd_command {
+            Self::append_cmd_command(self.args[start..].iter().map(OsString::as_os_str), &mut cmdline)?;
+        }
         // Ensure that the command line is nul terminated too!
         cmdline.push(0);
         Ok((exe, cmdline))
+    }
+
+    // ConPTY calls CreateProcessW directly, bypassing std::process::Command's
+    // handling of batch files. /s strips the outer pair of quotes. Keep each
+    // path and argument in its own quotes inside that pair, with expansion off.
+    fn batch_cmdline(&self, script: &OsStr) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
+        let root = std::env::var_os("SystemRoot")
+            .ok_or_else(|| anyhow::anyhow!("SystemRoot is missing"))?;
+        let shell = Path::new(&root).join("System32").join("cmd.exe");
+        let mut cmdline = Vec::new();
+        Self::append_quoted(shell.as_os_str(), &mut cmdline);
+        cmdline.extend(" /d /v:off /s /c".encode_utf16());
+        Self::append_cmd_command(std::iter::once(script)
+            .chain(self.args.iter().skip(1).map(OsString::as_os_str)), &mut cmdline)?;
+        cmdline.push(0);
+        let exe = shell.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        Ok((exe, cmdline))
+    }
+
+    fn append_cmd_command<'a>(argv: impl Iterator<Item = &'a OsStr>, cmdline: &mut Vec<u16>) -> anyhow::Result<()> {
+        cmdline.extend(" \"".encode_utf16());
+        for (index, token) in argv.enumerate() {
+            // %VAR% expands even inside double quotes. Do not reinterpret
+            // unsupported argument values as shell syntax.
+            anyhow::ensure!(
+                !token.to_string_lossy().contains(['\0', '\r', '\n', '"', '%']),
+                "终端模式运行批处理时，路径和参数不能包含双引号、百分号、换行符或空字符"
+            );
+            if index != 0 {
+                cmdline.push(' ' as u16);
+            }
+            cmdline.push('"' as u16);
+            cmdline.extend(token.encode_wide());
+            cmdline.push('"' as u16);
+        }
+        cmdline.push('"' as u16);
+        Ok(())
     }
 
     // Borrowed from https://github.com/hniksic/rust-subprocess/blob/873dfed165173e52907beb87118b2c0c05d8b8a1/src/popen.rs#L1117

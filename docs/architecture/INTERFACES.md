@@ -235,7 +235,7 @@ interface FileRelocationResult {
 | `project_close_apply`* / kernel | `{planId,planDigest,decisions:ResourceDecision[]}` | `{state:"sleeping"\|"removed",remainingResources:Id[]}` | STALE_VERSION/RESOURCE_BUSY |
 | `directory_list` / explorer | `{directoryId:Id\|null,cursor?:string,limit?:number}` | `DirectoryPage` | STALE_CURSOR/IO_ERROR；B01 |
 | `file_create`* / kernel | `{parentEntryId,name,kind:"file"\|"directory"}` | `DirectoryEntry` | FILE_LOCKED/IO_ERROR；B02 |
-| `file_rename`* / kernel | `{entryId,newName,expectedRevision:DiskRevision}` | `DirectoryEntry` | FILE_CHANGED/FILE_LOCKED；B02 |
+| `file_rename`* / kernel | `{entryId,newName,expectedRevision:DiskRevision,recoveryFileIds?:Id[]}` | `DirectoryEntry & {displacedEntryIds?:Id[]}` | 版本变化返回 FILE_CHANGED，同名返回 FILE_LOCKED，目标旧标识关联打开文档或待恢复草稿时返回 RESOURCE_BUSY。成功后按 displacedEntryIds 清理失效标签和目录展开记录。B02 |
 | `file_stat` / kernel | `{fileId}` | `{revision:DiskRevision,kind,displayPath:string\|null,confirmationDigest}` | 删除弹框打开前读取，确认摘要绑定标识、路径和磁盘版本 |
 | `file_trash`* / kernel | `{entryId,expectedRevision:DiskRevision,confirmationDigest}` | `{trashed:boolean}` | FILE_CHANGED/STALE_VERSION/IO_ERROR；内容或路径改变后需重新确认，不降级永久删除 |
 | `document_open` / editor | `{fileId,mode:"auto"\|"simplified"}` | `OpenDocument` | NOT_FOUND/RESOURCE_LIMIT；B01/B09 |
@@ -282,10 +282,12 @@ interface FileRelocationResult {
 
 | start 方法 / 所有者 | 请求 | data 事件 / 最终结果 | 取消 |
 | --- | --- | --- | --- |
-| `search_start` / explorer | `{query,regex,caseSensitive,wholeWord,includeGlobs:string[],excludeGlobs:string[],includeIgnored:boolean,maxMatches?:number}` | `search.matches:{items:SearchMatch[]}`；`{matches,files,truncated,elapsedMs}` | 停 rg；返回已显示的部分结果 |
-| `path_query` / explorer | `{query,generation,limit?:number}` | `{items:{file:FileRef,score:number}[],generation,truncated}`；短查询用 call | 新 generation 废弃旧结果 |
+| `search_start` / explorer | `{query,regex,caseSensitive,wholeWord,directoryId?:Id,includeGlobs:string[],excludeGlobs:string[],includeIgnored:boolean,maxMatches?:number}` | `search.matches:{items:SearchMatch[]}`；`{matches,files,truncated,elapsedMs}` | 停 rg；返回已显示的部分结果 |
+| `path_query` / explorer | `{query,generation,limit?:number,quickOpen?:boolean,recentFileIds?:Id[],preview?:boolean,warmup?:boolean}` | `{items:{file:FileRef,score:number}[],generation,truncated,indexTruncated?:boolean,needsRefresh?:boolean}` | `quickOpen` 可补入当前项目的最近文件、精确路径。`preview` 允许先返回旧快照或历史结果。若 `needsRefresh`，用 `warmup` 共享建索引，再查最新输入。丢弃过期 generation |
 | `search_results_read`（call） / explorer | `{taskId,cursor?:string,limit?:number}` | `Page<SearchMatch>`；默认200、最大1000；任务记录过期 NOT_FOUND | 只读已保存结果页；不自动重跑搜索 |
 | `git_clone`* / git | `{url,destinationSelectionToken,directoryName,openAfter:boolean}` | `git.progress:{phase,received?,total?}`；`{project?,createdDirectoryToken}` | 只回收本次进程；残留目录交用户选择 |
+
+`search_start.directoryId` 取自当前项目的目录条目 `entryId`。省略时搜索整个项目，指定时只在该目录及其子目录内应用包含、排除和忽略规则。目录名按字面匹配，结果路径仍相对于项目根目录。无效或越界的目录标识返回错误。
 
 `SearchMatch` 为 `{file:FileRef,line:number,lineText?:string,ranges:({unit:"utf16",from:number,to:number}|{unit:"byte",from:ByteCount,to:ByteCount})[],diskRevision?:DiskRevision}`。正常解码时将 rg byte offsets 转换到行内 UTF-16；非法编码仅返回文件内绝对 byte 范围，不能猜列号。点击过期文件定位前重读。
 
@@ -296,6 +298,7 @@ Git 方法注册于 `horizon.git`，由独立 sidecar 实现。宿主通过 exte
 ```ts
 interface GitFileStatus {
   file: FileRef; originalPath?: string;
+  fileToken?: string;
   index: string; worktree: string; // porcelain XY，保留两列
   kind: "ordinary" | "rename" | "unmerged" | "untracked" | "ignored";
   binary?: boolean;
@@ -308,9 +311,10 @@ interface GitSnapshot {
 }
 type DiffBase = "indexToWorktree" | "headToIndex" | "commitToParent";
 interface GitDiff {
-  diffId: Id; repoToken: string; base: DiffBase; file: FileRef;
+  diffId: Id; repoToken: string; fileToken?: string; base: DiffBase; file: FileRef;
   binary: boolean; truncated: boolean;
   oldText?: string; newText?: string; patch?: string;
+  fullContext?: boolean; added?: number; removed?: number; nextCursor: string | null;
   oldOid?: string; newOid?: string;
 }
 ```
@@ -318,11 +322,14 @@ interface GitDiff {
 | 方法 | params | 返回 / 事件 | 附加错误 |
 | --- | --- | --- | --- |
 | `git_status` | `{refresh:boolean,includeBranches?:boolean}` | `GitSnapshot`，按请求附带 `branches`（与 `git_branches` 同结构） | GIT_NOT_FOUND；无仓库返回 NOT_FOUND 与 notRepository detail |
-| `git_diff` | `{repoId,fileId,base:DiffBase,commitOid?:string,expectedRepoToken?}` | `GitDiff` | STALE_VERSION |
+| `git_auto_fetch`*（start） | `{repoId,sourceRef,upstream}` | `{changed:boolean}`。验证当前上游后仅更新对应的远端跟踪引用，引用移动时静默重读状态 | RESOURCE_BUSY / GIT_AUTH_REQUIRED / GIT_TARGET_REQUIRED / STALE_VERSION |
+| `git_diff` | `{repoId,fileId,base:DiffBase,commitOid?:string,parentOid?:string,originalPath?:string,fullContext?:boolean,expectedRepoToken?:string,expectedFileToken?:string}` | `GitDiff`。普通文件和未跟踪文件的完整差异可按文件版本核对，此时返回 `fileToken`，`repoToken` 标识来源快照。AI 上下文另取经过全仓库核对的精简差异 | STALE_VERSION |
+| `git_diff_page` | `{diffId,cursor:string,throughFirstChange?:boolean}` | `{diffId,repoToken,patch,nextCursor,oldLine,newLine,startsMidLine}`。默认读取一页，最多 128 KiB。完整差异首次定位可传 `throughFirstChange:true`，按索引连续读取最多 8 页，最远读到首处变更所在页。继续使用返回的 `nextCursor` 续读 | STALE_CURSOR / INVALID_ARGUMENT |
+| `git_diff_previews` | `{repoId,fileIds,base}`，仅限暂存区或工作区，每批最多 16 个文件 | `{items: {fileId,fileToken,patch}[]}`。仅预览，每个文件最多 128 KiB，整批文本最多 512 KiB。缺失或版本不符的文件按需单独读取 | RESOURCE_LIMIT |
 | `git_conflict_get` | `{repoId,fileId,expectedRepoToken}` | `{repoToken,base:GitBlobRef\|null,ours:GitBlobRef\|null,theirs:GitBlobRef\|null,workingFile:FileRef}` | 缺失 stage 用 null 表达 add/delete 冲突；不伪造空文件 |
 | `git_blob_read` | `{repoId,blob:GitBlobRef,cursor?:string,limitBytes?:number}` | `{text?:string,binary:boolean,nextCursor:string\|null}` | 默认256 KiB、最大1 MiB；binary 无 text |
 | `git_history` | `{repoId,cursor?:string,limit?:number}` | `Page<{oid,parents:string[],subject,author,time}>` | STALE_CURSOR |
-| `git_branches` | `{repoId}` | `{items:{name,oid,current,remote,upstream?}[],repoToken}` | GIT_COMMAND_FAILED |
+| `git_branches` | `{repoId, refsOnly?:boolean}` | `{items:{name,oid,current,remote,upstream?}[],remotes:string[],repoToken?:string}`。仅浏览引用时省略版本 | GIT_COMMAND_FAILED / RESOURCE_LIMIT |
 | `git_mutate`*（start） | `GitMutation` | `git.progress`；`{snapshot:GitSnapshot,commitOid?,perFile?:FileOutcome[]}` | GIT_LOCKED/GIT_AUTH_REQUIRED/GIT_NON_FAST_FORWARD/GIT_CONFLICT/GIT_COMMAND_FAILED |
 | `git_discard_plan` | `{repoId,fileIds:Id[],source:"index"\|"head"}` | `{planId,digest,repoToken,files:{fileId,beforeHash,operation}[]}` | FILE_CHANGED |
 
@@ -330,17 +337,26 @@ interface GitDiff {
 type GitMutation = {
   repoId: Id; expectedRepoToken: string;
 } & (
-  | { operation: "stage" | "unstage"; fileIds: Id[] }
+  | { operation: "stage" | "unstage"; fileIds: Id[]; expectedFileTokens?: string[] }
+  | { operation: "discard"; fileIds: Id[]; expectedFileTokens: string[] }
   | { operation: "commit"; message: string; stagedFileIds: Id[] }
   | { operation: "fetch"; remote: string }
   | { operation: "pull"; remote: string; branch: string; strategy: "ffOnly" }
   | { operation: "push"; remote: string; sourceRef: string; targetRef: string; setUpstream: boolean }
-  | { operation: "switch"; branch: string }
+  | { operation: "fetch" | "push"; upstream: string; sourceRef: string }
+  | { operation: "pull"; upstream: string; sourceRef: string; strategy: "ffOnly" }
+  | { operation: "switch"; branch: string; trackRemote?: string }
   | { operation: "createBranch"; name: string; startOid: string; switchAfter: boolean }
   | { operation: "discard"; planId: Id; planDigest: string }
 );
 interface FileOutcome { fileId: Id; state: "applied" | "unchanged" | "failed"; error?: HorizonError }
 ```
+
+`refsOnly` 仅读取引用和已配置的远端，写入仍使用状态快照中的 `expectedRepoToken`。带 `trackRemote` 的切换从明确的远端引用新建本地跟踪分支。普通切换只接受本地分支。工具栏同步传入本地分支名 `sourceRef` 和上游名 `upstream`。服务在写锁内校验两者及远端配置，目标不明确时返回 `GIT_TARGET_REQUIRED`，由用户选择。推送使用 Git 的 `--porcelain` 输出确认目标引用，缺失回执时返回 `OUTCOME_UNKNOWN`。
+
+文件操作的 `expectedFileTokens` 与 `fileIds` 一一对应，按确认时的顺序传入。服务在写入前核对整份清单的路径、Git 状态及磁盘内容。清单外的变化不影响该操作。放弃时由服务按文件状态选择恢复暂存区版本或移入系统回收站。没有文件版本的旧客户端沿用仓库版本和放弃计划校验。
+
+按文件版本写入后，任务先发出 `data` 事件，`kind` 为 `filesApplied`，数据为失败项在请求清单中的下标数组，从 0 开始。界面可据此更新已成功的文件。最终快照返回前，预览结果只用于展示，后续写操作仍使用完整快照。
 
 `GitBlobRef` 为 `{oid:string,byteLength:ByteCount}`。冲突结果通过文档条件保存，再显式 stage；首版可提供 base/ours/theirs 阅读与整文件选择，完整三栏交互按产品 v0.2 范围交付。commit 只针对已暂存索引，`stagedFileIds` 用来核对用户审查范围，不转为 `git commit <paths>`。没有 force push 字段；逐块暂存另开协议版本。取消 network/commit 的 terminal effect 必须反映实际/未知效果。
 
@@ -662,7 +678,7 @@ interface LaunchStep {
   cwd: string; // 项目相对路径，默认 "."；由 broker 解析
   env: Record<string, string>;
   secretRefs: Record<string, Id>;
-  mode: "pipe" | "pty";
+  mode: "pipe" | "pty" | "terminal";
   lifecycle: "service" | "oneshot";
   ready:
     | { kind: "processStarted" }
@@ -675,7 +691,7 @@ interface LaunchStep {
 interface LaunchPlan {
   planId: Id; profileId: Id; profileRevision: Revision; digest: string; expiresAt: string;
   extensionActions: { id: string; action: "activate" | "install" | "blockedDisabled" }[];
-  resolvedSteps: { stepId: Id; executable: string; args: string[]; cwd: string; envKeys: string[] }[];
+  resolvedSteps: { stepId: Id; executable: string; args: string[]; cwd: string; envKeys: string[]; mode: "pipe" | "pty" | "terminal" }[];
   requiresApproval: boolean;
 }
 interface ProcessInstance {
@@ -716,7 +732,7 @@ interface ProcessInstance {
 }
 ```
 
-Windows 的 npm.cmd 需要平台 launcher 处理；不能将任意 .cmd 直接当原生 exe 假设 argv 安全。resolve 阶段识别 launcher 类型，显示实际 shell/argv；优先调用已知 node + npm CLI 路径，任意 batch 脚本属于显式 shell 模式。
+`terminal` 用于程序与参数命令。宿主在预检时解析项目生效的默认终端，使用方案的目录和环境覆盖，展示实际 Shell 与参数。解析结果及合并后的环境参与审批摘要，执行前重新核对。每个步骤用独立 PTY 执行一次命令，沿用启动器的就绪检查、退出码与停止控制。`pty` 和 `pipe` 仍直接执行原命令。Windows 批处理通过 cmd 的参数引用规则处理，无法安全传递的参数会被拒绝。
 
 ### 8.2 方法、状态与幂等
 
@@ -735,7 +751,7 @@ Windows 的 npm.cmd 需要平台 launcher 处理；不能将任意 .cmd 直接�
 | `process_stop`*（start） / kernel | `{processInstanceId,mode:"graceful"\|"force"}` | `{exited:boolean,forced:boolean,exitCode?:number}`；attached 返回 PERMISSION_DENIED |
 | `terminal_profiles` / terminal | `{}` | `{items:Id[],profiles:{id,name,cwd,available}[]}`，发现本机 Shell 和用户配置，不启动进程 |
 | `terminal_create`* / terminal | `{shellRef?:Id,cwd?:string}`，省略时使用项目生效的默认配置及其项目相对目录 | `{terminalSessionId,processInstanceId,shellRef,cwd}` |
-| `terminal_attach_view`（subscribe） / terminal | `{terminalSessionId,afterOffset?:ByteCount}` | `{viewSubscriptionId,bufferStart:ByteCount}` + TerminalOutput |
+| `terminal_attach_view`（subscribe） / terminal | `{terminalSessionId,afterOffset?:ByteCount}` | `{viewSubscriptionId,bufferStart:ByteCount}` + TerminalOutput。只读启动日志可用同项目的 `processInstanceId` 订阅管道输出，关闭该视图只解除订阅 |
 | `terminal_output_ack` / terminal | `{viewSubscriptionId,throughOffset:ByteCount}` | `{acceptedThroughOffset:ByteCount}`；只确认已连续处理字节 |
 | `terminal_input` / terminal | `{terminalSessionId,data:string}` | `{acceptedBytes:number}`；上限64 KiB |
 | `terminal_resize` / terminal | `{terminalSessionId,cols:number,rows:number}` | `{applied:boolean}`；1..1000 |
@@ -886,14 +902,14 @@ interface BackgroundAppearance {
   assetId: Id | null;
   rotation?: {
     mode: "startup" | "sequence" | "shuffle";
-    intervalMinutes: number; // 1..1440 的整数
+    intervalSeconds: number; // 1..86400 的整数秒，旧版 intervalMinutes 读取时转换为秒
     assetIds: Id[]; // 有序、非空、无重复，包含 assetId
   };
   region: "workbench" | "sidebar" | "editor";
   fit: "cover" | "contain";
   position: { x: number; y: number }; // 0..1
-  opacity: number; // 0..0.4
-  overlay: number; // 0.4..1
+  opacity: number; // 0..1
+  overlay: number; // 0..1
 }
 interface AppearancePreferences {
   layoutId: Id; themeId: Id; mode: "system" | "light" | "dark";
@@ -942,7 +958,8 @@ interface AppearancePreset {
 | `appearance_layout_apply`* / kernel+UI | `{planId,digest}` | `{status:"applied",snapshot:AppearanceSnapshot}`；挂载失败 LAYOUT_MOUNT_FAILED 且旧布局保留；计划过期 STALE_VERSION |
 | `appearance_background_pick` / kernel | `{}` 或 `{multiple:true}` | 单选返回 `{selectionToken:Id\|null}`，多选返回 `{selectionTokens:Id[]}`，取消多选时为空数组，单次最多 128 张 |
 | `appearance_background_list` / kernel | `{}` | `{items:BackgroundAsset[]}`，本机图片库，按导入顺序返回 |
-| `appearance_background_read` / kernel | `{previewToken,thumbnail?:boolean}` | `{dataUrl:string}`，可请求缩略图 |
+| `appearance_background_read` / kernel | `{previewToken,thumbnail?:boolean}` | `{dataUrl:string}`，可请求缩略图。工作台和壁纸库直接通过下方本机图片协议读取 PNG |
+| `horizon-wallpaper` 本机图片协议 | 主窗口 GET，路径为 `/<previewToken>` 或 `/thumb-<previewToken>` | 返回 PNG 二进制。只接受已登记的 64 位十六进制资产 ID，拒绝文件路径和外部来源。通过 Tauri 的 `convertFileSrc` 生成地址，关闭持久缓存 |
 | `appearance_background_import`*（start）/ kernel | `{selectionToken}` | progress → `BackgroundAsset`；IMAGE_UNSUPPORTED/IMAGE_TOO_LARGE/IMAGE_DECODE_FAILED/DISK_FULL |
 | `appearance_background_remove`* / kernel | `{assetId,expectedRevision,expectedAppearanceRevision?}` | `{removed:boolean,references:Id[]}`，传入匹配的外观版本可同步解除全局引用。若方案仍在引用则返回 RESOURCE_BUSY，保留原配置 |
 | `appearance_preset_list` / kernel | `{}` | `{items:AppearancePreset[]}` |

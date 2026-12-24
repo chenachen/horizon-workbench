@@ -12,11 +12,36 @@ pub fn disk_revision(path:&Path)->Result<Value,HostError>{
     let mut hasher=Sha256::new();
     if metadata.is_file(){let mut file=fs::File::open(path)?;let mut buf=[0u8;65536];loop{let n=file.read(&mut buf)?;if n==0{break;}hasher.update(&buf[..n]);}}
     else if metadata.is_symlink(){hasher.update(crate::state::native_encode(&fs::read_link(path)?));}
-    let content_hash=format!("{:x}",hasher.finalize());
+    Ok(revision_from_hash(&metadata, format!("{:x}",hasher.finalize())))
+}
+fn revision_from_hash(metadata:&fs::Metadata, content_hash:String) -> Value {
     let modified=metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
     #[cfg(unix)] let identity={use std::os::unix::fs::MetadataExt;format!("{}:{}:{}:{}",metadata.dev(),metadata.ino(),metadata.mtime(),metadata.mtime_nsec())};
     #[cfg(not(unix))] let identity=format!("{:?}",modified);
-    Ok(json!({"token":digest(format!("{identity}:{}:{content_hash}",metadata.len())),"contentHash":content_hash,"byteLength":metadata.len().to_string(),"modifiedAt":chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339()}))
+    json!({"token":digest(format!("{identity}:{}:{content_hash}",metadata.len())),"contentHash":content_hash,"byteLength":metadata.len().to_string(),"modifiedAt":chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339()})
+}
+
+// Hash exactly the bytes the editor will decode. A growing file must not turn
+// an ordinary open into an unbounded read or obtain a token for different bytes.
+fn read_for_editor(path: &Path, metadata: &fs::Metadata, linked: bool) -> Result<(Value, Vec<u8>), HostError> {
+    // A link revision tracks the link itself. Never pair bytes from a regular
+    // file with a revision from a symlink that replaced it during the read.
+    let link_revision = if linked { Some(disk_revision(path)?) } else { None };
+    let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
+    fs::File::open(path)?.take(metadata.len() + 1).read_to_end(&mut bytes)?;
+    if metadata.len() != bytes.len() as u64 {
+        return Err(chunk_changed());
+    }
+    let revision = if let Some(link) = link_revision {
+        check_revision(path, &link)?
+    } else {
+        let after = fs::symlink_metadata(path)?;
+        if !after.is_file() || after.len() != metadata.len() || after.modified().ok() != metadata.modified().ok() {
+            return Err(chunk_changed());
+        }
+        revision_from_hash(metadata, digest(&bytes))
+    };
+    Ok((revision, bytes))
 }
 fn trash_digest(file_id: &str, path: &Path, revision: &Value) -> String {
     // An in-app rename preserves the file ID and can leave its revision unchanged.
@@ -129,7 +154,7 @@ pub fn decode(bytes:&[u8])->Result<(String,&'static str),HostError>{
 }
 fn eol(text:&str)->&'static str{
     let crlf=text.matches("\r\n").count();let lf=text.matches('\n').count();
-    if text.replace("\r\n","").contains('\r') || (crlf>0&&crlf<lf){"mixed"}else if crlf>0{"crlf"}else{"lf"}
+    if text.matches('\r').count()!=crlf || (crlf>0&&crlf<lf){"mixed"}else if crlf>0{"crlf"}else{"lf"}
 }
 pub fn encode(text:&str,encoding:&str,line_ending:&str)->Result<Vec<u8>,HostError>{
     if !["lf","crlf"].contains(&line_ending){return Err(HostError::new("INVALID_ARGUMENT","换行格式必须为 lf 或 crlf"));}
@@ -142,8 +167,33 @@ pub fn encode(text:&str,encoding:&str,line_ending:&str)->Result<Vec<u8>,HostErro
         _=>Err(HostError::new("ENCODING_UNSUPPORTED","不支持此编码")),
     }
 }
+fn directory_paths(directory: &Path) -> std::io::Result<Vec<(PathBuf, Option<fs::FileType>)>> {
+    // Read the sort key once per entry. The comparator must not do filesystem
+    // I/O. Retain the previous directory-first order for links to directories.
+    let mut names = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let kind = entry.file_type().ok();
+        let is_directory = match kind {
+            Some(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => entry.path().is_dir(),
+        };
+        names.push(((!is_directory, entry.file_name()), kind));
+    }
+    names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(names.into_iter().map(|((_, name), kind)| (directory.join(name), kind)).collect())
+}
 fn entry(state:&HostState,project:&str,path:&Path)->Result<Value,HostError>{
-    let meta=fs::symlink_metadata(path)?;let file=state.file_ref(project,path)?;
+    directory_entry(path, None, |path| state.file_ref(project, path))
+}
+fn directory_entry(path: &Path, kind: Option<fs::FileType>, file_ref: impl FnOnce(&Path) -> Result<Value, HostError>) -> Result<Value, HostError> {
+    // Directory enumeration already returned the type without following links.
+    // Only newly created entries or filesystems without a type need a stat.
+    let meta = match kind {
+        Some(kind) => kind,
+        None => fs::symlink_metadata(path)?.file_type(),
+    };
+    let file=file_ref(path)?;
     let name=path.file_name().unwrap_or_default();
     Ok(json!({"entryId":file["fileId"],"file":file,"name":name.to_string_lossy(),"kind":if meta.is_symlink(){"symlink"}else if meta.is_dir(){"directory"}else if meta.is_file(){"file"}else{"other"},"nativeNameLossless":name.to_str().is_some(),"ignored":false}))
 }
@@ -213,12 +263,27 @@ fn list_recovery(state: &HostState, project: Option<&str>) -> Result<Value, Host
     Ok(json!({"items":items,"skippedCount":skipped}))
 }
 
+// A partial index left by a failed write must not block unrelated saves.
+fn backup_versions(directory: &Path) -> Result<Vec<Value>, HostError> {
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "json") { continue; }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        let Ok(meta) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        if meta["versionId"].as_str().is_some_and(|id| Some(id) == path.file_stem().and_then(|s| s.to_str())) {
+            versions.push(meta);
+        }
+    }
+    Ok(versions)
+}
+
 fn save_backup(state:&HostState,document_id:&str,path:&Path,revision:&Value)->Result<(),HostError>{
     let directory=state.data_dir().join("save-backups");fs::create_dir_all(&directory)?;let bytes=fs::read(path)?;
     if digest(&bytes)!=revision["contentHash"]{return Err(HostError::new("FILE_CHANGED","准备保存时磁盘再次变化"));}
     let backup_id=id();atomic_write(&directory.join(format!("{backup_id}.bin")),&bytes,None)?;
     atomic_json(&directory.join(format!("{backup_id}.json")),&json!({"versionId":backup_id,"documentId":document_id,"diskRevision":revision,"updatedAt":now(),"byteCount":bytes.len().to_string()}))?;
-    let mut versions=Vec::new();for entry in fs::read_dir(&directory)?{let entry=entry?;let path=entry.path();if path.extension().is_some_and(|s|s=="json"){let meta:Value=serde_json::from_slice(&fs::read(&path)?)?;versions.push(meta);}}
+    let mut versions = backup_versions(&directory)?;
     versions.sort_by(|a,b|b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));let mut total=0u64;let mut per_document=std::collections::HashMap::<String,usize>::new();
     for version in versions{let count=per_document.entry(version["documentId"].as_str().unwrap_or("").into()).or_default();*count+=1;let size=version["byteCount"].as_str().and_then(|s|s.parse::<u64>().ok()).unwrap_or(0);total+=size;if *count>2||total>64*1024*1024{if let Some(id)=version["versionId"].as_str(){let _=fs::remove_file(directory.join(format!("{id}.bin")));let _=fs::remove_file(directory.join(format!("{id}.json")));}}}
     Ok(())
@@ -240,7 +305,10 @@ fn conditional_replace(state:&HostState,document_id:&str,path:&Path,bytes:&[u8],
 }
 pub fn open_document(state:&HostState,project:&str,file_id:&str,mode:&str)->Result<Value,HostError>{
     if !["auto","simplified"].contains(&mode){return Err(HostError::new("INVALID_ARGUMENT","未知打开模式"));}
-    let path=state.resolve_file(project,file_id)?;let metadata=fs::metadata(&path)?;
+    let path=state.resolve_file(project,file_id)?;
+    let metadata=fs::symlink_metadata(&path)?;
+    let linked=metadata.is_symlink();
+    let metadata=if linked {fs::metadata(&path)?}else{metadata};
     if !metadata.is_file(){return Err(HostError::new("INVALID_ARGUMENT","请选择普通文件"));}
     let file=state.authorized_file_ref(project,&path)?;
     if metadata.len()>=EDIT_LIMIT{
@@ -249,8 +317,7 @@ pub fn open_document(state:&HostState,project:&str,file_id:&str,mode:&str)->Resu
         let cursor=state.register_cursor(json!({"kind":"chunk","projectId":project,"fileId":file_id,"offset":0,"revision":rev}));
         return Ok(json!({"mode":"chunked","file":file,"revision":rev,"cursor":cursor}));
     }
-    let rev=disk_revision(&path)?;
-    let bytes=fs::read(&path)?;
+    let (rev,bytes)=read_for_editor(&path,&metadata,linked)?;
     let (text,encoding)=match decode(&bytes){Ok(v)=>v,Err(e)=>return Ok(json!({"mode":"unsupported","file":file,"reason":if e.message=="binary"{"binary"}else{"encoding"}}))};
     let line_ending=eol(&text);
     let long_line=text.lines().any(|line|line.encode_utf16().count()>=100_000);
@@ -348,7 +415,8 @@ fn relocation_checkpoint(state:&HostState,meta:&Value)->Result<(Value,String),Ho
     Ok((checkpoint,digest(bytes)))
 }
 fn existing_candidate_file(state:&HostState,project:&str,path:&Path,source_document:Option<&str>)->Result<Option<String>,HostError>{
-    let file_id=state.path_index.lock().unwrap().get(&(project.to_owned(),crate::state::native_encode(path))).cloned();
+    let file_id = state.registry.lock().unwrap().paths
+        .id_for(project, &crate::state::native_encode(path)).map(str::to_owned);
     if let Some(file_id)=&file_id{
         let other=state.documents.lock().unwrap().values().find(|document|document.meta["file"]["projectId"]==project&&document.meta["file"]["fileId"]==*file_id&&Some(document.meta["documentId"].as_str().unwrap_or(""))!=source_document).map(|document|document.meta.clone());
         if let Some(other)=other{return Err(HostError::new("RESOURCE_BUSY","所选文件已在另一标签中打开，请先处理该标签").details(json!({"file":state.registered_file_ref(project,file_id)?,"documentId":other["documentId"]})));}
@@ -373,7 +441,7 @@ pub fn prepare_relocation_selection(state:&HostState,call:&Call,selected:&Path)-
     let dirty=meta.as_ref().is_some_and(|meta|meta["state"]!="clean");
     let checkpoint_hash=if dirty{Some(relocation_checkpoint(state,meta.as_ref().unwrap())?.1)}else{None};
     let can_keep=dirty&&candidate.editable()&&meta.as_ref().is_some_and(|meta|meta["readOnly"]!=true&&["utf8","utf8bom"].contains(&meta["encoding"].as_str().unwrap_or(""))&&["lf","crlf"].contains(&meta["eol"].as_str().unwrap_or("")));
-    let source_path=state.registry.lock().unwrap().paths.get(source_id).ok_or_else(||HostError::new("NOT_FOUND","文件标识已失效"))?.1.clone();
+    let source_path=state.registry.lock().unwrap().paths.get(source_id).ok_or_else(||HostError::new("NOT_FOUND","文件标识已失效"))?.1.to_owned();
     let plan_id=id();let expires=(chrono::Utc::now()+chrono::Duration::minutes(5)).to_rfc3339();
     let mut plan=json!({"kind":"documentRelocate","planId":plan_id,"projectId":project,"projectEpoch":call.scope["projectEpoch"],"source":source,"sourcePath":source_path,"sourceMeta":meta,
         "candidatePath":crate::state::native_encode(&target),"candidateRevision":candidate.revision,"canKeepBuffer":can_keep,"checkpointHash":checkpoint_hash,"expiresAt":expires});
@@ -391,7 +459,7 @@ fn relocate_apply(state:&HostState,call:&Call)->Result<Value,HostError>{
     let choice=string(&call.params,"choice")?;if !["useSelected","keepBuffer"].contains(&choice){return Err(HostError::new("INVALID_ARGUMENT","请选择使用新文件或保留当前编辑"));}
     let _guard=state.file_lock.lock().unwrap();let source_id=string(&plan["source"],"fileId")?;
     state.registered_file_ref(project,source_id)?;
-    if state.registry.lock().unwrap().paths.get(source_id).map(|record|record.1.as_str())!=plan["sourcePath"].as_str(){return Err(HostError::new("STALE_VERSION","原文件关联已变化，请重新选择"));}
+    if state.registry.lock().unwrap().paths.get(source_id).map(|record|record.1)!=plan["sourcePath"].as_str(){return Err(HostError::new("STALE_VERSION","原文件关联已变化，请重新选择"));}
     let previous_meta=if plan["sourceMeta"].is_object(){
         let meta=state.document_meta(string(&plan["sourceMeta"],"documentId")?)?;
         if meta!=plan["sourceMeta"]{return Err(HostError::new("STALE_VERSION","文档已继续编辑或状态已变化，请重新比较"));}Some(meta)
@@ -464,15 +532,20 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
         "directory_list"=>{
             allowed(params,&["directoryId","cursor","limit"])?;let project=call.project_id()?;
             let directory=match params["directoryId"].as_str(){Some(file)=>state.resolve_file(project,file)?,None=>state.project_root(project)?};
-            let mut paths:Vec<PathBuf>=fs::read_dir(&directory)?.map(|e|e.map(|e|e.path())).collect::<Result<_,_>>()?;
-            paths.sort_by(|a,b|{let ad=a.is_dir();let bd=b.is_dir();bd.cmp(&ad).then_with(||a.file_name().cmp(&b.file_name()))});
-            let fingerprint=digest(paths.iter().map(|p|crate::state::native_encode(p)).collect::<Vec<_>>().join("\0"));
+            let paths=directory_paths(&directory)?;
+            let mut hash = Sha256::new();
+            for (i, (path, _)) in paths.iter().enumerate() {
+                if i > 0 { hash.update([0]); }
+                hash.update(crate::state::native_encode(path));
+            }
+            let fingerprint = format!("{:x}", hash.finalize());
             let revision=u64::from_str_radix(&fingerprint[..12],16).unwrap();
             let offset=if let Some(cursor)=params["cursor"].as_str(){let cursors=state.cursors.lock().unwrap();let page=cursors.get(cursor).ok_or_else(||HostError::new("STALE_CURSOR","目录分页已失效"))?;if page["fingerprint"]!=fingerprint||page["projectId"]!=project||page["directory"]!=crate::state::native_encode(&directory){return Err(HostError::new("STALE_CURSOR","目录已变化"));}page["offset"].as_u64().unwrap_or(0) as usize}else{0};
             let limit=params["limit"].as_u64().unwrap_or(200).clamp(1,1000)as usize;
-            let entries=paths.iter().skip(offset).take(limit).map(|p|entry(&state,project,p)).collect::<Result<Vec<_>,_>>()?;
+            let mut file_ref = state.file_ref_mapper(project);
+            let entries=paths.iter().skip(offset).take(limit).map(|(p, kind)|directory_entry(p, *kind, &mut file_ref)).collect::<Result<Vec<_>,_>>()?;
             let next=if offset+entries.len()<paths.len(){Some(state.register_cursor(json!({"kind":"directory","fingerprint":fingerprint,"projectId":project,"directory":crate::state::native_encode(&directory),"offset":offset+entries.len()})))}else{None};
-            state.persist()?;Ok(json!({"directoryRevision":revision,"entries":entries,"nextCursor":next,"truncated":false}))
+            state.persist_paths()?;Ok(json!({"directoryRevision":revision,"entries":entries,"nextCursor":next,"truncated":false}))
         }
         "file_stat"=>{
             allowed(params, &["fileId"])?;
@@ -492,19 +565,58 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             let result=entry(&state,project,&path)?;state.persist()?;state.notify_file(project,project,1,Some(&parent));Ok(result)
         }
         "file_rename"=>{
-            allowed(params,&["entryId","newName","expectedRevision"])?;let _guard=state.file_lock.lock().unwrap();let project=call.project_id()?;let file_id=string(params,"entryId")?;let path=state.resolve_file(project,file_id)?;
+            allowed(params,&["entryId","newName","expectedRevision","recoveryFileIds"])?;let _guard=state.file_lock.lock().unwrap();let project=call.project_id()?;let file_id=string(params,"entryId")?;let path=state.resolve_file(project,file_id)?;
+            let root = state.project_root(project)?;
+            if path == root || !path.starts_with(&root) {
+                return Err(HostError::new("PERMISSION_DENIED","只能重命名项目内的文件和目录"));
+            }
             let name=string(params,"newName")?;validate_name(name)?;check_revision(&path,&params["expectedRevision"])?;
-            if state.dirty_documents(Some(project)).iter().any(|m|m["fileId"]==file_id){return Err(HostError::new("RESOURCE_BUSY","请先处理该文件的未保存编辑"));}
-            let target=path.parent().ok_or_else(||HostError::new("PERMISSION_DENIED","不能重命名项目根目录"))?.join(name);
+            let target=path.with_file_name(name);
             if target==path{return entry(&state,project,&path);}
-            let mut registry=state.registry.lock().unwrap();
             let same_file={#[cfg(unix)]{use std::os::unix::fs::MetadataExt;match(fs::symlink_metadata(&path),fs::symlink_metadata(&target)){(Ok(a),Ok(b))=>a.dev()==b.dev()&&a.ino()==b.ino(),_=>false}}#[cfg(windows)]{fs::canonicalize(&path).ok().zip(fs::canonicalize(&target).ok()).is_some_and(|(a,b)|a==b)}#[cfg(not(any(unix,windows)))]{false}};
+            if !same_file && fs::symlink_metadata(&target).is_ok() {
+                return Err(HostError::new("FILE_LOCKED","已存在同名文件或目录，请换一个名称"));
+            }
+            let documents = state.open_documents(Some(project));
+            let mut registry = state.registry.lock().unwrap();
+            // Only matching source entries displace IDs under a deleted folder.
+            let displaces = |dest: &Path| dest.strip_prefix(&target).is_ok_and(|relative| {
+                relative.as_os_str().is_empty() || registry.paths.id_for(project, &crate::state::native_encode(&path.join(relative))).is_some()
+            });
+            if let Some(drafts) = params["recoveryFileIds"].as_array() {
+                for id in drafts.iter().filter_map(Value::as_str) {
+                    let Some((owner, encoded)) = registry.paths.get(id) else { continue };
+                    if owner == project && displaces(&crate::state::native_decode(encoded)?) {
+                        return Err(HostError::new("RESOURCE_BUSY","目标路径有待恢复的草稿，请先处理草稿"));
+                    }
+                }
+            }
+            let mut moved = Vec::new();
+            for doc in &documents {
+                let Some(id) = doc["fileId"].as_str() else { continue };
+                let Some((_, encoded)) = registry.paths.get(id) else { continue };
+                let open = crate::state::native_decode(encoded)?;
+                if open.starts_with(&path) {
+                    if doc["state"] != "clean" {
+                        return Err(HostError::new("RESOURCE_BUSY","此路径内有未保存编辑，请先保存或关闭编辑"));
+                    }
+                    moved.push((string(doc, "documentId")?, id));
+                } else if displaces(&open) {
+                    return Err(HostError::new("RESOURCE_BUSY","目标路径仍有打开的文档，请先关闭标签"));
+                }
+            }
             if same_file{let temporary=path.with_file_name(format!(".horizon-rename-{}",id()));rename_exclusive(&path,&temporary)?;if let Err(error)=rename_exclusive(&temporary,&target){let _=rename_exclusive(&temporary,&path);return Err(error);}}
             else{rename_exclusive(&path,&target)?;}
-            {let mut index=state.path_index.lock().unwrap();for(file_id,record)in registry.paths.iter_mut(){if record.0==project{let original=crate::state::native_decode(&record.1)?;if let Ok(relative)=original.strip_prefix(&path){index.remove(record);let relocated=if relative.as_os_str().is_empty(){target.clone()}else{target.join(relative)};record.1=crate::state::native_encode(&relocated);index.insert(record.clone(),file_id.clone());}}}}
+            let displaced = registry.relocate_paths(project, &path, &target)?;
             drop(registry);
-            let result=entry(&state,project,&target)?;
-            for d in state.documents.lock().unwrap().values_mut(){if d.meta["file"]["projectId"]==project{if let Ok(updated)=state.resolve_file(project,d.meta["file"]["fileId"].as_str().unwrap_or("")){if updated.starts_with(&target){d.meta["file"]=state.file_ref(project,&updated)?;}}}}
+            let mut result = entry(&state, project, &target)?;
+            if !displaced.is_empty() { result["displacedEntryIds"] = json!(displaced); }
+            for (document_id, file_id) in moved {
+                let file = state.registered_file_ref(project, file_id)?;
+                if let Some(d) = state.documents.lock().unwrap().get_mut(document_id) {
+                    d.meta["file"] = file;
+                }
+            }
             state.persist()?;state.notify_file(project,project,1,target.parent());Ok(result)
         }
         "file_trash"=>{
@@ -579,7 +691,14 @@ pub fn dispatch(state:Arc<HostState>,call:Call)->Result<Value,HostError>{
             if digest(&bytes)!=current["contentHash"]{return Err(HostError::new("FILE_CHANGED","读取比较内容时磁盘文件已变化，请重新比较"));}
             let(text,encoding)=decode(&bytes)?;Ok(json!({"text":text,"revision":current,"encoding":encoding,"eol":eol(&text)}))
         }
-        "document_versions"=>{allowed(params,&["documentId"])?;let(document_id,_,_)=document(&state,&call)?;let directory=state.data_dir().join("save-backups");let mut items=Vec::new();if directory.exists(){for entry in fs::read_dir(directory)?{let path=entry?.path();if path.extension().is_some_and(|s|s=="json"){let meta:Value=serde_json::from_slice(&fs::read(path)?)?;if meta["documentId"]==document_id{items.push(meta);}}}}Ok(json!({"items":items}))}
+        "document_versions"=>{
+            allowed(params,&["documentId"])?;
+            let (document_id,_,_)=document(&state,&call)?;
+            let directory=state.data_dir().join("save-backups");
+            let mut items = if directory.exists() { backup_versions(&directory)? } else { Vec::new() };
+            items.retain(|meta| meta["documentId"] == document_id);
+            Ok(json!({"items":items}))
+        }
         "document_version_read"=>{allowed(params,&["documentId","versionId"])?;let(document_id,_,_)=document(&state,&call)?;let version=string(params,"versionId")?;if uuid::Uuid::parse_str(version).is_err(){return Err(HostError::new("INVALID_ARGUMENT","无效保存版本"));}let directory=state.data_dir().join("save-backups");let meta:Value=serde_json::from_slice(&fs::read(directory.join(format!("{version}.json")))?)?;if meta["documentId"]!=document_id{return Err(HostError::new("PERMISSION_DENIED","保存版本不属于此文档"));}let(text,encoding)=decode(&fs::read(directory.join(format!("{version}.bin")))?)?;Ok(json!({"text":text,"encoding":encoding,"eol":eol(&text),"diskRevision":meta["diskRevision"]}))}
         "document_proposal_get"=>{allowed(params,&["proposalId"])?;let proposal=state.plans.lock().unwrap().get(string(params,"proposalId")?).cloned().ok_or_else(||HostError::new("NOT_FOUND","修改提案已过期"))?;let meta=state.document_meta(string(&proposal,"documentId")?)?;if meta["file"]["projectId"]!=call.project_id()?{return Err(HostError::new("PERMISSION_DENIED","提案属于其他项目"));}Ok(proposal)}
         "document_proposal_result"=>{allowed(params,&["proposalId","expectedEditorRevision","editorRevision","applied"])?;let mut plans=state.plans.lock().unwrap();let proposal=plans.get_mut(string(params,"proposalId")?).ok_or_else(||HostError::new("NOT_FOUND","修改提案已过期"))?;if proposal["expectedEditorRevision"]!=params["expectedEditorRevision"]{return Err(HostError::new("STALE_VERSION","提案编辑基线不同"));}let meta=state.document_meta(string(proposal,"documentId")?)?;if meta["file"]["projectId"]!=call.project_id()?{return Err(HostError::new("PERMISSION_DENIED","提案属于其他项目"));}let rev=revision(params,"editorRevision")?;if params["applied"]==true&&rev<=revision(params,"expectedEditorRevision")?{return Err(HostError::new("INVALID_ARGUMENT","应用后编辑版本必须递增"));}proposal["state"]=json!(if params["applied"]==true{"applied"}else{"rejected"});proposal["editorRevision"]=json!(rev);Ok(json!({"proposalId":params["proposalId"],"state":proposal["state"],"editorRevision":rev}))}
@@ -651,6 +770,40 @@ fn read_chunk(state:&HostState,call:&Call)->Result<Value,HostError>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn directory_order_matches_page_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["α", "z", "folder10", "folder2"] { fs::create_dir(root.join(name)).unwrap(); }
+        for name in ["!a", "A", "zz", "中文.txt", "001"] { fs::write(root.join(name), b"x").unwrap(); }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("z"), root.join("link")).unwrap();
+        let mut expected: Vec<_> = fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
+        expected.sort_by(|a,b| b.is_dir().cmp(&a.is_dir()).then_with(|| a.file_name().cmp(&b.file_name())));
+        let listing = directory_paths(root).unwrap();
+        assert_eq!(listing.iter().map(|(p, _)| p).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        for (path, kind) in listing {
+            let describe = |kind| directory_entry(&path, kind, |_| Ok(json!({"fileId":"file"}))).unwrap();
+            assert_eq!(describe(kind), describe(None));
+        }
+    }
+
+    #[test]
+    fn editor_revision_matches_disk_bytes_and_refuses_size_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example");
+        for data in [b"".as_slice(), b"\xef\xbb\xbfA\r\n", b"\xff\xfeX\0", b"binary\0bytes"] {
+            fs::write(&path, data).unwrap();
+            let metadata = fs::metadata(&path).unwrap();
+            let (revision, bytes) = read_for_editor(&path, &metadata, false).unwrap();
+            assert_eq!(bytes, data);
+            assert_eq!(revision, disk_revision(&path).unwrap());
+            fs::write(&path, [b'a'; 128]).unwrap();
+            assert_eq!(read_for_editor(&path, &metadata, false).unwrap_err().code, "FILE_CHANGED");
+        }
+        assert_eq!(eol("one\r\r\ntwo"), "mixed");
+        assert_eq!(eol("one\rtwo"), "mixed");
+    }
     #[test]fn unicode_round_trips(){for encoding in ["utf8","utf8bom","utf16le","utf16be"]{let bytes=encode("你好 😀\nend\n",encoding,"crlf").unwrap();let(text,actual)=decode(&bytes).unwrap();assert_eq!(actual,encoding);assert_eq!(text,"你好 😀\r\nend\r\n");}}
     #[test]fn detect_mixed_lines(){assert_eq!(eol("a\r\nb\n"),"mixed");assert_eq!(eol("a\r\n"),"crlf");}
     #[test]fn revision_detects_same_size_change(){let d=tempfile::tempdir().unwrap();let p=d.path().join("a");fs::write(&p,"one").unwrap();let old=disk_revision(&p).unwrap();fs::write(&p,"two").unwrap();assert_eq!(check_revision(&p,&old).unwrap_err().code,"FILE_CHANGED");}

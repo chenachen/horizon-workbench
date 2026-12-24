@@ -16,7 +16,6 @@
   margin-right: 4px;
 }
 .process-panel button,
-.process-launch-compact button,
 .process-dialog button {
   border: 1px solid var(--border, #344155);
   border-radius: 6px;
@@ -30,15 +29,13 @@
 .process-dialog button:hover {
   border-color: var(--accent, #85afff);
 }
-.process-panel button:disabled,
-.process-launch-compact button:disabled {
+.process-panel button:disabled {
   opacity: 0.45;
   cursor: default;
 }
 .process-panel input,
 .process-panel textarea,
-.process-panel select,
-.process-launch-compact select {
+.process-panel select {
   box-sizing: border-box;
   border: 1px solid var(--border, #344155);
   border-radius: 5px;
@@ -161,24 +158,92 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
 }
-.profile-editor h3 {
+.profile-editor h3, .script-tools h3 {
+  font-size: 15px;
+  font-weight: 550;
   margin: 0;
   flex: 1;
 }
+.profile-editor h3 small, .script-tools span, .profile-editor > small {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.profile-editor h3 small { margin-left: 5px; }
+.launcher-options { color: var(--muted); font-size: 12px; }
+.launcher-options summary { cursor: pointer; }
+.launcher-options .process-grid { margin-top: 12px; color: var(--text); }
+.launcher-settings :is(.process-error,.launcher-notice) { margin: 0; padding: 10px 12px; background: var(--surface); border-radius: 9px; overflow-wrap: anywhere; }
+.launcher-notice { display: flex; align-items: center; gap: 7px; font-size: 12px; }
+.launcher-notice svg { color: var(--success); flex: none; }
+.launcher-settings .process-toolbar:empty { display: none; }
+.launcher-saved { display: grid; gap: 12px; }
+.launcher-saved select { flex: 1; max-width: 100%; }
+.launcher-saved .saved-step { display: flex; gap: 8px; align-items: baseline; overflow-wrap: anywhere; }
+.launcher-saved .saved-step strong { font-size: 12px; font-weight: 500; }
+.launcher-saved .process-toolbar:last-child { border-top: 1px solid var(--border); padding-top: 8px; }
+.launcher-settings button.custom-reset.danger-text { color: var(--error); margin-left: auto; }
+.launcher-running strong { overflow-wrap: anywhere; }
+.script-tools {
+  position: sticky;
+  top: -8px;
+  z-index: 1;
+  padding: 8px 0 12px;
+  display: grid;
+  gap: 10px;
+  background: var(--h-low);
+  border-bottom: 1px solid var(--border);
+}
+.script-tools .process-toolbar { gap: 10px; }
+.script-tools button.launcher-icon { width: 30px; padding: 4px; background: transparent; border-color: transparent; }
+.script-tools .script-search { display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--muted); }
+.script-tools .script-search:focus-within { border-color: var(--accent); }
+.settings-content .script-tools .script-search input:not([type=range]):not([type=color]):not([type=checkbox]) {
+  padding: 0; height: 36px; flex: 1; border: 0; outline: none; background: transparent;
+}
+.script-picker .process-candidate { gap: 12px; padding: 12px 8px; scroll-margin-top: 108px; }
+.script-picker .process-candidate>div { overflow-wrap: anywhere; }
+.script-picker .process-candidate:hover { background: color-mix(in srgb, var(--surface) 48%, transparent); }
+.script-picker .script-source { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.script-picker .script-source small { font-size: 11px; color: var(--muted); }
+.script-picker .process-candidate code { font-size: 11px; display: block; white-space: pre-wrap; color: color-mix(in srgb, var(--text) 75%, var(--muted)); }
+.script-picker .process-candidate button { flex: none; min-width: 104px; padding-inline: 8px; }
+.script-picker [data-added=true] button { background: var(--selection); border-color: transparent; color: var(--h-on-tonal); }
+.script-picker [data-added=true] button:disabled { opacity: .8; }
+.script-picker [data-added=true] strong { color: var(--accent); }
+.script-picker .process-empty { padding: 32px 0; }
+@media (max-width: 480px) {
+  .script-picker .process-candidate { align-items: start; padding-inline: 0; gap: 6px; }
+  .script-picker .process-candidate button { min-width: 0; }
+  .script-tools .process-toolbar { gap: 5px; }
+  .script-tools .process-toolbar button svg { display: none; }
+  .script-tools .process-toolbar .launcher-icon svg { display: block; }
+}
 .process-step-editor {
   border: 1px solid var(--border, #344155);
-  border-radius: 7px;
-  padding: 12px;
+  border-radius: 12px;
+  padding: 14px;
+  background: var(--surface);
+  min-width: 0;
 }
 .process-step-editor summary {
-  font-weight: 600;
   cursor: pointer;
-  margin-bottom: 12px;
+  overflow-wrap: anywhere;
 }
-.process-step-editor > button {
-  margin-top: 12px;
-}
+.process-step-editor summary code { display: block; margin: 5px 0 0 16px; font-size: 11px; color: var(--muted); }
+.process-step-editor[open] summary { margin-bottom: 14px; }
+.process-step-editor .step-tools { margin-top: 12px; }
+.process-step-editor > small { display: block; color: var(--muted); margin-top: 8px; }
+.process-step-editor .process-grid > label { min-width: 0; }
+.process-step-editor .process-grid small[role=alert] { color: var(--error); }
+.settings-content .profile-editor :is(input,textarea)[aria-invalid=true] { border-color: var(--error); }
+.process-step-editor .process-grid fieldset { min-width: 0; overflow-wrap: anywhere; }
+.process-step-editor .process-grid :is(input,textarea,select) { max-width: 100%; }
 .process-grid fieldset {
   border: 1px solid var(--border, #344155);
   border-radius: 5px;
@@ -252,17 +317,61 @@
   margin-top: 16px;
 }
 .process-launch-compact {
+  --select-line-height: clamp(18px, calc(var(--status-height) - 4px), 26px);
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  min-width: 0;
+  gap: 3px;
+  min-width: min-content;
+  font-size: 11px;
+}
+.process-launch-compact > :is(select,button) {
+  min-height: 0;
+  height: var(--select-line-height);
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  padding: 0 7px;
+  gap: 4px;
+  font-size: inherit;
+  line-height: 1;
+  outline-offset: -1px;
 }
 .process-launch-compact > select {
+  min-width: 76px;
   max-width: 180px;
+  color: var(--text);
+  background-color: color-mix(in srgb, var(--muted) 12%, transparent);
+}
+.process-launch-compact > select:open,
+.process-launch-compact > select:enabled:hover {
+  background-color: var(--selection);
+  color: var(--h-on-tonal);
+  box-shadow: none;
+}
+.process-launch-compact > select:disabled {
+  background: transparent;
+  color: var(--muted);
+  opacity: 1;
+}
+.process-launch-compact > select:disabled::picker-icon { display: none; }
+.process-launch-compact > select option:disabled:first-child {
+  font-size: 11px;
+  min-height: 26px;
+  padding-block: 4px;
+}
+.process-launch-compact > button { color: var(--accent); }
+.process-launch-compact > .process-stop { color: var(--error); }
+.process-launch-compact > button:hover:enabled {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+@media (max-width: 960px) {
+  .process-launch-compact > select { max-width: 130px; }
 }
 .process-launch-compact > .process-error {
-  max-width: 260px;
+  max-width: min(24vw, 260px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .process-launch-compact .process-dialog {
   font-size: 13px;

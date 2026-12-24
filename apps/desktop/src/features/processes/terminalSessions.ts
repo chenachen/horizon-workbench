@@ -10,8 +10,13 @@ export type Session = {
   cwd: string;
   pid: number;
   state: string;
+  logOnly?: boolean;
   exitCode?: number | null;
   owner: { projectId: string; launchRunId?: string };
+};
+type HostProcess = Omit<Session, "terminalSessionId" | "logOnly"> & {
+  processInstanceId: string;
+  terminalSessionId?: string | null;
 };
 
 type Launch = { cwd?: string; shellRef?: string };
@@ -22,13 +27,27 @@ type Layout = { selected?: string; tabs: Record<string, Tab> };
 // choices here so switching projects never starts or stops a shell.
 const layouts = new Map<string, Layout>();
 
-export function openTerminalSession(projectId: string, terminalSessionId: string) {
+export function openTerminalSession(projectId: string, terminalSessionId: string, reveal = [terminalSessionId]) {
   const tabs = { ...layouts.get(projectId)?.tabs };
-  tabs[terminalSessionId] = { ...tabs[terminalSessionId], closed: false };
+  for (const id of reveal) tabs[id] = { ...tabs[id], closed: false };
   layouts.set(projectId, { selected: terminalSessionId, tabs });
   window.dispatchEvent(new CustomEvent("horizon:open-terminal", {
     detail: { projectId, terminalSessionId },
   }));
+}
+
+// The host can stream a pipe's output by process ID. Only expose those
+// read-only tabs when requested, without treating them as interactive PTYs.
+function visibleSessions(items: HostProcess[], projectId: string, tabs: Layout["tabs"]): Session[] {
+  const sessions: Session[] = [];
+  for (const p of items) {
+    if (p.owner.projectId !== projectId) continue;
+    if (p.terminalSessionId) sessions.push({ ...p, terminalSessionId: p.terminalSessionId });
+    else if (p.owner.launchRunId && tabs[p.processInstanceId]) {
+      sessions.push({ ...p, terminalSessionId: p.processInstanceId, logOnly: true });
+    }
+  }
+  return sessions;
 }
 
 export function sessionTitle(session: Session) {
@@ -52,7 +71,7 @@ export function groupSessions(items: Session[], tabs: Layout["tabs"]) {
   for (const item of items) {
     const id = item.terminalSessionId;
     const tab = tabs[id];
-    if (tab?.closed && item.state === "exited") continue;
+    if (tab?.closed && (item.logOnly || item.state === "exited")) continue;
     const group = tab?.group ?? id;
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group)!.push(item);
@@ -70,17 +89,21 @@ export function useTerminalSessions(projectId: string, settings: SettingsSnapsho
   const latest = useRef(0);
   const mounted = useRef(false);
   const pending = useRef(false);
+  const changingSessions = useRef(false);
 
   const reload = useCallback(async () => {
     const request = ++latest.current;
     const current = layouts.get(projectId);
-    const { items } = await call<{ items: Session[] }>("process_list", {}, projectId);
+    const { items } = await call<{ items: HostProcess[] }>("process_list", {}, projectId);
     if (!mounted.current || request !== latest.current) return;
-    const projectSessions = items.filter(p => p.terminalSessionId && p.owner.projectId === projectId);
+    const projectSessions = visibleSessions(items, projectId, current?.tabs ?? {});
     setSessions(projectSessions);
     // The host evicts older history. Discard the associated tab metadata too.
     if (current && current === layouts.get(projectId)) {
       const available = new Set(projectSessions.map(p => p.terminalSessionId));
+      if (current.selected && current.tabs[current.selected]?.closed === false && !available.has(current.selected)) {
+        setError("这次运行的日志已超出保留范围。");
+      }
       const entries = Object.entries(current.tabs);
       if (entries.some(([id]) => !available.has(id))) {
         const tabs = Object.fromEntries(entries.filter(([id]) => available.has(id)));
@@ -89,7 +112,7 @@ export function useTerminalSessions(projectId: string, settings: SettingsSnapsho
         setLayout(next);
       }
     }
-  }, [projectId]);
+  }, [projectId, setError]);
 
   useEffect(() => {
     mounted.current = true;
@@ -100,14 +123,18 @@ export function useTerminalSessions(projectId: string, settings: SettingsSnapsho
         report(e);
       }
     });
-    const listener = onEvent<Session>("horizon.process.v1", (p) => {
-      if (!disposed && p.owner.projectId === projectId && p.terminalSessionId) refresh();
+    const listener = onEvent<HostProcess>("horizon.process.v1", (p) => {
+      // Create/stop emit their own lifecycle events. The post-operation list
+      // below covers those events and sees the updated split/selection metadata.
+      if (!disposed && !changingSessions.current && p.owner.projectId === projectId &&
+          (p.terminalSessionId || layouts.get(projectId)?.tabs[p.processInstanceId])) refresh();
     });
     void listener.then(() => { if (!disposed) refresh(); }).catch(e => {
       if (!disposed) { report(e); refresh(); }
     });
     const open = (event: Event) => {
       if ((event as CustomEvent).detail.projectId !== projectId) return;
+      setError("");
       setLayout(layouts.get(projectId)!);
       refresh();
     };
@@ -119,7 +146,7 @@ export function useTerminalSessions(projectId: string, settings: SettingsSnapsho
       window.removeEventListener("horizon:open-terminal", open);
       void listener.then(close => close()).catch(() => {});
     };
-  }, [projectId, reload, report]);
+  }, [projectId, reload, report, setError]);
 
   const groups = groupSessions(sessions ?? [], layout.tabs);
   const items = groups.flat();
@@ -144,8 +171,11 @@ export function useTerminalSessions(projectId: string, settings: SettingsSnapsho
     pending.current = true;
     setBusy(true);
     setError("");
+    changingSessions.current = true;
     try {
-      await operation();
+      try { await operation(); }
+      catch (e) { if (mounted.current) report(e); }
+      finally { changingSessions.current = false; }
       if (mounted.current) await reload();
     } catch (e) {
       if (mounted.current) report(e);
@@ -173,7 +203,7 @@ export function useTerminalSessions(projectId: string, settings: SettingsSnapsho
 
   const close = (p: Session) => run(async () => {
     const id = p.terminalSessionId;
-    if (p.state !== "exited") {
+    if (!p.logOnly && p.state !== "exited") {
       const result = await task<{ exited: boolean }>("terminal_stop", { terminalSessionId: id }, projectId);
       if (!result.exited) throw new Error("终端尚未停止，请重试");
     }

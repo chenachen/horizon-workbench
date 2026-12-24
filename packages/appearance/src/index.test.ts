@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyAppearance, contrastRatio, normalizeColor, visibleBackgroundRegion, type AppearanceSnapshot, type BackgroundAppearance } from './index';
+import { applyAppearance, contrastRatio, normalizeColor, visibleBackgroundRegion, wallpaperOpacity, type AppearanceSnapshot, type BackgroundAppearance } from './index';
 import { builtinThemeSurfaces } from './palettes';
 import { builtinLayouts, builtinThemes } from '../../plugins/src/builtins';
 
@@ -23,11 +23,16 @@ describe('appearance', () => {
   it('needs a loaded and visible image before switching a region to wallpaper mode', () => {
     const background: BackgroundAppearance = { assetId: 'image', region: 'workbench', opacity: 0.4, overlay: 0.4, fit: 'cover', position: { x: 0.5, y: 0.5 } };
     expect(visibleBackgroundRegion(background)).toBe('none');
-    expect(visibleBackgroundRegion({ ...background, assetId: null }, 'blob:old')).toBe('none');
-    expect(visibleBackgroundRegion({ ...background, opacity: 0 }, 'blob:image')).toBe('none');
-    expect(visibleBackgroundRegion({ ...background, overlay: 1 }, 'blob:image')).toBe('none');
+    expect(visibleBackgroundRegion({ ...background, assetId: null }, true)).toBe('none');
+    expect(visibleBackgroundRegion({ ...background, opacity: 0 }, true)).toBe('none');
+    expect(visibleBackgroundRegion({ ...background, overlay: 1 }, true)).toBe('none');
+    expect(visibleBackgroundRegion({ ...background, opacity: 0 }, true, true)).toBe('workbench');
+    expect(visibleBackgroundRegion({ ...background, overlay: 1 }, true, true)).toBe('workbench');
+    expect(visibleBackgroundRegion(background, false, true)).toBe('none');
+    expect(wallpaperOpacity(background)).toBe(0.24);
+    expect(wallpaperOpacity({ ...background, opacity: 1, overlay: 0 })).toBe(1);
     for (const region of ['editor', 'sidebar', 'workbench'] as const) {
-      expect(visibleBackgroundRegion({ ...background, region }, 'blob:image')).toBe(region);
+      expect(visibleBackgroundRegion({ ...background, region }, true)).toBe(region);
     }
   });
   it('applies themes independently of layout and preserves preferred geometry', () => {
@@ -43,15 +48,12 @@ describe('appearance', () => {
     expect(variables.get('--sidebar-width')).toBe('240px');
     expect(snapshot.effective.geometryByLayout[layout.id].sidebarWidth).toBe(480);
     expect(root.dataset.background).toBe('none');
-    expect(variables.get('--background-image')).toBe('none');
     snapshot.effective.background = { ...snapshot.effective.background, assetId: 'local', opacity: 0.4, overlay: 0.4 };
-    applyAppearance(root, snapshot, layout, theme, true, 'blob:local');
+    applyAppearance(root, snapshot, layout, theme, true, 'editor');
     expect(root.dataset.background).toBe('editor');
-    expect(variables.get('--background-image')).toBe('url("blob:local")');
-    expect(variables.get('--background-opacity')).toBe('0.24');
     expect(variables.get('--background-blend')).toBe('screen');
     snapshot.effective.colorsByTheme[theme.id].dark = { background: '#fff', text: '#111' };
-    applyAppearance(root, snapshot, layout, theme, true, 'blob:local');
+    applyAppearance(root, snapshot, layout, theme, true, 'editor');
     expect(variables.get('--background-blend')).toBe('multiply');
   });
 });

@@ -42,7 +42,12 @@ export type EditorDocumentChange = {
   buffer: EditorBuffer; key: string; version: number;
   previousContentIdentity?: unknown; contentIdentity?: unknown; changes?: ChangeSet;
 };
-export type EditorProject = { id: string; epoch: number; tabs: string[]; activeFileId: string | null; expanded: Set<string>; searchDraft: string; restored: boolean };
+export type EditorProject = {
+  id: string; epoch: number; tabs: string[]; recentFileIds?: string[];
+  /** Latest requested navigation and the request that selected the active file. */
+  navigationVersion?: number; activationVersion?: number;
+  activeFileId: string | null; expanded: Set<string>; searchDraft: string; restored: boolean;
+};
 export type EditorSnapshot = { revision: number; activeProjectId: string | null; projects: ReadonlyMap<string, EditorProject>; buffers: ReadonlyMap<string, EditorBuffer>; pendingClose: { projectId: string; fileId: string } | null; error: string | null };
 export const bufferKey = (projectId: string, fileId: string) => `${projectId}\u0000${fileId}`;
 export function errorMessage(error: unknown): string { return error instanceof Error ? error.message : typeof error === 'object' && error && 'message' in error ? String(error.message) : String(error); }

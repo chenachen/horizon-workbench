@@ -94,6 +94,26 @@ fn file_events_distinguish_content_and_parent_directory_updates() {
     expect_parent();
     std::fs::remove_dir(&external).unwrap();
     expect_parent();
+    // Build outputs in a visible folder must refresh the tree without
+    // allocating an identity for each file before the next directory read.
+    let generated = root.path().canonicalize().unwrap().join("src").join("output.js");
+    std::fs::write(&generated, "build").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        if event["fileChange"]["directoryId"] == folder["entryId"] { break; }
+    }
+    let encoded = state::native_encode(&generated);
+    assert!(host.registry.lock().unwrap().paths.id_for(project.as_str().unwrap(), &encoded).is_none());
+    // A project-wide notification keeps Git fresh without registering a
+    // previously unseen file, even when one build makes many writes.
+    std::fs::write(&generated, "updated").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        if event["entityId"] == project && event["fileChange"]["kind"] == "content" { break; }
+    }
+    assert!(host.registry.lock().unwrap().paths.id_for(project.as_str().unwrap(), &encoded).is_none());
     host.subscriptions.lock().unwrap().remove("tree");
 }
 

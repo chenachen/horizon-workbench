@@ -1,4 +1,4 @@
-import { BookOpen, Braces, FolderTree, GitBranch, LayoutTemplate, Palette, Puzzle, Rocket, Search, Sparkles, Terminal } from 'lucide-react';
+import { BookOpen, Braces, FolderTree, GitBranch, LayoutTemplate, Map, Palette, Puzzle, Rocket, Search, Sparkles, Terminal } from 'lucide-react';
 import type { ExtensionState, LayoutDefinition, PluginManifest, UiSlotId } from '../../../../../packages/plugins/src/types';
 
 export const pluginCategories = ['全部', '阅读', '语言', '工具', 'Git', 'AI', '布局', '主题'] as const;
@@ -10,11 +10,11 @@ export function pluginCategory(manifest?: PluginManifest): PluginCategory {
   if (manifest?.contributes.languages?.length || manifest?.contributes.grammars?.length || manifest?.contributes.languageServers?.length) return '语言';
   if (manifest?.id === 'horizon.git') return 'Git';
   if (manifest?.id === 'horizon.agent') return 'AI';
-  if (['horizon.files', 'horizon.editor', 'horizon.search', 'horizon.markdown'].includes(manifest?.id ?? '')) return '阅读';
+  if (['horizon.files', 'horizon.editor', 'horizon.minimap', 'horizon.search', 'horizon.markdown'].includes(manifest?.id ?? '')) return '阅读';
   return '工具';
 }
 
-const glyphs = { 'horizon.files': FolderTree, 'horizon.editor': Braces, 'horizon.search': Search, 'horizon.git': GitBranch, 'horizon.terminal': Terminal, 'horizon.launch': Rocket, 'horizon.agent': Sparkles, 'horizon.markdown': BookOpen };
+const glyphs = { 'horizon.files': FolderTree, 'horizon.editor': Braces, 'horizon.minimap': Map, 'horizon.search': Search, 'horizon.git': GitBranch, 'horizon.terminal': Terminal, 'horizon.launch': Rocket, 'horizon.agent': Sparkles, 'horizon.markdown': BookOpen };
 const categoryGlyphs: Partial<Record<PluginCategory, typeof Puzzle>> = { 布局: LayoutTemplate, 主题: Palette, 语言: Braces };
 export function PluginGlyph({ manifest, size = 21 }: { manifest?: PluginManifest; size?: number }) {
   const Icon = glyphs[manifest?.id as keyof typeof glyphs] ?? categoryGlyphs[pluginCategory(manifest)] ?? Puzzle;
@@ -24,6 +24,7 @@ export function PluginGlyph({ manifest, size = 21 }: { manifest?: PluginManifest
 const triggers: Record<string, string> = {
   'horizon.files': '打开项目文件侧栏时',
   'horizon.editor': '打开代码或文本文件时',
+  'horizon.minimap': '在编辑器中打开普通代码或文本文件时',
   'horizon.search': '执行项目搜索时',
   'horizon.git': '打开 Git 面板或执行 Git 命令时',
   'horizon.terminal': '打开终端并新建会话时',

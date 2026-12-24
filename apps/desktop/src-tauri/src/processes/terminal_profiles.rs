@@ -112,8 +112,8 @@ fn git_bash(git: &str) -> Option<PathBuf> {
     let mut roots = Vec::new();
     for path in [git, "git.exe", "git-bash.exe", "bash.exe"] {
         if let Ok(file) = executable(path) {
-            for parent in file.ancestors().skip(1).take(3) {
-                roots.push(parent.to_owned());
+            if let Some(shell) = file.ancestors().skip(1).take(3).find_map(bash_in) {
+                return Some(shell);
             }
         }
     }
@@ -189,7 +189,11 @@ fn wsl_profile(program: &Path, name: &str) -> Profile {
 }
 
 #[cfg(any(unix, test))]
-fn unix_profiles(login: Option<PathBuf>, lookup: impl Fn(&str) -> Option<PathBuf>) -> Vec<Profile> {
+fn unix_profiles(
+    login: Option<PathBuf>,
+    selected: Option<&str>,
+    lookup: impl Fn(&str) -> Option<PathBuf>,
+) -> Vec<Profile> {
     let mut profiles = Vec::new();
     let mut names = [
         "zsh", "bash", "fish", "sh", "ksh", "tcsh", "dash", "pwsh", "nu",
@@ -200,6 +204,9 @@ fn unix_profiles(login: Option<PathBuf>, lookup: impl Fn(&str) -> Option<PathBuf
         .and_then(|s| s.to_str());
     names.sort_by_key(|name| Some(*name) != preferred);
     for name in names {
+        if selected.is_some_and(|key| !key.is_empty() && key != name) {
+            continue;
+        }
         let from_login = login
             .as_ref()
             .filter(|p| Some(name) == preferred && p.is_absolute())
@@ -223,11 +230,20 @@ fn unix_profiles(login: Option<PathBuf>, lookup: impl Fn(&str) -> Option<PathBuf
             cwd: ".".into(),
             env: BTreeMap::new(),
         });
+        if selected.is_some() {
+            break;
+        }
     }
     profiles
 }
 
 pub(super) fn list(settings: &Value) -> Result<Vec<Profile>> {
+    profiles_for(settings, None)
+}
+
+// Listing needs all shells. A launch only needs the selected shell, or the
+// first available one in the same order. Keep discovery fresh on each launch.
+fn profiles_for(settings: &Value, selected: Option<&str>) -> Result<Vec<Profile>> {
     let mut profiles = Vec::new();
     #[cfg(windows)]
     for (id, name) in [
@@ -235,6 +251,9 @@ pub(super) fn list(settings: &Value) -> Result<Vec<Profile>> {
         ("cmd", "命令提示符"),
         ("pwsh", "PowerShell 7"),
     ] {
+        if selected.is_some_and(|key| !key.is_empty() && key != id) {
+            continue;
+        }
         if let Ok(path) = executable(&format!("{id}.exe")) {
             if path.is_absolute() {
                 profiles.push(Profile {
@@ -249,16 +268,20 @@ pub(super) fn list(settings: &Value) -> Result<Vec<Profile>> {
                     cwd: ".".into(),
                     env: BTreeMap::new(),
                 });
+                if selected.is_some() {
+                    break;
+                }
             }
         }
     }
     #[cfg(unix)]
     profiles.extend(unix_profiles(
         std::env::var_os("SHELL").map(PathBuf::from),
+        selected,
         |name| executable(name).ok(),
     ));
     #[cfg(windows)]
-    {
+    if selected.is_none() || (profiles.is_empty() && matches!(selected, Some("" | "git-bash"))) {
         if let Some(path) = git_bash(settings["git.path"].as_str().unwrap_or("git")) {
             profiles.push(Profile {
                 id: "git-bash".into(),
@@ -269,6 +292,9 @@ pub(super) fn list(settings: &Value) -> Result<Vec<Profile>> {
                 env: BTreeMap::from([("CHERE_INVOKING".into(), "1".into())]),
             });
         }
+    }
+    #[cfg(windows)]
+    if selected.is_none() || (profiles.is_empty() && selected.is_some_and(|id| id.is_empty() || id.starts_with("wsl:"))) {
         if let Some(root) = std::env::var_os("SystemRoot") {
             let program = PathBuf::from(root).join("System32/wsl.exe");
             if program.is_file() {
@@ -306,7 +332,7 @@ pub(super) fn resolve(settings: &Value, root: &Path, params: &Value) -> Result<(
         "zsh" if cfg!(windows) => "powershell",
         other => other,
     };
-    let profile = list(settings)?
+    let profile = profiles_for(settings, Some(selected))?
         .into_iter()
         .find(|p| selected.is_empty() || p.id == selected)
         .ok_or_else(|| invalid("所选终端不可用，请重新选择终端配置"))?;
@@ -351,6 +377,72 @@ pub(super) fn resolve(settings: &Value, root: &Path, params: &Value) -> Result<(
     ))
 }
 
+// Reuse the same project-aware profile as terminal_create, but run one command
+// to completion. An idle interactive shell would hide the child's exit status.
+pub(super) fn resolve_command(settings: &Value, root: &Path, mut step: LaunchStep) -> Result<Resolved> {
+    let (id, mut terminal) = resolve(settings, root, &json!({"cwd":step.cwd}))?;
+    let LaunchCommand::Exec { executable: program, args } = &step.command else {
+        return Err(invalid("显式 Shell 脚本请使用直接运行"));
+    };
+    let shell = terminal.executable.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    let flags = &mut terminal.args;
+    if program.is_empty() || program.starts_with('-') || program.contains('\0') {
+        return Err(invalid("请填写有效的可执行程序"));
+    }
+    match shell.as_str() {
+        "powershell" | "pwsh" | "cmd" => {
+            let path = executable(program)?;
+            let batch = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+            let path = path.to_string_lossy();
+            let tokens = std::iter::once(path.as_ref()).chain(args.iter().map(String::as_str));
+            // cmd expands % even inside quotes. PowerShell also passes batch
+            // arguments through cmd.exe and treats smart quotes as delimiters.
+            if tokens.clone().any(|s| s.contains(['\0', '\r', '\n', '"'])
+                || (shell != "cmd" && s.contains(['‘', '’', '‚', '‛']))
+                || ((batch || shell == "cmd") && s.contains('%'))
+                || (batch && shell != "cmd" && s.contains(['&', '|', '<', '>', '^', '!', '(', ')']))) {
+                return Err(invalid("默认终端无法安全传递这些参数，请改用直接运行"));
+            }
+            if shell == "cmd" {
+                flags.extend(["/d", "/v:off", "/s", "/c"].map(String::from));
+                flags.extend(tokens.map(String::from));
+            } else {
+                flags.retain(|s| !s.eq_ignore_ascii_case("-NoExit"));
+                let command = tokens.map(|s| format!("'{}'", s.replace('\'', "''")))
+                    .collect::<Vec<_>>().join(" ");
+                flags.extend(["-Command".into(), format!("& {command}; if (!$? -and !$LASTEXITCODE) {{ exit 1 }}; exit $LASTEXITCODE")]);
+            }
+        }
+        "wsl" if id.starts_with("wsl:") => {
+            flags.extend(["--exec".into(), program.clone()]);
+            flags.extend_from_slice(args);
+        }
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
+            // Pass each token separately, including package.json script names.
+            // Login initialization is useful, but -i would enable job control.
+            flags.retain(|s| s != "-i" && s != "--interactive");
+            if shell == "fish" {
+                flags.extend(["-c".into(), "exec $argv".into()]);
+            } else {
+                flags.extend(["-c".into(), "exec \"$@\"".into(), "horizon".into()]);
+            }
+            #[cfg(unix)]
+            flags.push(executable(program)?.to_string_lossy().into_owned());
+            #[cfg(windows)]
+            flags.push(program.clone());
+            flags.extend_from_slice(args);
+        }
+        _ => return Err(invalid("所选默认终端不支持自动执行命令，请更换终端或改用直接运行")),
+    }
+    let mut env = terminal.step.env;
+    #[cfg(windows)]
+    env.retain(|name, _| !step.env.keys().chain(step.secret_refs.keys()).any(|k| k.eq_ignore_ascii_case(name)));
+    env.append(&mut step.env);
+    step.env = env;
+    terminal.step = step;
+    Ok(terminal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,17 +476,27 @@ mod tests {
             _ if Path::new(name) == shell => Some(shell.clone()),
             _ => None,
         };
-        let profiles = unix_profiles(Some(shell.clone()), known);
+        let profiles = unix_profiles(Some(shell.clone()), None, known);
         assert_eq!(
             profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             ["fish", "bash", "sh"]
         );
         assert_eq!(profiles[0].executable, shell.to_string_lossy());
         assert_eq!(
-            unix_profiles(Some(tmp.path().join("missing")), known)[0].id,
+            unix_profiles(Some(tmp.path().join("missing")), None, known)[0].id,
             "bash"
         );
-        assert!(unix_profiles(None, |_| None).is_empty());
+        assert!(unix_profiles(None, None, |_| None).is_empty());
+        let auto = unix_profiles(Some(shell.clone()), Some(""), |path| {
+            assert_eq!(Path::new(path), shell);
+            known(path)
+        });
+        assert_eq!(auto.len(), 1);
+        let selected = unix_profiles(Some(shell.clone()), Some("sh"), |name| {
+            assert_eq!(name, "sh");
+            known(name)
+        });
+        assert_eq!(selected[0].id, "sh");
     }
 
     #[test]
